@@ -572,7 +572,7 @@ impl RigPanel {
             Color::Default
         })
         .meta(meta)
-        .timestamp(job.minutes.map(|minutes| format!("{minutes} min")))
+        .timestamp(job.minutes.map(format_elapsed_minutes))
         .tooltip(Some(job.text.clone()))
         .selected(selected)
         .hovered(hovered)
@@ -1215,10 +1215,13 @@ impl Row {
                     )
                 })
             });
+        // `pl_6` matches every other child line (facts, warnings): items sit
+        // under the section title, not flush with its chevron.
         v_flex()
             .id(self.id)
             .w_full()
-            .px_1p5()
+            .pl_6()
+            .pr_1p5()
             .py_1()
             .overflow_hidden()
             .when(self.selected, |row| row.bg(colors.ghost_element_selected))
@@ -1282,6 +1285,20 @@ fn meta_elements(
         );
     }
     elements
+}
+
+/// A job's elapsed time in the largest units that keep it short: `45m`,
+/// `1h20m`, `2h`, `1d3h`. Negative input (clock skew) reads as `0m`.
+fn format_elapsed_minutes(minutes: i64) -> String {
+    let minutes = minutes.max(0);
+    let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    match (days, hours, minutes) {
+        (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, 0) => format!("{hours}h"),
+        (0, hours, minutes) => format!("{hours}h{minutes}m"),
+        (days, 0, _) => format!("{days}d"),
+        (days, hours, _) => format!("{days}d{hours}h"),
+    }
 }
 
 fn facts_row(probe: &RigProbe, cx: &App) -> AnyElement {
@@ -1366,6 +1383,16 @@ mod tests {
             )),
         )];
         assert_eq!(badge_text(&quiet), "0 busy");
+    }
+
+    #[test]
+    fn elapsed_minutes_read_as_hours_and_minutes() {
+        assert_eq!(format_elapsed_minutes(-3), "0m");
+        assert_eq!(format_elapsed_minutes(45), "45m");
+        assert_eq!(format_elapsed_minutes(80), "1h20m");
+        assert_eq!(format_elapsed_minutes(120), "2h");
+        assert_eq!(format_elapsed_minutes(1440), "1d");
+        assert_eq!(format_elapsed_minutes(1440 + 180 + 7), "1d3h");
     }
 
     #[test]
