@@ -14,6 +14,16 @@
 
 **Parked branches rot.** Unmerged remote branches: seal-remake 11, seal-game-editor 9, riir-ai 5 (4 idle > 3 d), seal-std 3. Nothing rebases them onto develop or runs a merge test while the drift is small. Example: riir-ai `feature/sprint241-ring-leg` carries the ONLY fix for a develop red (riir-ai 1281, `13c08ea68`). It has sat 3 days unmerged, never rebased, while develop moved 90+ commits on the same crate set. The merge debt grows every day, and the conflicts surface only when someone finally lands it.
 
+## Substrate (correction: the filer missed this on the first pass)
+
+The boss already OWNS clone hygiene **as an LLM checklist item**: `boss.rs::housekeeping_prompt` item 1 says "Git hygiene: fast-forward sync the fleet repos (`~/git`; `E:/git` on Windows); prune merged branches … bmo … via `agent-mail rig run bmo --shared`" (plan 056 W3, marked done). Part A is therefore **not a new system**. It promotes that checklist step from prompt prose to deterministic code, because it has measurably failed:
+
+1. **It is incident-gated.** It runs only when a boss incident (unclaimed queue, false stop, unread mail) wakes an agent. Stale clones are not an incident, so a quiet fleet never syncs.
+2. **It is budgeted.** It sits in a 5-unit LLM checklist, competing with the incident that caused the wake. Syncing ANOTHER rig (bmo via a rig job) loses to the local incident.
+3. **It is wedged by a single dirty file.** It correctly never touches dirty clones, but bmo seal-remake's one 11-day-old `Cargo.lock` regen (a build artefact) blocked every sweep: report, move on, forever. Result: 653 behind.
+
+Part B (unmerged-branch upkeep) has **no** substrate. The checklist prunes *merged* branches only.
+
 ## Root cause
 
 1. **No owner for clone freshness.** Gates read sibling clones as-is (seal-sprints 262 covers only the gate's half). Agents pull only the clone they work in. Clones nobody works in go stale indefinitely, and leftover local-only branches park HEAD off-lineage.
@@ -22,12 +32,12 @@
 ## Work
 
 ### A. Rig clone sync (zero-token, deterministic)
-- [ ] `agent-mail rig sync [--rig R]`: for every contract repo on the rig, `git fetch` and then:
+- [ ] `agent-mail rig sync [--rig R]` (the deterministic body of boss checklist item 1; the prompt line then calls this verb and reads only its residue report): for every contract repo on the rig, `git fetch` and then:
   - fast-forward only when the clone is on its default branch, clean (tracked files), and has no unpushed commits;
   - put a clean, off-branch clone with **zero unpushed commits** back on its default branch;
   - **never** touch a dirty clone or one with unpushed commits. Report it, naming the dirty files and their newest mtime;
   - treat a dirty file older than N days as a lockfile-class artefact (`Cargo.lock` only, by membership) and restore it. Every other dirty file is report-only.
-- [ ] Schedule it on amo and bmo (launchd, every 30 min, skipped while a gate or exclusive job holds the rig). The 4090 keeps its `gitsync` task, or adopts the same verb.
+- [ ] Run it from the existing amo watchdog tick (NOT a new launchd job: the watchdog already probes every rig every 5 min). Sync each rig every 30 min via `rig run <rig> --shared`, skipped while a gate or exclusive job holds the rig). The 4090 keeps its `gitsync` task, or adopts the same verb.
 - [ ] Watchdog `drift` incidents run the sync before mailing; only residue (dirty/unpushed) reaches an agent.
 - [ ] Test: a fixture rig with one clone each in the classes stale-clean, stale-dirty, off-branch-clean, off-branch-with-unpushed and stale-lockfile. Each class lands in its expected bucket, and no dirty or unpushed clone moves.
 
