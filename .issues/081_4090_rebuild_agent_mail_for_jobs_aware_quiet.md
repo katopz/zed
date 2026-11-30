@@ -18,3 +18,7 @@
 2. `cd E:\git\zed ; cargo build -p agent_mail --release` (use an isolated target dir if disk is tight).
 3. Replace `%USERPROFILE%\.cargo\bin\agent-mail.exe` with `target\release\agent-mail.exe` (safe to swap while agents run — the running processes hold the old inode/handle).
 4. Verify: `agent-mail rig probe` prints JSON whose `not_quiet_because` names managed jobs when the queue holds one.
+
+## 2026-11-30 — binary BUILT on 4090 (zed-e84c80d8@4090, the issue 084 lane)
+
+The rebuild half of this issue rode 084's release build: `E:/tmp/zed-i084-target/release/agent-mail.exe` at develop `df969878d5` carries 081's jobs-aware quiet AND 084's real Windows liveness. Verified against the CURRENT 4090 state: `rig probe` prints `quiet: false`, `not_quiet_because: ["1 managed job(s) running"]`, `running: [17d807bf]` — the stale-quiet semantics are fixed in the built binary. The INSTALL (step 3) parks with 084 T5 on the quiet-window wake (2026-11-30T08:45Z, +2h re-schedule ladder) — one swap serves both issues. This issue closes when the swap lands.
