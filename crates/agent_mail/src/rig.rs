@@ -132,6 +132,20 @@ pub struct Contender {
     /// has no vm class.
     #[serde(default)]
     pub vm_infra: bool,
+    /// The parent pid, carried from the process table (i240 T2): the
+    /// sshd-source attribution walks it. `None` = no parent column on this
+    /// platform's process table.
+    #[serde(default)]
+    pub parent: Option<u32>,
+    /// Remote-source attribution (i240 T2, the 11h runaway lesson): an
+    /// unmanaged heavy process that arrived over ssh must NAME its source
+    /// box, or the next attribution costs 11 hours again. `from <peer-ip>`
+    /// when the ancestry reaches an `sshd` process and the session's TCP
+    /// peer resolves; `None` otherwise. Computed during the probe for
+    /// sshd-descended contenders only — the common case (no sshd children)
+    /// pays a table walk and nothing else.
+    #[serde(default)]
+    pub source: Option<String>,
     /// Process start time as a unix epoch (sprint!054): fetched lazily per
     /// contender ONLY when a probe needs the own-VM correlation, so the hot
     /// classification path pays nothing. None = unfetched or unavailable
@@ -478,6 +492,32 @@ pub fn payload_markers(argv: &[String]) -> Vec<String> {
     markers
 }
 
+/// Joins a job's declared payload tokens (`rig run --payload TOKEN`,
+/// i240 T2) into the affinity marker set: a battery fan-out whose children
+/// carry a token the job argv does not spell (the POISONED ×447
+/// own-battery class — a `cargo test` child re-parented and group-less) is
+/// declared by the submitter instead of guessed. Declared tokens are
+/// normalized like payload_markers (lowercase, trimmed), then
+/// containment-deduped against the derived markers; the 16-token cap holds.
+pub fn with_declared_markers(mut markers: Vec<String>, declared: &[String]) -> Vec<String> {
+    for token in declared {
+        let token = token.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let covered = markers
+            .iter()
+            .any(|marker| token.contains(marker.as_str()) || marker.contains(&token));
+        if !covered {
+            markers.push(token);
+            if markers.len() >= 16 {
+                break;
+            }
+        }
+    }
+    markers
+}
+
 /// The processes a managed job owns (sprint!087 F3): every process whose
 /// process group is one of `roots` (each managed pid leads its own group —
 /// `process_group(0)` at spawn — and a pid is never reused while a group of
@@ -499,9 +539,18 @@ pub fn payload_markers(argv: &[String]) -> Vec<String> {
 /// normal descendant walk. The marker set derives from the job's own
 /// command, which no foreign process carries by coincidence; a
 /// broken-parentage row WITHOUT a marker hit still poisons (fail-safe),
-/// and rows with a live parent are untouched by the arm. On Unix this is a
+/// arm still poisons (fail-safe), and rows with a live parent are untouched by the arm. On Unix this is a
 /// secondary defense beside the group arm and fires only on the transient
 /// not-yet-reparented class.
+///
+/// i240 T2 adds the reaper-parented arm beside it: a battery child that
+/// created its own process group AND re-parented to the reaper (launchd/
+/// init/systemd) escapes both the group arm and the broken-parentage arm —
+/// its parent IS live — so a reaper-parented row whose command carries one
+/// of the job's own markers seeds too, and its live children rejoin through
+/// the normal descendant walk. No marker hit still poisons (fail-safe); a
+/// foreign orphan carrying the same declared token would also seed, which
+/// is the accepted trade (it must carry a token the submitter named).
 pub fn job_tree(
     rows: &[ProcessRow],
     roots: &[u32],
@@ -515,14 +564,23 @@ pub fn job_tree(
     );
     if !markers.is_empty() {
         let live: std::collections::HashSet<u32> = rows.iter().map(|row| row.pid).collect();
+        let reaper: std::collections::HashSet<u32> = rows
+            .iter()
+            .filter(|row| row.pid == 1 || reaper_name(&row.name))
+            .map(|row| row.pid)
+            .collect();
         for row in rows {
             if seeds.contains(&row.pid) {
                 continue;
             }
+            // Ownable parentage: the parent is dead (absent from the
+            // snapshot — the broken-parentage class) or is the reaper the
+            // system re-parented this row to (the Unix battery-orphan
+            // class). A live, non-reaper parent leaves the row alone.
             let Some(parent) = row.parent else {
                 continue;
             };
-            if live.contains(&parent) {
+            if live.contains(&parent) && !reaper.contains(&parent) {
                 continue;
             }
             if row.command.is_empty() {
@@ -535,6 +593,99 @@ pub fn job_tree(
         }
     }
     descendants(rows, &seeds)
+}
+
+/// i240 T2 (the 11h runaway lesson): an unmanaged heavy process that
+/// arrived over ssh must NAME its source box. Walks each contender's
+/// ancestry in the snapshot for an `sshd`-named process; on a hit, resolves
+/// the session's TCP peer with one bounded `lsof` call. A table walk
+/// otherwise — a rig with no sshd children pays nothing.
+fn attribute_sshd_sources(contenders: &mut [Contender], rows: &[ProcessRow]) {
+    let by_pid: std::collections::HashMap<u32, &ProcessRow> =
+        rows.iter().map(|row| (row.pid, row)).collect();
+    for contender in contenders.iter_mut() {
+        let Some(sshd_pid) = sshd_ancestor(&by_pid, contender.pid) else {
+            continue;
+        };
+        if let Some(peer) = sshd_peer_address(sshd_pid) {
+            contender.source = Some(format!("from {peer}"));
+        }
+    }
+}
+
+/// Walks `pid`'s ancestry to the nearest `sshd`-named process (the
+/// per-connection session, which owns the peer socket); returns its pid. Bounded by
+/// the snapshot and a visited set — a corrupt parent loop cannot spin.
+fn sshd_ancestor(
+    by_pid: &std::collections::HashMap<u32, &ProcessRow>,
+    pid: u32,
+) -> Option<u32> {
+    let mut visited = std::collections::HashSet::new();
+    let mut current = by_pid.get(&pid).and_then(|row| row.parent);
+    while let Some(parent) = current {
+        if !visited.insert(parent) {
+            return None;
+        }
+        let row = by_pid.get(&parent)?;
+        if row.name.starts_with("sshd") {
+            return Some(row.pid);
+        }
+        current = row.parent;
+    }
+    None
+}
+
+/// The sshd session's TCP peer (the calling box). Bounded at 2 s: a hung
+/// `lsof` must not stall the probe loop that runs every
+/// POISON_PROBE_EVERY of an exclusive job; the timed-out read is abandoned
+/// (the thread ends when the child does) and the source stays unnamed.
+#[allow(clippy::disallowed_methods)]
+fn sshd_peer_address(sshd_pid: u32) -> Option<String> {
+    use std::sync::mpsc;
+    const SSHD_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let pid = sshd_pid.to_string();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let output = crate::command("lsof")
+            .args(["-a", "-p", &pid, "-i", "-n", "-P"])
+            .output()
+            .ok()
+            .map(|out| out.stdout);
+        sender.send(output).ok();
+    });
+    let stdout = receiver.recv_timeout(SSHD_PEER_TIMEOUT).ok()??;
+    parse_lsof_peer(&String::from_utf8_lossy(&stdout))
+}
+
+/// One ESTABLISHED TCP line's foreign address from `lsof -i` output. The
+/// sshd side's foreign end is the calling box; loopback, wildcard and
+/// bracketed IPv6 forms never name a source and are skipped.
+fn parse_lsof_peer(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if !line.contains("ESTABLISHED") || !line.contains("TCP") {
+            continue;
+        }
+        let Some((_local, foreign)) = line.split_once("->") else {
+            continue;
+        };
+        let peer = foreign.split_whitespace().next()?;
+        let Some((host, _port)) = peer.rsplit_once(':') else {
+            continue;
+        };
+        if host.is_empty() || host == "*" || host.starts_with('[') || host == "127.0.0.1" {
+            continue;
+        }
+        return Some(host.to_string());
+    }
+    None
+}
+
+/// The reaper process a system re-parents orphans to. Exact basenames:
+/// `sshd` never matches, a `systemd --user` instance does not re-parent
+/// system orphans, and a foreign daemon named like these is one row among
+/// thousands — the arm needs a marker hit on top.
+fn reaper_name(name: &str) -> bool {
+    matches!(name, "launchd" | "init" | "systemd")
 }
 
 /// `root` and every process descending from it.
@@ -577,11 +728,14 @@ pub fn contention(exclude_trees: &[u32], payload_markers: &[String]) -> Contenti
                             .then(|| truncate_chars(&row.command, MAX_COMMAND_CHARS)),
                         cwd: None,
                         vm_infra: vocabulary.is_vm_infrastructure(&row.name),
+                        parent: row.parent,
+                        source: None,
                         lstart_epoch: None,
                     })
                 })
                 .collect();
             contenders.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+            attribute_sshd_sources(&mut contenders, &processes.rows);
             for contender in contenders.iter_mut().take(MAX_CWD_LOOKUPS) {
                 contender.cwd = process_cwd(contender.pid);
             }
@@ -687,7 +841,7 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         ProbeSweep::ReapOnly => mailroom.reap_jobs_only().ok(),
     };
     let jobs = mailroom.job_summary();
-    let markers = payload_markers(&jobs.payload_argv);
+    let markers = with_declared_markers(payload_markers(&jobs.payload_argv), &jobs.payload_declared);
     let contention = contention(&jobs.managed_pids, &markers);
     let not_quiet_because = quiet_reasons(contention.not_quiet_because, jobs.running.len());
     RigProbe {
@@ -1545,12 +1699,17 @@ pub fn render(results: &[(String, Result<RigProbe>, Duration)], rigs: &crate::Ri
             }
             for contender in members {
                 out.push_str(&format!(
-                    "      heavy  {} (pid {}, {:.0}% cpu, {:.1} GB, {}){}{}\n",
+                    "      heavy  {} (pid {}, {:.0}% cpu, {:.1} GB, {}){}{}{}\n",
                     contender.name,
                     contender.pid,
                     contender.cpu_pct,
                     contender.rss_gb,
                     contender.arm,
+                    contender
+                        .source
+                        .as_deref()
+                        .map(|source| format!(", {source}"))
+                        .unwrap_or_default(),
                     contender
                         .cwd
                         .as_deref()
@@ -1835,6 +1994,129 @@ mod tests {
                 && !markers.iter().any(|m| m.contains("bash")),
             "short generic words dropped, got {markers:?}"
         );
+    }
+
+    fn prow(pid: u32, parent: Option<u32>, name: &str) -> ProcessRow {
+        ProcessRow {
+            pid,
+            parent,
+            group: None,
+            name: name.into(),
+            cpu_pct: 0.0,
+            rss_bytes: 1024,
+            cputime_min: 0.0,
+            command: format!("/usr/sbin/{name}"),
+        }
+    }
+
+    /// i240 T2: a battery child that created its own process group AND
+    /// re-parented to the reaper (launchd) escapes both the group arm and
+    /// the broken-parentage arm — its parent IS live. A reaper-parented row
+    /// whose command carries one of the job's own markers seeds into the
+    /// owned tree; without a marker hit it still poisons (fail-safe), and a
+    /// live non-reaper parent is untouched.
+    #[test]
+    fn reaper_parented_battery_children_rejoin_through_payload_markers() {
+        let rows = parse_ps(
+            "  500     1   500   0.0  1024  0:00.10 agent-mail rig exec j\n\
+             600   500   600   0.0  1024  0:00.10 cargo test --release trigger_vote_safetensors\n\
+             610     1   700   99.0 4194304  3:00.00 /w/target/release/deps/trigger_vote_safetensors-8926a1b --test-threads 26\n\
+             611   610   700   99.0 4194304  3:00.00 /w/target/release/deps/trigger_vote_safetensors-8926a1b case_a\n\
+             700     1   800   99.0 4194304  3:00.00 /other/repo/target/release/deps/trigger_vote_sad_case-1111111 case_x\n",
+        );
+        let argv = vec![
+            "cargo".to_string(),
+            "test".to_string(),
+            "--release".to_string(),
+            "trigger_vote_safetensors".to_string(),
+        ];
+        let markers = payload_markers(&argv);
+        assert!(
+            markers.iter().any(|m| m.contains("trigger_vote_safetensors")),
+            "the test name is a marker, got {markers:?}"
+        );
+        let tree = job_tree(&rows, &[500, 600], &markers);
+        assert!(
+            tree.contains(&610),
+            "the reaper-parented own battery child (own group 700, launchd parent) rejoins"
+        );
+        assert!(
+            tree.contains(&611),
+            "and its in-group sibling joins through the descendant walk"
+        );
+        assert!(
+            !tree.contains(&700),
+            "a reaper-parented foreign battery without a marker hit stays a contender"
+        );
+    }
+
+    /// i240 T2: the declared-payload join — a token the argv does not spell
+    /// is supplied by `--payload` and joined into the marker set,
+    /// containment-deduped against the derived markers.
+    #[test]
+    fn with_declared_markers_joins_and_dedups() {
+        let derived = payload_markers(&[
+            "bash".to_string(),
+            "-lc".to_string(),
+            "cargo bench --bench bench_734_stub --manifest-path /e/tmp/wt/Cargo.toml".to_string(),
+        ]);
+        let joined = with_declared_markers(derived.clone(), &["BENCH_734_STUB".to_string()]);
+        assert_eq!(
+            joined, derived,
+            "a declared token covered by a derived marker is dropped (containment dedup)"
+        );
+        let joined = with_declared_markers(
+            derived,
+            &["trigger_vote".to_string(), "  ".to_string(), "trigger_vote_x".to_string()],
+        );
+        assert!(
+            joined.iter().any(|m| m == "trigger_vote"),
+            "a fresh declared token joins, lowercased"
+        );
+        assert!(
+            !joined.iter().any(|m| m == "trigger_vote_x"),
+            "a token contained by an already-kept one is dropped"
+        );
+        assert!(joined.len() <= 16, "the cap holds");
+    }
+
+    /// i240 T2: the sshd-ancestor walk — a contender under an sshd session
+    /// resolves its ancestor; a GUI-session process has none.
+    #[test]
+    fn sshd_ancestor_walk_finds_the_session() {
+        let rows = [
+            prow(1, None, "launchd"),
+            prow(200, Some(1), "sshd"),
+            prow(210, Some(200), "sshd-session"),
+            prow(220, Some(210), "zsh"),
+            prow(230, Some(220), "cargo"),
+            prow(300, Some(1), "Zed"),
+            prow(310, Some(300), "cargo"),
+        ];
+        let by_pid: std::collections::HashMap<u32, &ProcessRow> =
+            rows.iter().map(|row| (row.pid, row)).collect();
+        // The nearest sshd-named ancestor is the per-connection session
+        // process: it holds the ESTABLISHED socket the peer lookup reads; the
+        // listening daemon above it only holds LISTEN.
+        assert_eq!(sshd_ancestor(&by_pid, 230), Some(210));
+        assert_eq!(sshd_ancestor(&by_pid, 220), Some(210));
+        assert_eq!(sshd_ancestor(&by_pid, 210), Some(200));
+        assert_eq!(sshd_ancestor(&by_pid, 310), None, "a GUI tree has no sshd ancestor");
+        assert_eq!(sshd_ancestor(&by_pid, 200), None, "sshd itself walks to nothing here");
+    }
+
+    /// i240 T2: the lsof peer parser — the ESTABLISHED TCP line's foreign
+    /// address names the calling box; loopback and wildcard ends never do.
+    #[test]
+    fn parse_lsof_peer_reads_the_calling_box() {
+        let output = "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n\
+sshd 200 katopz  8u  IPv4 0xtw      0t0  TCP 100.85.179.44:22->100.125.16.103:52345 (ESTABLISHED)\n\
+sshd 200 katopz  9u  IPv6 0xtw6     0t0  TCP *:22 (LISTEN)\n";
+        assert_eq!(parse_lsof_peer(output), Some("100.125.16.103".into()));
+        let loopback = "sshd 200 katopz  8u  IPv4 0xtw 0t0 TCP 127.0.0.1:22->127.0.0.1:50000 (ESTABLISHED)\n";
+        assert_eq!(parse_lsof_peer(loopback), None, "a loopback session names no box");
+        let closed = "sshd 200 katopz  8u  IPv4 0xtw 0t0 TCP 100.85.179.44:22->10.0.0.9:52345 (CLOSED)\n";
+        assert_eq!(parse_lsof_peer(closed), None, "a closed session names nothing");
     }
 
     #[test]

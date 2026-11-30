@@ -579,6 +579,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         (None, None, None, None, None, None);
     let mut notify_mode = agent_mail::MailMode::Queued;
     let mut argv = Vec::new();
+    let mut payload_declared = Vec::new();
     let mut verify = None;
     let mut result_path = None;
     let (mut est_secs, mut urgent) = (None, false);
@@ -607,6 +608,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             "--urgent" => urgent = true,
             "--movable" => movable = Some(true),
             "--pin" => movable = Some(false),
+            "--payload" => payload_declared.push(value("--payload")?),
             "--verify-manifest" => {
                 let bytes = std::fs::read(value("--verify-manifest")?)
                     .context("reading the verify manifest")?;
@@ -757,6 +759,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         lane,
         title,
         argv,
+        payload_declared,
         cwd,
         needs,
         key: key.clone(),

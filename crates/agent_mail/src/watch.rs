@@ -1500,6 +1500,8 @@ mod tests {
             command: Some(command.into()),
             cwd: None,
             vm_infra: false,
+            parent: None,
+            source: None,
             lstart_epoch: None,
         }
     }

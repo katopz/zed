@@ -128,6 +128,13 @@ pub struct JobSpec {
     pub lane: Lane,
     pub title: String,
     pub argv: Vec<String>,
+    /// The submitter's own payload tokens (`rig run --payload TOKEN`,
+    /// repeatable, i240 T2): joined into the affinity marker set so the
+    /// job's own battery fan-out — whose children may carry a token the
+    /// argv does not spell — is excluded from the poison probe instead of
+    /// poisoning its own run (the POISONED ×447 own-battery class).
+    #[serde(default)]
+    pub payload_declared: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -189,6 +196,11 @@ pub struct Poison {
     pub name: String,
     #[serde(default)]
     pub command: Option<String>,
+    /// Remote-source attribution (i240 T2): `from <peer-ip>` when the
+    /// poisoner descended from an `sshd` session whose TCP peer resolved;
+    /// `None` otherwise. Old records deserialize with None.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,6 +313,9 @@ pub struct JobSummary {
     /// The running jobs' own payload commands (riir-ai 1263): the marker
     /// source for the broken-parentage affinity arm in `rig::job_tree`.
     pub payload_argv: Vec<String>,
+    /// The running jobs' declared payload tokens (`--payload`, i240 T2):
+    /// joined into the same marker set beside `payload_argv`.
+    pub payload_declared: Vec<String>,
 }
 
 /// Picks the rig for `rig run auto`: takes jobs, online, has the required
@@ -444,21 +459,29 @@ fn minutes_between(from: &str, to: &str) -> Option<i64> {
 /// sighting and how long the rig has been clean since, so an adjudicator can
 /// tell the clean measurement windows of a long exclusive run. Empty when
 /// the run was never poisoned.
-pub fn poison_tag(count: usize, last_seen: Option<&str>, now: &str) -> String {
+pub fn poison_tag(
+    count: usize,
+    last_seen: Option<&str>,
+    now: &str,
+    source: Option<&str>,
+) -> String {
     if count == 0 {
         return String::new();
     }
+    let from = source
+        .map(|source| format!(", {source}"))
+        .unwrap_or_default();
     let Some(last) = last_seen else {
-        return format!(" · POISONED ×{count}");
+        return format!(" · POISONED ×{count}{from}");
     };
     let clock = chrono::DateTime::parse_from_rfc3339(last)
         .map(|at| at.with_timezone(&chrono::Utc).format("%H:%MZ").to_string())
         .unwrap_or_else(|_| last.to_string());
     match minutes_between(last, now) {
         Some(clean) if clean >= 1 => {
-            format!(" · POISONED ×{count}, last {clock}, clean {clean} min since")
+            format!(" · POISONED ×{count}{from}, last {clock}, clean {clean} min since")
         }
-        _ => format!(" · POISONED ×{count}, last {clock} (live)"),
+        _ => format!(" · POISONED ×{count}{from}, last {clock} (live)"),
     }
 }
 
@@ -1324,7 +1347,10 @@ impl Mailroom {
                 last_probe = Instant::now();
                 let contention = rig::contention(
                     &[std::process::id(), child.id()],
-                    &rig::payload_markers(&record.spec.argv),
+                    &rig::with_declared_markers(
+                        rig::payload_markers(&record.spec.argv),
+                        &record.spec.payload_declared,
+                    ),
                 );
                 // sprint!087 F2: a recorded poisoner still running keeps the
                 // run poisoned — dedup by pid hides it from `fresh`, so it is
@@ -1361,7 +1387,18 @@ impl Mailroom {
                     let first_poison = record.poisoned.is_empty();
                     let names = fresh
                         .iter()
-                        .map(|poison| format!("{} (pid {})", poison.name, poison.pid))
+                        .map(|poison| {
+                            format!(
+                                "{} (pid {}{})",
+                                poison.name,
+                                poison.pid,
+                                poison
+                                    .source
+                                    .as_deref()
+                                    .map(|source| format!(", {source}"))
+                                    .unwrap_or_default()
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     record.poisoned.extend(fresh);
@@ -1496,7 +1533,19 @@ impl Mailroom {
                 record
                     .poisoned
                     .iter()
-                    .map(|poison| format!("{} (pid {}) at {}", poison.name, poison.pid, poison.at))
+                    .map(|poison| {
+                        format!(
+                            "{} (pid {}) at {}{}",
+                            poison.name,
+                            poison.pid,
+                            poison.at,
+                            poison
+                                .source
+                                .as_deref()
+                                .map(|source| format!(" {source}"))
+                                .unwrap_or_default()
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("; "),
                 poison_window(
@@ -2249,6 +2298,7 @@ impl Mailroom {
             queued: Vec::new(),
             managed_pids: Vec::new(),
             payload_argv: Vec::new(),
+            payload_declared: Vec::new(),
         };
         let mut reserved = Needs::default();
         for path in json_files(&self.jobs_dir("running")) {
@@ -2260,9 +2310,10 @@ impl Mailroom {
             reserved.gpu_mem_gb += record.spec.needs.gpu_mem_gb;
             summary.managed_pids.push(record.executor_pid);
             summary.managed_pids.extend(record.child_pid);
+            summary.payload_argv.extend(record.spec.argv.iter().cloned());
             summary
-                .payload_argv
-                .extend(record.spec.argv.iter().cloned());
+                .payload_declared
+                .extend(record.spec.payload_declared.iter().cloned());
             let elapsed = chrono::DateTime::parse_from_rfc3339(&record.started_at)
                 .map(|at| chrono::Utc::now().signed_duration_since(at).num_minutes())
                 .unwrap_or(0);
@@ -2279,6 +2330,7 @@ impl Mailroom {
                         record.poisoned.len(),
                         poison_last_seen(&record.poisoned, record.poison_last_seen.as_deref()),
                         &now(),
+                        record.poisoned.last().and_then(|poison| poison.source.as_deref()),
                     )
                 ),
                 title: Some(record.spec.title.clone()),
@@ -2729,6 +2781,7 @@ pub fn probe_poison(
             pid: contender.pid,
             name: contender.name.clone(),
             command: contender.command.clone(),
+            source: contender.source.clone(),
         };
         let vm_policy = vm_policy.filter(|_| contender.vm_infra);
         match vm_policy {
@@ -2845,6 +2898,7 @@ mod tests {
             lane,
             title: id.into(),
             argv: vec!["true".into()],
+            payload_declared: Vec::new(),
             cwd: None,
             needs: Needs {
                 cores,
@@ -3526,6 +3580,8 @@ mod tests {
             command: None,
             cwd: None,
             vm_infra,
+            parent: None,
+            source: None,
             lstart_epoch,
         }
     }
@@ -4026,6 +4082,7 @@ mod tests {
             pid,
             name: "rustc".into(),
             command: None,
+            source: None,
         }
     }
 
@@ -4033,13 +4090,13 @@ mod tests {
     /// and the clean tail instead of a bare sticky count.
     #[test]
     fn poison_label_carries_last_sighting_and_clean_tail() {
-        assert_eq!(poison_tag(0, None, "2026-11-20T14:00:00Z"), "");
+        assert_eq!(poison_tag(0, None, "2026-11-20T14:00:00Z", None), "");
         assert_eq!(
-            poison_tag(6, Some("2026-11-20T13:40:00Z"), "2026-11-20T14:27:30Z"),
+            poison_tag(6, Some("2026-11-20T13:40:00Z"), "2026-11-20T14:27:30Z", None),
             " · POISONED ×6, last 13:40Z, clean 47 min since"
         );
         assert_eq!(
-            poison_tag(2, Some("2026-11-20T13:40:00Z"), "2026-11-20T13:40:20Z"),
+            poison_tag(2, Some("2026-11-20T13:40:00Z"), "2026-11-20T13:40:20Z", None),
             " · POISONED ×2, last 13:40Z (live)"
         );
         let poisoned = [
@@ -4092,6 +4149,8 @@ mod tests {
             command: None,
             cwd: None,
             vm_infra: false,
+            parent: None,
+            source: None,
             lstart_epoch: None,
         };
         let contention = contention_with(&[row(7)]);
