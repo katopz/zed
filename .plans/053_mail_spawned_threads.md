@@ -83,3 +83,22 @@ so its mail origin is visible.
 - [x] Round 2: resume saved thread for `zed-*` mail (see above)
 - [x] Round 2: rig watcher `agent-mail rig zed-wake` (see above)
 - [x] Plan updated, commits `feat:` on develop, push
+- [x] Issue 082 (fixed `d48408359e`, issue file removed): cold-start wake + `[M]` name persistence + orphan backoff
+
+## Issue 082 follow-up (`d48408359e`)
+
+- `[M]` names persist in `agent_mail_names` (threads.db); an orphan inbox
+  resolves through it and resumes the original thread, re-binding the name.
+  The "name respawns after restart" note above no longer holds: it resumes.
+- Cold start: `NativeAgentServer::connect` hands its workspace project to
+  `set_mail_home_project` (weak); it hosts resume/spawn when no session is
+  live. Verdict (self, recorded): the issue's preferred `Project::local`
+  per-thread build was rejected — the panel connects the native agent eagerly
+  with an open project, so that project is always available, and building a
+  windowless project per resume would leak language servers (the donor
+  keep-alive's known cost, multiplied). Residual: with no open workspace there
+  is no agent at all, so nothing wakes — open any project.
+- Unresolvable orphan inboxes (`zed-*` with no saved row, unknown names with
+  spawning off) back off per name (doubling, cap 600 ticks ≈ 5 min) instead
+  of a DB query every tick; mail stays parked, never dead-lettered.
+
