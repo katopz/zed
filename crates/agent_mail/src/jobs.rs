@@ -416,6 +416,9 @@ fn group_alive(pgid: u32) -> bool {
 
 #[cfg(not(unix))]
 fn group_alive(pgid: u32) -> bool {
+    // Issue 084 T2: the sysinfo table has no process-group column on
+    // Windows, so the child-group hold degrades to child-pid liveness -
+    // reachable and real now that process_alive is no longer a stub.
     crate::process_alive(pgid)
 }
 
@@ -880,6 +883,19 @@ impl Mailroom {
                 }
                 continue;
             }
+            // Issue 084: a cancel requested after the executor and every
+            // child are already gone still deserves its truthful outcome -
+            // the 1a6a9194 zombie arc wrote four markers nothing could
+            // consume. Serve it here instead of leaving the marker orphaned
+            // in running/ while the record reaps executor-died.
+            let cancel = self
+                .jobs_dir("running")
+                .join(format!("{}.cancel", record.spec.id));
+            if cancel.exists() {
+                fs::remove_file(&cancel).ok();
+                self.finish(record, "cancelled", None, &path);
+                continue;
+            }
             self.finish(record, "executor-died", None, &path);
         }
         // sprint!087 F1: a claimed job (`.starting`, between the claim and its
@@ -905,8 +921,7 @@ impl Mailroom {
             .iter()
             .find(|job| job.lane == Lane::Exclusive)
             .is_some();
-        let quiet =
-            needs_quiet && running.is_empty() && rig::contention(&[], &[]).quiet();
+        let quiet = needs_quiet && running.is_empty() && rig::contention(&[], &[]).quiet();
         let cooled = fs::metadata(self.jobs_dir("last_exclusive_end"))
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -1942,7 +1957,9 @@ impl Mailroom {
             reserved.gpu_mem_gb += record.spec.needs.gpu_mem_gb;
             summary.managed_pids.push(record.executor_pid);
             summary.managed_pids.extend(record.child_pid);
-            summary.payload_argv.extend(record.spec.argv.iter().cloned());
+            summary
+                .payload_argv
+                .extend(record.spec.argv.iter().cloned());
             let elapsed = chrono::DateTime::parse_from_rfc3339(&record.started_at)
                 .map(|at| chrono::Utc::now().signed_duration_since(at).num_minutes())
                 .unwrap_or(0);
@@ -3147,6 +3164,9 @@ mod tests {
         assert!(record.verify_outcome.is_none());
     }
 
+    // Helpers of the unix-gated stranded-claim tests only; Windows test
+    // builds never call them (issue 084 T1's posture).
+    #[cfg(unix)]
     fn stranded_claim(dir: &tempfile::TempDir, room: &Mailroom, id: &str) -> std::path::PathBuf {
         room.init("amo").unwrap();
         let spec = job(id, Lane::Shared, 0.0);
@@ -3162,6 +3182,7 @@ mod tests {
         starting
     }
 
+    #[cfg(unix)]
     fn backdate(path: &std::path::Path, secs: u64) {
         fs::OpenOptions::new()
             .write(true)
@@ -3566,6 +3587,126 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done.outcome.as_deref(), Some("executor-died"));
+    }
+
+    /// Issue 084 T4: the Windows twin of the unix group-hold test. With a
+    /// real `process_alive` a dead executor's still-running child holds the
+    /// reservation, and its exit reaps the job `executor-died`.
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        let running = dir.path().join("jobs/running");
+        fs::create_dir_all(&running).unwrap();
+        let mut dead = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        drop(dead);
+        wait_until_reads_dead(dead_pid);
+        let mut orphan = Command::new("ping")
+            .args(["-n", "31", "127.0.0.1"])
+            .spawn()
+            .unwrap();
+        let spec = job("01orp000000000000000000000000002", Lane::Exclusive, 0.0);
+        let record = JobRecord {
+            spec: spec.clone(),
+            executor_pid: dead_pid,
+            child_pid: Some(orphan.id()),
+            started_at: now(),
+            ended_at: None,
+            outcome: None,
+            exit_code: None,
+            poisoned: Vec::new(),
+            poison_last_seen: None,
+            vm_exempt: Vec::new(),
+            vm_shared: Vec::new(),
+            environment: None,
+            measured: None,
+            verify_outcome: None,
+        };
+        let path = running.join(format!("{}.json", spec.id));
+        write_json(&path, &record).unwrap();
+        room.schedule_jobs_inner(false, false).unwrap();
+        assert!(path.exists(), "the live orphan child keeps the job running");
+        orphan.kill().unwrap();
+        orphan.wait().unwrap();
+        drop(orphan);
+        room.schedule_jobs_inner(false, false).unwrap();
+        assert!(!path.exists(), "a gone child reaps");
+        let done: JobRecord = read_json(
+            &dir.path()
+                .join("jobs/done")
+                .join(format!("{}.json", spec.id)),
+        )
+        .unwrap();
+        assert_eq!(done.outcome.as_deref(), Some("executor-died"));
+    }
+
+    /// Issue 084 T4: the 1a6a9194 repro, fixture-sized - a dead executor's
+    /// cancel marker is consumed by the reaper sweep even with no live child
+    /// to serve it, and the record finishes `cancelled`, not `executor-died`.
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        let running = dir.path().join("jobs/running");
+        fs::create_dir_all(&running).unwrap();
+        let mut dead = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        drop(dead);
+        wait_until_reads_dead(dead_pid);
+        let spec = job("01can000000000000000000000000003", Lane::Exclusive, 0.0);
+        let record = JobRecord {
+            spec: spec.clone(),
+            executor_pid: dead_pid,
+            child_pid: None,
+            started_at: now(),
+            ended_at: None,
+            outcome: None,
+            exit_code: None,
+            poisoned: Vec::new(),
+            poison_last_seen: None,
+            vm_exempt: Vec::new(),
+            vm_shared: Vec::new(),
+            environment: None,
+            measured: None,
+            verify_outcome: None,
+        };
+        let path = running.join(format!("{}.json", spec.id));
+        write_json(&path, &record).unwrap();
+        let cancel = running.join(format!("{}.cancel", spec.id));
+        fs::write(&cancel, "").unwrap();
+        room.schedule_jobs_inner(false, false).unwrap();
+        assert!(!path.exists(), "a dead executor reaps");
+        assert!(!cancel.exists(), "the cancel marker is consumed");
+        let done: JobRecord = read_json(
+            &dir.path()
+                .join("jobs/done")
+                .join(format!("{}.json", spec.id)),
+        )
+        .unwrap();
+        assert_eq!(done.outcome.as_deref(), Some("cancelled"));
+    }
+
+    /// An exited pid can linger in the kernel's process table while handles
+    /// are still closing; the reservation-hold direction is alive, so the
+    /// tests poll briefly for the dead read instead of asserting instantly.
+    #[cfg(windows)]
+    fn wait_until_reads_dead(pid: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut alive = crate::process_alive(pid);
+        while alive && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            alive = crate::process_alive(pid);
+        }
+        assert!(!alive, "pid {pid} still read alive 5s after exit");
     }
 
     fn poison_at(at: &str, pid: u32) -> Poison {

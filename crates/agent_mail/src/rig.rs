@@ -924,7 +924,11 @@ pub fn process_lstart(pid: u32) -> Option<i64> {
 }
 
 /// `ps -o lstart=` prints e.g. `Wed Nov 19 08:02:11 2026` (LOCAL wall
-/// clock); parse to a unix epoch.
+/// clock); parse to a unix epoch. Windows-only lib builds never call this
+/// (the Windows arm of `process_lstart` answers None without parsing), so
+/// it is cfg-gated to keep the Windows clippy lane green (found by issue
+/// 084 T1's posture).
+#[cfg(not(windows))]
 fn parse_lstart(text: &str) -> Option<i64> {
     use chrono::{Local, NaiveDate, TimeZone};
     let parts: Vec<&str> = text.split_whitespace().collect();
@@ -1801,7 +1805,10 @@ mod tests {
         );
         // The old two-arg shape: no markers, no affinity — both stay foreign.
         let plain = job_tree(&rows, &[500, 600], &[]);
-        assert!(!plain.contains(&610), "markers off: the stub class poisons as before");
+        assert!(
+            !plain.contains(&610),
+            "markers off: the stub class poisons as before"
+        );
     }
 
     #[test]
@@ -1818,7 +1825,9 @@ mod tests {
             "path token kept, got {markers:?}"
         );
         assert!(
-            markers.iter().any(|m| m.contains("deltanet_ternary_inference")),
+            markers
+                .iter()
+                .any(|m| m.contains("deltanet_ternary_inference")),
             "long feature token kept, got {markers:?}"
         );
         assert!(

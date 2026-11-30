@@ -1672,14 +1672,59 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn process_alive(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    // Issue 084: existence via the same sysinfo enumeration rig status
+    // already uses - the process table lists every process regardless of
+    // ACLs, so an unreadable process still reads ALIVE, which is the safe
+    // direction for a reservation hold. A per-call System keeps this pure;
+    // callers are reaper/pass cadence (minutes), not hot loops.
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system.process(Pid::from_u32(pid)).is_some()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn process_alive(_pid: u32) -> bool {
+    // Issue 084: unknown platform holds the reservation (the safe default);
+    // the old always-true-on-Windows stub was the bug, not a posture.
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn process_alive_reports_self_alive() {
+        assert!(process_alive(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn process_alive_reports_exited_child_dead() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child); // release the handle so the kernel object can be freed
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut alive = process_alive(pid);
+        while alive && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            alive = process_alive(pid);
+        }
+        assert!(!alive, "pid {pid} still read alive 5s after exit");
+    }
 
     fn mailroom(dir: &Path, self_rig: &str) -> Mailroom {
         let mailroom = Mailroom::new(dir.to_path_buf());
