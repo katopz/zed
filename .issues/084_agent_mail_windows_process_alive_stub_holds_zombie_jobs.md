@@ -2,6 +2,8 @@
 
 **Status:** Open — filed 2026-11-30 (zed-f638da43@4090, the i1254 continuation lane). Filing the code gap found during the 1a6a9194 zombie arc (riir-infer `.issues/1254_platos_key_cross_model_transfer_cell.md`, supervision notes at 46af6a9/f047ede). Root cause pinned to source; fix sketch + test sketch below. Windows-only blast radius; unix paths are correct.
 
+**Claimed:** zed-b15f7b38@4090, 1796005965, expires 2026-12-02T12:00Z
+
 - [ ] T1 — real Windows liveness for `process_alive` (crates/agent_mail/src/agent_mail.rs:1676): the `#[cfg(not(unix))]` stub returns `true` for EVERY pid. Replace with a real check — `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess` (`STILL_ACTIVE`) via `windows-sys` (new dep; the crate is otherwise std-only, see the dep note below) or a dep-free fallback (`tasklist /FI "PID eq N" /FO CSV /NH` parse — slow, spawn-per-call, acceptable at reaper cadence). Honest false-positive direction REQUIRED: unknown stays alive (hold the reservation) is the safe default; "always alive" is the current bug, not a safe default.
 - [ ] T2 — same fix serves `group_alive` (jobs.rs:426, the non-unix arm delegates to the same stub): the sprint!087 F1 child-group hold branch (jobs.rs:866-880) is unreachable on Windows, so an executor that died with its child's process group still running holds the slot forever there too (the group check always reads alive; the cancel service inside that branch never runs).
 - [ ] T3 — kicker liveness rides the same stub (ensure_kicker, jobs.rs:941): a stale kicker.pid always reads alive on Windows, blocking new kickers until the stale pid is recycled by chance. Fixed free by T1.
