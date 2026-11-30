@@ -44,6 +44,25 @@ pub struct WakeReport {
 /// running Zed either claims the mail itself (spawn/resume on) or has the
 /// setting off, and launching it again changes nothing.
 pub fn tick(mailroom: &Mailroom, now: chrono::DateTime<chrono::Utc>) -> Result<WakeReport> {
+    tick_impl(mailroom, now, None)
+}
+
+/// Test-only entry: injects the launch outcome (issue 085) without any
+/// global state, so parallel tests cannot steal each other's stub.
+#[cfg(test)]
+fn tick_with_launch_stub(
+    mailroom: &Mailroom,
+    now: chrono::DateTime<chrono::Utc>,
+    launch_stub: Option<bool>,
+) -> Result<WakeReport> {
+    tick_impl(mailroom, now, launch_stub)
+}
+
+fn tick_impl(
+    mailroom: &Mailroom,
+    now: chrono::DateTime<chrono::Utc>,
+    launch_stub: Option<bool>,
+) -> Result<WakeReport> {
     if !mailroom.live_agents().is_empty() {
         return Ok(WakeReport {
             candidates: Vec::new(),
@@ -84,7 +103,7 @@ pub fn tick(mailroom: &Mailroom, now: chrono::DateTime<chrono::Utc>) -> Result<W
             woke: false,
         });
     }
-    let launched = match launch(&candidates) {
+    let launched = match launch(&candidates, launch_stub) {
         Ok(()) => true,
         // The promotion already happened (tick's inbox scan promotes due
         // mail as a side effect): a missing launch command — the Windows
@@ -129,7 +148,19 @@ fn is_past_grace(envelope: &crate::Envelope, now: chrono::DateTime<chrono::Utc>)
 /// agent-mail is a runtime-free std binary; the smol-preferring lint targets
 /// async gpui code.
 #[allow(clippy::disallowed_methods)]
-fn launch(candidates: &[String]) -> Result<()> {
+fn launch(candidates: &[String], launch_stub: Option<bool>) -> Result<()> {
+    // Issue 085: the test seam rides the call chain as a value (never a
+    // process-global): when armed, `launch` neither resolves the environment
+    // nor spawns anything - it reports the armed outcome instead, so a
+    // fixture can exercise the wake and the failed-launch postures without
+    // ever starting a real editor (the 084 run spawned the box's configured
+    // `AGENT_MAIL_WAKE_COMMAND` from inside `cargo test`).
+    if let Some(launches) = launch_stub {
+        return match launches {
+            true => Ok(()),
+            false => bail!("launch stub: injected failure (issue 085)"),
+        };
+    }
     let argv = launch_argv()?;
     println!(
         "zed-wake: launching {:?} for {}",
@@ -245,18 +276,40 @@ mod tests {
 
         // Fresh mail: a running Zed might still claim it, so hold off.
         assert!(!tick(&room, now).unwrap().woke);
-        // Past grace with no live Zed: wake. A platform without a default
-        // launch command (Windows, no AGENT_MAIL_WAKE_COMMAND) still ticks
-        // Ok — the promotion already happened, it just cannot launch (issue
-        // 072) — so `woke` stays false there and the cooldown never arms.
-        let wake_tick = tick(&room, now + grace()).unwrap();
-        assert_eq!(wake_tick.woke, cfg!(target_os = "macos"), "{wake_tick:?}");
-        // Cooldown suppresses the next tick only after a real launch.
+        // Past grace with no live Zed: wake. The stub (issue 085) stands in
+        // for the resolved launch command, so this holds on every platform
+        // and the fixture never spawns a real editor - a box with
+        // AGENT_MAIL_WAKE_COMMAND configured used to get its editor launched
+        // from inside `cargo test`, and the env-driven `woke` read red here.
+        let wake_tick = tick_with_launch_stub(&room, now + grace(), Some(true)).unwrap();
+        assert!(wake_tick.woke, "{wake_tick:?}");
+        // The launch arms the cooldown; the next past-grace tick within
+        // COOLDOWN suppresses.
         assert_eq!(
             tick(&room, now + grace() + grace()).unwrap().woke,
             false,
-            "no launch happened on this platform"
+            "the launch did not arm the cooldown"
         );
+    }
+
+    #[test]
+    fn a_failed_launch_promotes_without_waking_or_arming_the_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(dir.path());
+        send_mail(&room, "task-foo", "run me on a rig with Zed closed");
+        let now = chrono::Utc::now();
+
+        // The issue 072 posture, hermetically: a platform (or box) without
+        // a launch command still ticks Ok - the promotion already happened,
+        // `woke` stays false, and the cooldown never arms, so the next
+        // past-grace tick tries again instead of waiting out the window.
+        let report = tick_with_launch_stub(&room, now + grace(), Some(false)).unwrap();
+        assert!(!report.woke, "{report:?}");
+        assert_eq!(report.candidates, vec!["task-foo".to_string()]);
+        let again =
+            tick_with_launch_stub(&room, now + grace() + grace() + grace(), Some(false)).unwrap();
+        assert!(!again.woke, "the tick must stay fail-loud-quiet, not error");
+        assert_eq!(again.candidates, vec!["task-foo".to_string()]);
     }
 
     #[test]
