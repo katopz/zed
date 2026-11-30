@@ -1,5 +1,5 @@
 # 048 — amo as rig orchestrator: zero-token watchdog + exception-driven LLM
-Status: DONE — W1 + W2 live on amo (launchd, runtime A via Zed's bundled Claude Code, sonnet, lean context ~$0.006/run)
+Status: DONE except the Idle rule (unbuilt — zed issue 085) — W1 + W2 live on amo (launchd, runtime A via Zed's bundled Claude Code, sonnet, lean context ~$0.006/run)
 
 ## Goal
 amo (always on, builder) becomes the orchestrator instead of m3/the owner:
