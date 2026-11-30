@@ -537,10 +537,12 @@ pub fn housekeeping_prompt(detail: &str, rig: &str, budget: usize) -> String {
          {detail}\n\
          \n\
          Checklist, in priority order — skip anything genuinely gated, never invent work:\n\
-         1. Git hygiene: fast-forward sync the fleet repos (`~/git`; `E:/git` on Windows); prune \
-         merged branches, worktrees not in use as any process cwd, and stale `/tmp/<plan>` build \
-         dirs. Never drop stashes — report them. bmo has no Zed: its sweep runs from here via \
-         `agent-mail rig run bmo --shared -- <command>`.\n\
+         1. Git hygiene: the watchdog already queues `agent-mail rig sync` on every Unix job rig \
+         every 30 min (fast-forwards, stale `Cargo.lock` restores, off-branch returns); act only on \
+         its residue — `rig sync --dry-run` lists DIRTY/UNPUSHED/IN-USE/FAILED clones (bmo via \
+         `agent-mail rig run bmo --shared -- agent-mail rig sync --dry-run`; `E:/git` on Windows \
+         keeps its gitsync task). Prune merged branches, worktrees not in use as any process cwd, \
+         and stale `/tmp/<plan>` build dirs. Never drop stashes — report them.\n\
          2. Boundary check-up: run the boundary-guard check for each repo you touch; fix or file \
          drift.\n\
          3. Repo queues: the incident repo first, then every non-zero count in \

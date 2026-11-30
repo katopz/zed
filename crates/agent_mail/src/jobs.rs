@@ -2026,7 +2026,7 @@ impl Mailroom {
 
     /// The SSH/local enqueue of one spec onto `rig_name` (the `rig run`
     /// remote path — the executor rig writes its own queue file).
-    fn enqueue_on_rig(&self, rig_name: &str, spec: &JobSpec) -> Result<()> {
+    pub(crate) fn enqueue_on_rig(&self, rig_name: &str, spec: &JobSpec) -> Result<()> {
         let rigs = self.rigs()?;
         if rig_name == rigs.self_rig {
             return self.enqueue_job(spec).map(|_| ());

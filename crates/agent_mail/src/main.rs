@@ -1,6 +1,7 @@
 use agent_mail::{Address, Mailroom, decode_payload, render};
 use anyhow::{Context as _, Result, bail};
 use std::io::{IsTerminal as _, Read as _};
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
 agent-mail — message coding agents on other machines (and this one) over SSH
@@ -67,6 +68,16 @@ USAGE:
                                    re-tier a queued job in place: new order without a
                                    cancel — id, key, and notifies all survive. This is how
                                    the orchestrator rearranges a jammed queue.
+  agent-mail rig sync [--dry-run] [--root PATH]
+                                   fast-forward this rig's ~/git clones (issue 086); dirty,
+                                   unpushed and live-checkout clones are only reported. The
+                                   watchdog queues it on every job rig every 30 min.
+  agent-mail rig branch-check [--root PATH] [--idle-hours N] [--no-test] [--no-mail]
+                                   test-rebase every parked origin branch (unmerged, idle
+                                   > N h, default 24) onto origin/develop in a throwaway
+                                   detached worktree + check/test its touched crates; mails
+                                   CLEAN+GREEN / CLEAN+RED / CONFLICT to the orchestrator.
+                                   Never pushes; no branch ref moves. Watchdog: daily.
   agent-mail rig move <RIG> <ID> <TARGET|auto> [--force-exclusive]
                                    re-home a QUEUED job to another rig (issue 085): id, key,
                                    notify, est, and title all survive; the key's referee
@@ -406,6 +417,77 @@ fn run(args: Vec<String>) -> Result<i32> {
                 println!("released");
                 Ok(0)
             }
+            Some("branch-check") => {
+                let mut root: Option<PathBuf> = None;
+                let mut idle = agent_mail::branch_upkeep::DEFAULT_IDLE;
+                let (mut run_checks, mut mail) = (true, true);
+                while let Some(arg) = args.next() {
+                    match arg.as_str() {
+                        "--root" => root = Some(args.next().context("--root needs a path")?.into()),
+                        "--idle-hours" => {
+                            let hours: u64 = args
+                                .next()
+                                .context("--idle-hours needs a number")?
+                                .parse()
+                                .context("--idle-hours needs a number")?;
+                            idle = std::time::Duration::from_secs(hours * 3600);
+                        }
+                        "--no-test" => run_checks = false,
+                        "--no-mail" => mail = false,
+                        other => bail!(
+                            "unexpected argument {other:?}; usage: rig branch-check [--root PATH] [--idle-hours N] [--no-test] [--no-mail]"
+                        ),
+                    }
+                }
+                let root = match root {
+                    Some(root) => root,
+                    None => Path::new(&std::env::var("HOME").context("HOME unset")?).join("git"),
+                };
+                let state = agent_mail::branch_upkeep::state_dir(&room);
+                let cache = agent_mail::branch_upkeep::load_cache(&state);
+                let reports =
+                    agent_mail::branch_upkeep::check_workspace(&root, &state, idle, run_checks, &cache)?;
+                agent_mail::branch_upkeep::save(&state, &reports)?;
+                let table = agent_mail::branch_upkeep::report(&reports);
+                println!("{table}");
+                if mail && !reports.is_empty() {
+                    let rigs = room.rigs()?;
+                    let orchestrator = rigs.orchestrator.clone().unwrap_or(rigs.self_rig.clone());
+                    let to = Address::parse(&format!(
+                        "{}@{orchestrator}",
+                        agent_mail::watch::ORCHESTRATOR_INBOX
+                    ))?;
+                    let body = format!(
+                        "Branch upkeep (issue 086 B) from {}: route each parked branch — CLEAN+GREEN: mail \
+                         its owner lane \"rebases clean and green, land it\" (owner lease dead → offer it to \
+                         a free agent); CONFLICT/RED: mail the owner the files while the drift is small; \
+                         dead > 7 d with no owner → propose `archive/<branch>` tag + remote delete in your \
+                         escalation, never silently. Never push a rebased branch.\n\n{}",
+                        rigs.self_rig,
+                        &table[..table.floor_char_boundary(12_000)]
+                    );
+                    room.send(&room.compose(&to, "branch-check", body, None)?)?;
+                }
+                Ok(0)
+            }
+            Some("sync") => {
+                let mut dry_run = false;
+                let mut root: Option<PathBuf> = None;
+                while let Some(arg) = args.next() {
+                    match arg.as_str() {
+                        "--dry-run" => dry_run = true,
+                        "--root" => root = Some(args.next().context("--root needs a path")?.into()),
+                        other => bail!("unexpected argument {other:?}; usage: rig sync [--dry-run] [--root PATH]"),
+                    }
+                }
+                let root = match root {
+                    Some(root) => root,
+                    None => Path::new(&std::env::var("HOME").context("HOME unset")?).join("git"),
+                };
+                let outcomes = agent_mail::sync::sync_workspace(&root, dry_run)?;
+                println!("{}", agent_mail::sync::report(&outcomes));
+                Ok(0)
+            }
             Some("watch") => {
                 let mut force = false;
                 for arg in args.by_ref() {
@@ -436,12 +518,14 @@ fn run(args: Vec<String>) -> Result<i32> {
                 let report = agent_mail::watch::tick(&room, force)?;
                 if report.ran {
                     println!(
-                        "{} tick: {} event(s), {} incident(s), {} sent to the orchestrator, {} escalated",
+                        "{} tick: {} event(s), {} incident(s), {} sent to the orchestrator, {} escalated, {} moved, {} rig sync(s) queued",
                         chrono::Local::now().format("%Y-%m-%d %H:%M"),
                         report.events,
                         report.incidents,
                         report.woke,
-                        report.escalated
+                        report.escalated,
+                        report.moved,
+                        report.synced
                     );
                 }
                 Ok(0)

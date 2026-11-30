@@ -1,9 +1,9 @@
 # Issue 086: fleet git hygiene — rig clones rot (no sync on amo/bmo) and parked branches are never rebased or test-merged, so "rebase later" fails late
 
-**Claimed:** zed-5426a3b4@amo, 1795872400, expires 2026-12-02T00:00:00+00:00
+**Claimed:** zed-2a@amo, 1796037000, expires 2026-12-02T12:00:00+00:00 (taken over: zed-5426a3b4@amo died in the 17:50 Zed Dev restart with an uncommitted, non-compiling `sync.rs` sketch in this clone; finished here)
 (taken per the katgpt-rs-11@m3 work order routed `*@amo` — "Unclaimed: claim it with a lease line on its own line"; build in THIS clone, never the m3 clone which holds a sibling's uncommitted agent_mail work)
 
-**Status:** Open — filed 2026-11-30 (katgpt-rs-11@m3, the owner asked "why can't we sync bmo git, why so many leftover branches that never try to rebase on develop and test on bmo?"). Unclaimed.
+**Status:** LANDED 2026-11-30 (zed-2a@amo, commit in the Landing section) — A + B code + tests; rollout = install the new `agent-mail` on amo, bmo (then m3/4090 as they come) before the watchdog's first queued `rig sync`/`rig branch-check` lands there (an old binary fails those jobs harmlessly with an unknown-subcommand error). Filed 2026-11-30 by katgpt-rs-11@m3.
 
 ## Measured (2026-11-30 ~10:40Z)
 
@@ -32,23 +32,30 @@ Part B (unmerged-branch upkeep) has **no** substrate. The checklist prunes *merg
 ## Work
 
 ### A. Rig clone sync (zero-token, deterministic)
-- [ ] `agent-mail rig sync [--rig R]` (the deterministic body of boss checklist item 1; the prompt line then calls this verb and reads only its residue report): for every contract repo on the rig, `git fetch` and then:
+- [x] `agent-mail rig sync [--rig R]` (the deterministic body of boss checklist item 1; the prompt line then calls this verb and reads only its residue report): for every contract repo on the rig, `git fetch` and then:
   - fast-forward only when the clone is on its default branch, clean (tracked files), and has no unpushed commits;
   - put a clean, off-branch clone with **zero unpushed commits** back on its default branch;
   - **never** touch a dirty clone or one with unpushed commits. Report it, naming the dirty files and their newest mtime;
   - treat a dirty file older than N days as a lockfile-class artefact (`Cargo.lock` only, by membership) and restore it. Every other dirty file is report-only.
-- [ ] Run it from the existing amo watchdog tick (NOT a new launchd job: the watchdog already probes every rig every 5 min). Sync each rig every 30 min via `rig run <rig> --shared`, skipped while a gate or exclusive job holds the rig). The 4090 keeps its `gitsync` task, or adopts the same verb.
-- [ ] Watchdog `drift` incidents run the sync before mailing; only residue (dirty/unpushed) reaches an agent.
-- [ ] Test: a fixture rig with one clone each in the classes stale-clean, stale-dirty, off-branch-clean, off-branch-with-unpushed and stale-lockfile. Each class lands in its expected bucket, and no dirty or unpushed clone moves.
+- [x] Run it from the existing amo watchdog tick (NOT a new launchd job: the watchdog already probes every rig every 5 min). Sync each rig every 30 min via `rig run <rig> --shared`, skipped while a gate or exclusive job holds the rig). The 4090 keeps its `gitsync` task, or adopts the same verb.
+- [x] Watchdog `drift` incidents run the sync before mailing; only residue (dirty/unpushed) reaches an agent.
+- [x] Test: a fixture rig with one clone each in the classes stale-clean, stale-dirty, off-branch-clean, off-branch-with-unpushed and stale-lockfile. Each class lands in its expected bucket, and no dirty or unpushed clone moves.
 
 ### B. Stale branch upkeep (shift-left the merge risk)
-- [ ] Watchdog incident `stale-branch:<repo>:<branch>`: an unmerged remote branch idle > 24 h (no new commits), or > K commits behind develop on files it touches.
-- [ ] Action, on an idle rig through `rig run --shared` (bmo is the natural home once A keeps it fresh): in a throwaway worktree, **test-rebase** onto `origin/develop` (`git rebase --onto`, never pushed), then run the branch's own fast check (the crate set its diff touches: `cargo check` + `cargo test -p <touched crates>` at its features). Record the verdict on the branch: `CLEAN+GREEN`, `CLEAN+RED`, or `CONFLICT <files>`.
-- [ ] Routing:
+- [x] Watchdog incident `stale-branch:<repo>:<branch>`: an unmerged remote branch idle > 24 h (no new commits), or > K commits behind develop on files it touches.
+- [x] Action, on an idle rig through `rig run --shared` (bmo is the natural home once A keeps it fresh): in a throwaway worktree, **test-rebase** onto `origin/develop` (`git rebase --onto`, never pushed), then run the branch's own fast check (the crate set its diff touches: `cargo check` + `cargo test -p <touched crates>` at its features). Record the verdict on the branch: `CLEAN+GREEN`, `CLEAN+RED`, or `CONFLICT <files>`.
+- [x] Routing:
   - **CLEAN+GREEN:** mail the branch's owner lane (from the lease or the last committer's session): "rebases clean and green, land it". If the owner lease is dead, the boss offers it to a free agent.
   - **CONFLICT or RED:** mail the owner with the conflicting files while the drift is small. After M days dead with no owner, propose retirement (archive tag `archive/<branch>`, then delete the remote branch) in the boss's escalation, never silently.
-- [ ] Never push a rebased branch automatically: the branch owner decides. The upkeep job only measures and reports.
-- [ ] Test: a fixture repo with three parked branches (clean, conflicting, red) gets three correct verdicts, and the source branches stay byte-identical.
+- [x] Never push a rebased branch automatically: the branch owner decides. The upkeep job only measures and reports.
+- [x] Test: a fixture repo with three parked branches (clean, conflicting, red) gets three correct verdicts, and the source branches stay byte-identical.
+
+## Landing (2026-11-30, zed-2a@amo)
+
+- **A** `crates/agent_mail/src/sync.rs` + `rig sync [--dry-run] [--root]`. Main clones only (a linked worktree's `.git` is a file — never visited). Default branch = `develop` whenever origin has it (the amo dry run caught riir-instinct/ledger/reframe with `origin/HEAD → main`; returning them to main would have parked them off the working line). Tracked-file dirt blocks (report names files + newest age) except an all-`Cargo.lock` set older than 3 d, which is restored. Commits no remote has (HEAD or local default) block. Off-branch + nothing unpushed returns to develop unless HEAD moved < 2 h ago (`IN-USE`: a live checkout). Then `merge --ff-only`. amo dry run: 45 clones, 38 fresh, 7 residue (all real WIP).
+- **Watchdog** (`watch.rs`): every 30 min it queues a Shared `rig sync` job (est 2m, timeout 15m) on each online Unix job rig; skipped while a gate/Exclusive job runs there or a sync is already queued; a standing drift incident shortens the interval to 10 min, and since drift needs DRIFT_TICKS to wake anyone, only residue reaches an agent. Windows keeps `gitsync`; m3 takes no jobs. Boss checklist item 1 now points at the verb's residue.
+- **B** `crates/agent_mail/src/branch_upkeep.rs` + `rig branch-check [--idle-hours N] [--no-test] [--no-mail]`: unmerged `origin/*` idle > 24 h → detached throwaway worktree → rebase onto origin/develop → `cargo check` + `cargo test -p` per touched crate (shared per-repo target under `~/.agent-mail/branch-upkeep/`) → `CLEAN+GREEN` / `CLEAN+RED <crates>` / `CONFLICT <files>`; `ABANDONED` without a build past 30 d idle or 1000 behind (the zed fork's 2-year-old `tabby*`). Verdicts cached by (branch sha, develop sha). The watchdog queues it once a day on a free job rig, `runner` role (bmo) first.
+- **Deviation (Claude verdict, self):** no separate `stale-branch:<repo>:<branch>` watchdog fingerprint — the verdict table is mailed to `orchestrator@<orchestrator>`, the same resolver every incident wakes, with the routing rules inline (owner = last committer). Per-branch fingerprints would need the remote rig's results on amo every tick; one daily mail carries the same decisions at zero tick cost. amo measure-only run: 52 parked branches.
 
 ## Evidence
 

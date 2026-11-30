@@ -45,6 +45,13 @@ const DRIFT_TICKS: u32 = 6;
 /// measured with an ~8h wait against an empty rig; half an hour of queue is
 /// normal tiering, not an incident.
 const IDLE_RIG_WAIT_SECS: u64 = 30 * 60;
+/// Issue 086: every job rig's `~/git` clones are fast-forwarded this often
+/// by a queued `rig sync` job, and sooner (at most this often) while a drift
+/// incident stands.
+const SYNC_INTERVAL_MS: i64 = 30 * 60 * 1000;
+const DRIFT_SYNC_MIN_MS: i64 = 10 * 60 * 1000;
+/// Issue 086 B: parked-branch upkeep runs once a day on one free job rig.
+const BRANCH_CHECK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 const TICK_LOCK_STALE: Duration = Duration::from_secs(10 * 60);
 const BACKLOG_ITEMS: usize = 8;
 /// A thread auto_prompt touched this recently is auto_prompt's to continue
@@ -142,6 +149,12 @@ struct WatchState {
     last_tick_ms: i64,
     #[serde(default)]
     incidents: BTreeMap<String, IncidentState>,
+    /// When the watchdog last queued `rig sync` on each rig (issue 086).
+    #[serde(default)]
+    last_sync_ms: BTreeMap<String, i64>,
+    /// When the watchdog last queued `rig branch-check` (issue 086 B).
+    #[serde(default)]
+    last_branch_check_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -437,6 +450,8 @@ pub struct TickReport {
     /// Only `--movable` jobs move; a refused move leaves the incident to the
     /// ordinary wake/escalate ladder.
     pub moved: usize,
+    /// Rigs a `rig sync` job was queued on this tick (issue 086).
+    pub synced: usize,
 }
 
 /// One watchdog tick. Exits immediately unless the interval elapsed, a
@@ -472,6 +487,41 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
     let rigs = mailroom.rigs()?;
     let results = rig::status(mailroom, &[])?;
     let mut incidents = detect(&results, &rigs, &events, interval_ms);
+    // Issue 086: drift is mostly stale clones, which a sync fixes with no
+    // tokens; the incident only reaches an agent if it outlives DRIFT_TICKS,
+    // i.e. the sync left residue (dirty/unpushed/live checkouts).
+    let drift = incidents
+        .iter()
+        .any(|incident| incident.fingerprint == "drift");
+    let mut synced = 0;
+    for rig_name in sync_due_rigs(&results, &rigs, &state.last_sync_ms, now, drift) {
+        let spec = sync_job_spec(&rigs, &rig_name);
+        match mailroom.enqueue_on_rig(&rig_name, &spec) {
+            Ok(()) => {
+                state.last_sync_ms.insert(rig_name, now);
+                synced += 1;
+            }
+            Err(error) => eprintln!("[watch] queueing rig sync on {rig_name} failed: {error:#}"),
+        }
+    }
+    if now - state.last_branch_check_ms >= BRANCH_CHECK_INTERVAL_MS
+        && let Some(rig_name) = branch_check_rig(&results, &rigs)
+    {
+        let mut spec = sync_job_spec(&rigs, &rig_name);
+        spec.title = crate::branch_upkeep::BRANCH_CHECK_JOB_TITLE.into();
+        spec.argv.truncate(2);
+        spec.argv.push("branch-check".into());
+        spec.est_secs = Some(60 * 60);
+        spec.timeout_secs = Some(4 * 60 * 60);
+        spec.needs.cores = 4.0;
+        spec.needs.mem_gb = 8.0;
+        match mailroom.enqueue_on_rig(&rig_name, &spec) {
+            Ok(()) => state.last_branch_check_ms = now,
+            Err(error) => {
+                eprintln!("[watch] queueing rig branch-check on {rig_name} failed: {error:#}")
+            }
+        }
+    }
 
     // The boss lane (plan 056): deterministic queue-ownership, false-stop and
     // stale-mail rules over the same snapshot. Its incidents skip the LLM
@@ -524,6 +574,7 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         ran: true,
         events: events.len(),
         incidents: incidents.len(),
+        synced,
         ..TickReport::default()
     };
     let mut to_wake = Vec::new();
@@ -625,6 +676,115 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         report.escalated = to_escalate.len();
     }
     Ok(report)
+}
+
+/// Rigs due a `rig sync` job (issue 086): online, Unix (the 4090 keeps its
+/// `gitsync` scheduled task), taking jobs, past the interval (or the shorter
+/// drift interval), with no sync already queued or running, and no gate or
+/// Exclusive job running — those read sibling clones, which must not move
+/// under them. Pure, so the gating stays testable without a fleet.
+fn sync_due_rigs(
+    results: &[(String, Result<RigProbe>, Duration)],
+    rigs: &crate::Rigs,
+    last_sync_ms: &BTreeMap<String, i64>,
+    now: i64,
+    drift: bool,
+) -> Vec<String> {
+    let interval = match drift {
+        true => DRIFT_SYNC_MIN_MS,
+        false => SYNC_INTERVAL_MS,
+    };
+    results
+        .iter()
+        .filter_map(|(name, outcome, _)| outcome.as_ref().ok().map(|probe| (name, probe)))
+        .filter(|(_, probe)| probe.os != "windows")
+        .filter(|(name, _)| {
+            rigs.rigs
+                .get(name.as_str())
+                .is_some_and(|rig| rig.accepts_jobs)
+        })
+        .filter(|(name, _)| {
+            last_sync_ms
+                .get(name.as_str())
+                .is_none_or(|last| now - last >= interval)
+        })
+        .filter(|(_, probe)| {
+            let title = |job: &crate::jobs::JobLine| {
+                job.title.clone().unwrap_or_else(|| job.text.clone())
+            };
+            let already_queued = probe
+                .running
+                .iter()
+                .chain(&probe.queued)
+                .any(|job| title(job) == crate::sync::SYNC_JOB_TITLE);
+            let holds_clones = probe.running.iter().any(|job| {
+                job.lane.as_deref() == Some("Exclusive")
+                    || title(job).to_lowercase().contains("gate")
+            });
+            !already_queued && !holds_clones
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Where today's branch upkeep runs: a free Unix job rig (the same gates as
+/// the sync, ignoring its interval), the `runner` role first — bmo is the
+/// natural home, its clones kept fresh by the sync — else the first by name.
+fn branch_check_rig(
+    results: &[(String, Result<RigProbe>, Duration)],
+    rigs: &crate::Rigs,
+) -> Option<String> {
+    let busy_with_upkeep = results.iter().any(|(_, outcome, _)| {
+        outcome.as_ref().is_ok_and(|probe| {
+            probe.running.iter().chain(&probe.queued).any(|job| {
+                job.title.as_deref() == Some(crate::branch_upkeep::BRANCH_CHECK_JOB_TITLE)
+            })
+        })
+    });
+    if busy_with_upkeep {
+        return None;
+    }
+    let free = sync_due_rigs(results, rigs, &BTreeMap::new(), 0, false);
+    let runner = free.iter().find(|name| {
+        rigs.rigs
+            .get(name.as_str())
+            .and_then(|rig| rig.role.as_deref())
+            == Some("runner")
+    });
+    runner.or(free.first()).cloned()
+}
+
+fn sync_job_spec(rigs: &crate::Rigs, rig_name: &str) -> crate::jobs::JobSpec {
+    let bin = rigs
+        .rigs
+        .get(rig_name)
+        .and_then(|rig| rig.bin.clone())
+        .unwrap_or_else(|| "agent-mail".into());
+    crate::jobs::JobSpec {
+        id: uuid::Uuid::now_v7().to_string(),
+        lane: crate::jobs::Lane::Shared,
+        title: crate::sync::SYNC_JOB_TITLE.into(),
+        argv: vec![bin, "rig".into(), "sync".into()],
+        payload_declared: Vec::new(),
+        cwd: None,
+        needs: crate::jobs::Needs {
+            cores: 1.0,
+            mem_gb: 1.0,
+            ..crate::jobs::Needs::default()
+        },
+        key: None,
+        notify: None,
+        notify_mode: crate::MailMode::Queued,
+        timeout_secs: Some(15 * 60),
+        worktree: None,
+        verify: None,
+        result_path: None,
+        est_secs: Some(120),
+        urgent: false,
+        movable: false,
+        moved_from: None,
+        submitted_at: chrono::Utc::now().to_rfc3339(),
+    }
 }
 
 struct TickLock(PathBuf);
@@ -1504,6 +1664,67 @@ mod tests {
             source: None,
             lstart_epoch: None,
         }
+    }
+
+    #[test]
+    fn sync_is_due_only_on_free_unix_job_rigs_past_the_interval() {
+        let with_running = |rig: &str, title: &str, lane: &str| {
+            let mut busy = probe(rig);
+            let mut line = queued_line("r", 1);
+            line.title = Some(title.into());
+            line.lane = Some(lane.into());
+            busy.running.push(line);
+            busy
+        };
+        let mut windows = probe("4090");
+        windows.os = "windows".into();
+        let rigs: crate::Rigs = serde_json::from_str(
+            r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]},
+                "m3":{"ssh":[],"accepts_jobs":false},"4090":{"ssh":[]},"gated":{"ssh":[]},
+                "bench":{"ssh":[]},"syncing":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        let results: Vec<(String, Result<RigProbe>, Duration)> = vec![
+            ("amo".into(), Ok(probe("amo")), Duration::ZERO),
+            ("bmo".into(), Ok(probe("bmo")), Duration::ZERO),
+            ("m3".into(), Ok(probe("m3")), Duration::ZERO),
+            ("4090".into(), Ok(windows), Duration::ZERO),
+            ("gated".into(), Ok(with_running("gated", "i1278 gate+LAND", "Shared")), Duration::ZERO),
+            ("bench".into(), Ok(with_running("bench", "cell", "Exclusive")), Duration::ZERO),
+            (
+                "syncing".into(),
+                Ok(with_running("syncing", crate::sync::SYNC_JOB_TITLE, "Shared")),
+                Duration::ZERO,
+            ),
+            ("down".into(), Err(anyhow::anyhow!("offline")), Duration::ZERO),
+        ];
+        let now = 100 * 60 * 1000;
+        let mut last = BTreeMap::new();
+        assert_eq!(
+            sync_due_rigs(&results, &rigs, &last, now, false),
+            vec!["amo".to_string(), "bmo".to_string()]
+        );
+
+        last.insert("amo".to_string(), now - 15 * 60 * 1000);
+        last.insert("bmo".to_string(), now - 5 * 60 * 1000);
+        assert!(sync_due_rigs(&results, &rigs, &last, now, false).is_empty());
+        assert_eq!(
+            sync_due_rigs(&results, &rigs, &last, now, true),
+            vec!["amo".to_string()],
+            "a drift incident shortens the interval, but never below the drift floor"
+        );
+
+        let mut runner_rigs = rigs.clone();
+        if let Some(bmo) = runner_rigs.rigs.get_mut("bmo") {
+            bmo.role = Some("runner".into());
+        }
+        assert_eq!(branch_check_rig(&results, &runner_rigs).as_deref(), Some("bmo"));
+        assert_eq!(branch_check_rig(&results, &rigs).as_deref(), Some("amo"));
+
+        let spec = sync_job_spec(&rigs, "bmo");
+        assert_eq!(spec.argv, ["agent-mail", "rig", "sync"]);
+        assert_eq!(spec.lane, crate::jobs::Lane::Shared);
+        assert!(!spec.movable, "a sync job is about its own rig's clones");
     }
 
     #[test]

@@ -7,8 +7,10 @@
 //! scan, done by Claude Code hooks or by `agent-mail recv`.
 
 pub mod boss;
+pub mod branch_upkeep;
 pub mod jobs;
 pub mod rig;
+pub mod sync;
 #[cfg(feature = "tui")]
 pub mod tui;
 pub mod verify;
