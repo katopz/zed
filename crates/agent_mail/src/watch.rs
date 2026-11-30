@@ -40,6 +40,11 @@ const BOSS_REWAKE_CAP: u32 = 3;
 /// Drift must persist this many ticks: agents push all day, so a passing
 /// difference between rigs is normal.
 const DRIFT_TICKS: u32 = 6;
+/// Issue 085: a queued Shared job's estimated wait ahead of it on its own rig
+/// must exceed this before the idle-rig incident fires. The incident was
+/// measured with an ~8h wait against an empty rig; half an hour of queue is
+/// normal tiering, not an incident.
+const IDLE_RIG_WAIT_SECS: u64 = 30 * 60;
 const TICK_LOCK_STALE: Duration = Duration::from_secs(10 * 60);
 const BACKLOG_ITEMS: usize = 8;
 /// A thread auto_prompt touched this recently is auto_prompt's to continue
@@ -428,6 +433,10 @@ pub struct TickReport {
     pub incidents: usize,
     pub woke: usize,
     pub escalated: usize,
+    /// Queued jobs the watchdog itself re-homed to an idle rig (issue 085).
+    /// Only `--movable` jobs move; a refused move leaves the incident to the
+    /// ordinary wake/escalate ladder.
+    pub moved: usize,
 }
 
 /// One watchdog tick. Exits immediately unless the interval elapsed, a
@@ -536,7 +545,34 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             });
         match gate_round(entry, incident, now, cooldown_ms) {
             RoundGate::Wait => {}
-            RoundGate::Wake => to_wake.push(incident.clone()),
+            RoundGate::Wake => {
+                // Issue 085 auto-move: a movable queued job the idle-rig rule
+                // fires for is re-homed by the watchdog itself — zero tokens,
+                // no wake. The same gates apply (min_ticks + cooldown), and a
+                // refused move falls through to the ordinary wake ladder (the
+                // escalation ladder covers a persistent refusal). Pinned jobs
+                // never move; their incident wakes the orchestrator to mail.
+                if let Some((busy, job_id)) = idle_rig_parts(&incident.fingerprint)
+                    && movable_queued(&results, &job_id)
+                {
+                    let action = agent_mail_jobs_move(quiet_of(&incident.fingerprint), false);
+                    match mailroom.job_on_rig(&busy, &job_id, action) {
+                        Ok(report_line) => {
+                            report.moved += 1;
+                            eprintln!("[watch] {report_line}");
+                            // Resolved by our own act: the next probe drops the
+                            // job from the busy queue and the incident clears.
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[watch] auto-move of {job_id} refused — falling back to mail: {error:#}"
+                            );
+                        }
+                    }
+                }
+                to_wake.push(incident.clone());
+            }
             RoundGate::Escalate => to_escalate.push(incident.clone()),
         }
     }
@@ -801,6 +837,101 @@ pub fn detect(
         }
     }
 
+    // Issue 085 (plan 048's Idle rule, finally built): a QUIET, EMPTY rig
+    // while another rig queues a fitting Shared job whose wait ahead exceeds
+    // the threshold. Per (quiet, job) fingerprint — the cooldown is per
+    // pair+job. Movable jobs all fire (each may be re-homed); pinned jobs
+    // fire once per (quiet, busy) pair — the earliest one — because their
+    // only remedy is a human, and ten mails saying the same thing is noise.
+    // m3 is excluded by `accepts_jobs` (its rigs.json entry takes no jobs).
+    for (quiet_name, quiet_probe) in &online {
+        let Some(quiet_rig) = rigs.rigs.get(*quiet_name) else {
+            continue;
+        };
+        if !quiet_rig.accepts_jobs
+            || !quiet_probe.running.is_empty()
+            || !quiet_probe.queued.is_empty()
+            || !quiet_probe.quiet
+        {
+            continue;
+        }
+        for (busy_name, busy_probe) in &online {
+            if *busy_name == *quiet_name {
+                continue;
+            }
+            let mut fitting: Vec<&crate::jobs::JobLine> = busy_probe
+                .queued
+                .iter()
+                .filter(|line| line.lane.as_deref() == Some("Shared"))
+                .filter(|line| {
+                    // Fit = what a move would re-check: caps ⊆ quiet rig,
+                    // cores fit what the idle box can offer right now.
+                    let Some(cores) = line.needs_cores else {
+                        return false; // an old probe: no fit can be asserted
+                    };
+                    let free = quiet_probe.cores as f64 - quiet_probe.load1.unwrap_or(0.0);
+                    let caps_fit = line
+                        .needs_caps
+                        .iter()
+                        .all(|cap| quiet_rig.caps.iter().any(|own| own == cap));
+                    caps_fit && free >= cores
+                })
+                .collect();
+            fitting.sort_by_key(|line| line.position.unwrap_or(usize::MAX));
+            let wait_ahead = |line: &crate::jobs::JobLine| -> u64 {
+                // What is ahead of it on the busy rig: the running jobs'
+                // estimates (their remaining time is unknown — the full
+                // estimate is the upper bound) plus the queued ones before
+                // it. Un-estimated jobs count as the 1-hour placeholder the
+                // tiered-queue decree gives them.
+                let est = |secs: Option<u64>| secs.unwrap_or(3600);
+                let running: u64 = busy_probe.running.iter().map(|r| est(r.est_secs)).sum();
+                let ahead: u64 = busy_probe
+                    .queued
+                    .iter()
+                    .filter(|other| {
+                        other.position.unwrap_or(usize::MAX) < line.position.unwrap_or(usize::MAX)
+                    })
+                    .map(|other| est(other.est_secs))
+                    .sum();
+                running + ahead
+            };
+            let mut pinned_said = false;
+            for line in fitting {
+                if wait_ahead(line) <= IDLE_RIG_WAIT_SECS {
+                    continue;
+                }
+                if !line.movable {
+                    if pinned_said {
+                        continue;
+                    }
+                    pinned_said = true;
+                }
+                incidents.push(Incident {
+                    fingerprint: format!("idle-rig:{quiet_name}:{}", line.id),
+                    detail: format!(
+                        "idle rig {quiet_name} (quiet, empty) while {busy_name} queues {} \"{}\" \
+                         (est {}, ~{} ahead); notify {}: fix: `agent-mail rig move {busy_name} {} \
+                         {quiet_name}` ({})",
+                        line.id,
+                        line.title.as_deref().unwrap_or("?"),
+                        line.est_secs
+                            .map_or_else(|| "?".into(), |s| format!("{}s", s)),
+                        crate::jobs::format_secs(wait_ahead(line)),
+                        line.notify.as_deref().unwrap_or("(no address)"),
+                        line.id,
+                        match line.movable {
+                            true => "movable — the watchdog will re-home it",
+                            false => "pinned — a human moves it or resubmits",
+                        }
+                    ),
+                    min_ticks: 2,
+                    reset_key: None,
+                });
+            }
+        }
+    }
+
     // Drift: one repo + branch at different commits on different rigs. One
     // aggregate incident: agents push all day, so per-repo incidents would
     // flood the orchestrator with noise it cannot fix by mail.
@@ -872,6 +1003,51 @@ pub fn detect(
         });
     }
     incidents
+}
+
+/// The `(quiet_rig, job_id)` halves of an `idle-rig:<quiet>:<job>`
+/// fingerprint (issue 085). `None` for every other incident shape.
+fn idle_rig_parts(fingerprint: &str) -> Option<(String, String)> {
+    fingerprint
+        .strip_prefix("idle-rig:")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(quiet, job)| (quiet.to_string(), job.to_string()))
+}
+
+/// The quiet rig named by an `idle-rig:` fingerprint (its second half is the
+/// job id — the move target).
+fn quiet_of(fingerprint: &str) -> &str {
+    fingerprint
+        .strip_prefix("idle-rig:")
+        .and_then(|rest| rest.split_once(':'))
+        .map_or("", |(quiet, _)| quiet)
+}
+
+/// Whether `job_id` sits QUEUED somewhere movable (`--movable`, issue 085):
+/// only those the watchdog re-homes itself; pinned jobs get the mail.
+fn movable_queued(results: &[(String, Result<RigProbe>, Duration)], job_id: &str) -> bool {
+    results.iter().any(|(_, outcome, _)| {
+        outcome
+            .as_ref()
+            .ok()
+            .and_then(|probe| {
+                probe
+                    .queued
+                    .iter()
+                    .find(|line| line.id == job_id)
+                    .map(|line| line.movable)
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// The `rig move` action for an auto-move: target = the incident's quiet rig,
+/// never forced (exclusive jobs are reported, never auto-moved).
+fn agent_mail_jobs_move(quiet: &str, force: bool) -> crate::jobs::JobAction {
+    crate::jobs::JobAction::Move {
+        target: quiet.into(),
+        force,
+    }
 }
 
 /// Parked on the owner: a question, or the parked/awaiting wording session
@@ -1879,6 +2055,138 @@ mod tests {
         assert!(
             !report.ran,
             "no event and interval not elapsed: no probe, no tokens"
+        );
+    }
+
+    // ── Issue 085: the idle-rig incident ────────────────────────────
+
+    fn queued_line(id: &str, position: usize) -> crate::jobs::JobLine {
+        crate::jobs::JobLine {
+            id: id.into(),
+            text: format!("#{position} {id}"),
+            title: Some(format!("job {id}")),
+            lane: Some("Shared".into()),
+            position: Some(position),
+            minutes: None,
+            notify: Some("sub@amo".into()),
+            poisoned: 0,
+            poison_last_seen: None,
+            est_secs: Some(3600),
+            urgent: false,
+            needs_cores: Some(1.0),
+            needs_caps: Vec::new(),
+            movable: true,
+        }
+    }
+
+    #[test]
+    fn an_idle_rig_queues_a_fitting_shared_job_as_one_incident() {
+        let rigs = rigs();
+        let mut busy = probe("bmo");
+        busy.running.push(crate::jobs::JobLine {
+            id: "running-1".into(),
+            text: "running".into(),
+            title: Some("the 932 guard".into()),
+            lane: Some("Exclusive".into()),
+            position: None,
+            minutes: Some(40),
+            notify: None,
+            poisoned: 0,
+            poison_last_seen: None,
+            est_secs: Some(8 * 3600),
+            urgent: false,
+            needs_cores: Some(1.0),
+            needs_caps: Vec::new(),
+            movable: false,
+        });
+        busy.queued.push(queued_line("job-a", 1));
+        let mut quiet = probe("amo");
+        quiet.quiet = true;
+        let results = vec![
+            ("bmo".to_string(), Ok(busy), Duration::ZERO),
+            ("amo".to_string(), Ok(quiet), Duration::ZERO),
+        ];
+        let incidents = detect(&results, &rigs, &[], 10 * 60_000);
+        let idle: Vec<&Incident> = incidents
+            .iter()
+            .filter(|incident| incident.fingerprint.starts_with("idle-rig:"))
+            .collect();
+        assert_eq!(idle.len(), 1, "one incident for one fitting job");
+        assert_eq!(idle[0].fingerprint, "idle-rig:amo:job-a");
+        assert!(idle[0].detail.contains("agent-mail rig move bmo job-a amo"));
+        assert!(idle[0].detail.contains("movable"));
+    }
+
+    #[test]
+    fn an_idle_rig_never_fires_without_a_fit_or_below_the_wait() {
+        let rigs = rigs();
+        let mut busy = probe("bmo");
+        let mut fitting = queued_line("job-a", 1);
+        fitting.est_secs = Some(10 * 60); // 10 min ahead — below the threshold
+        busy.queued.push(fitting);
+        let mut busy2 = probe("m3"); // m3 takes no jobs; but a busy NON-jobs rig is fine
+        let mut pinned = queued_line("job-p", 1);
+        pinned.movable = false;
+        pinned.needs_caps = vec!["cuda".into()]; // amo lacks cuda
+        busy2.queued.push(pinned);
+        busy2.queued.push({
+            let mut line = queued_line("job-q", 2);
+            line.lane = Some("Exclusive".into());
+            line
+        });
+        let results = vec![
+            ("bmo".to_string(), Ok(busy), Duration::ZERO),
+            ("m3".to_string(), Ok(busy2), Duration::ZERO),
+            ("amo".to_string(), Ok(probe("amo")), Duration::ZERO),
+        ];
+        let incidents = detect(&results, &rigs, &[], 10 * 60_000);
+        assert!(
+            incidents
+                .iter()
+                .all(|incident| !incident.fingerprint.starts_with("idle-rig:")),
+            "below-threshold, cap-mismatched, and exclusive jobs never fire: {incidents:?}"
+        );
+    }
+
+    #[test]
+    fn pinned_jobs_fire_once_per_pair_and_movable_ones_each() {
+        let rigs = rigs();
+        let mut busy = probe("bmo");
+        busy.running.push(crate::jobs::JobLine {
+            id: "running-1".into(),
+            text: "running".into(),
+            title: Some("the long exclusive".into()),
+            lane: Some("Exclusive".into()),
+            position: None,
+            minutes: Some(40),
+            notify: None,
+            poisoned: 0,
+            poison_last_seen: None,
+            est_secs: Some(8 * 3600),
+            urgent: false,
+            needs_cores: Some(1.0),
+            needs_caps: Vec::new(),
+            movable: false,
+        });
+        let mut pinned_a = queued_line("pin-a", 1);
+        pinned_a.movable = false;
+        let mut pinned_b = queued_line("pin-b", 2);
+        pinned_b.movable = false;
+        busy.queued.extend([pinned_a, pinned_b]);
+        let results = vec![
+            ("bmo".to_string(), Ok(busy), Duration::ZERO),
+            ("amo".to_string(), Ok(probe("amo")), Duration::ZERO),
+        ];
+        let incidents = detect(&results, &rigs, &[], 10 * 60_000);
+        let idle: Vec<&str> = incidents
+            .iter()
+            .filter(|incident| incident.fingerprint.starts_with("idle-rig:"))
+            .map(|incident| incident.fingerprint.as_str())
+            .collect();
+        assert_eq!(
+            idle,
+            vec!["idle-rig:amo:pin-a"],
+            "both pinned jobs sit behind an 8h estimate; only the earliest says it"
         );
     }
 }

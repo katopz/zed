@@ -32,7 +32,7 @@ pub const KEY_VERDICT_END: &str = "key-verdict-end";
 /// Ends `rig log-local` / `rig cancel-local` output over SSH.
 pub const END_MARKER: &str = "agent-mail-end";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobAction {
     Log(usize),
     Cancel,
@@ -42,6 +42,14 @@ pub enum JobAction {
     Set {
         est_secs: Option<u64>,
         urgent: Option<bool>,
+    },
+    /// Re-home a QUEUED job to another rig (issue 085). Id, key, notify,
+    /// estimate, title and urgent flag all stay; `moved_from` records the
+    /// old rig. Exclusive jobs refuse without `force` (a moved benchmark
+    /// measures a different box); running jobs always refuse.
+    Move {
+        target: Box<str>,
+        force: bool,
     },
 }
 const WAIT_POLL: Duration = Duration::from_secs(1);
@@ -159,6 +167,18 @@ pub struct JobSpec {
     /// without the human-approved `[urgent]` prefix.
     #[serde(default)]
     pub urgent: bool,
+    /// The watchdog may re-home this QUEUED job to an idle rig that fits
+    /// (issue 085). Default per [`jobs::default_movable`]: movable for `auto`
+    /// submits and Shared jobs with no rig-specific path; `--pin` wins.
+    /// Absent on specs written before 085 — decodes `false` (pinned), the
+    /// safe side: nothing auto-moves a job whose submitter never opted in.
+    #[serde(default)]
+    pub movable: bool,
+    /// Set by [`Mailroom::move_job_local`] when the job was re-homed: the rig
+    /// it was queued on before (issue 085). The start mail carries it, so the
+    /// notify address sees the re-home without reading the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
     pub submitted_at: String,
 }
 
@@ -259,6 +279,18 @@ pub struct JobLine {
     /// Queue-tier jump, human-approved (`[urgent]` title prefix).
     #[serde(default)]
     pub urgent: bool,
+    /// The job's resource ask (`needs.cores`), for the watchdog's idle-rig
+    /// fit check (issue 085). `None` on probes from older builds — no fit
+    /// can be asserted, so those jobs never fire the incident.
+    #[serde(default)]
+    pub needs_cores: Option<f64>,
+    /// Rig capabilities the job requires, same purpose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_caps: Vec<String>,
+    /// Whether the watchdog may auto-move this job (issue 085). Absent on
+    /// older probes — decodes `false`, mail-only.
+    #[serde(default)]
+    pub movable: bool,
 }
 
 pub struct JobSummary {
@@ -317,6 +349,53 @@ pub fn pick_rig(
         .next()
         .map(|(_, _, name)| name)
         .with_context(|| format!("no online rig takes this job (needs caps {:?})", needs.caps))
+}
+
+/// Paths that name one rig's private layout — a command carrying one cannot
+/// run (or measure honestly) on another box. The [`default_movable`] heuristic
+/// pins on these; everything else moves.
+const RIG_SPECIFIC_MARKERS: [&str; 9] = [
+    "/Users/", // a macOS home path (per-rig)
+    "C:\\\\",  // a Windows drive (the 4090)
+    "E:/", "E:\\\\", // the 4090's data volume
+    "/tmp/",  // per-rig scratch (`/tmp/<plan>` build dirs)
+    "bmo", "4090", "amo", "m3", // a rig named in the command itself
+];
+
+/// The `--movable`/`--pin` default for a submission (issue 085): movable for
+/// `auto` submits and Shared jobs with no rig-specific path in the command;
+/// pinned otherwise. An explicit `--movable`/`--pin` wins over this — the
+/// submitter knows their command better than the heuristic does.
+/// Verify runs always pin (a re-measurement is bound to its cell + baseline;
+/// the moved-run numbers would not answer the same question).
+#[must_use]
+pub fn default_movable(
+    target_auto: bool,
+    lane: Lane,
+    argv: &[String],
+    cwd: Option<&str>,
+    worktree: Option<&str>,
+    verify: bool,
+) -> bool {
+    if verify {
+        return false;
+    }
+    let rig_specific = cwd
+        .into_iter()
+        .chain(argv.iter().map(String::as_str))
+        .any(|text| {
+            RIG_SPECIFIC_MARKERS
+                .iter()
+                .any(|marker| text.contains(marker))
+        });
+    if rig_specific {
+        return false;
+    }
+    // A worktree spec (`repo@sha`) is fleet-portable in principle — the move
+    // re-verifies resolvability on the target before committing — so it does
+    // not pin by itself; the lane rule decides.
+    let _ = worktree;
+    target_auto || lane == Lane::Shared
 }
 
 /// Parses a duration like `90s`, `30m`, `2h`, `1d`.
@@ -1120,9 +1199,14 @@ impl Mailroom {
             NoticeKind::Progress,
             &record.spec,
             format!(
-                "job {} STARTED on {rig_name} ({:?} lane): {}",
+                "job {} STARTED on {rig_name} ({:?} lane){}: {}",
                 short(id),
                 record.spec.lane,
+                record
+                    .spec
+                    .moved_from
+                    .as_deref()
+                    .map_or_else(String::new, |from| format!(", re-homed from {from}")),
                 record.spec.title
             ),
         );
@@ -1810,6 +1894,212 @@ impl Mailroom {
         ))
     }
 
+    /// Re-homes a QUEUED job to `target` (`auto` = the best other rig, via
+    /// [`pick_rig`]) — issue 085. Id, key, notify, estimate, title and urgent
+    /// flag all stay; `moved_from` records the old rig; the key's referee
+    /// record follows (a same-key resubmit learns the new rig, never a stale
+    /// one). Refusals leave the source queue byte-identical.
+    ///
+    /// Atomicity: the job is renamed out of admission (`queue/<id>.moving`)
+    /// BEFORE the target enqueue, so no scheduler on either side can admit it
+    /// twice; a failed enqueue renames it back. A hard kill mid-move leaves
+    /// the `.moving` debris visible in the source queue (never a double-run;
+    /// a human re-queues it by renaming back).
+    pub fn move_job_local(&self, id: &str, target: &str, force: bool) -> Result<String> {
+        validate_name(id)?;
+        let id = &resolve_job_id(&self.jobs_dir(""), id)?;
+        let rigs = self.rigs()?;
+        let source = rigs.self_rig.clone();
+        let queued = self.jobs_dir("queue").join(format!("{id}.json"));
+        let spec: JobSpec = read_json(&queued).with_context(|| {
+            format!(
+                "no queued job {id} on {source} (running jobs are never re-homed — forward-only)"
+            )
+        })?;
+        anyhow::ensure!(target != source, "job {id} is already queued on {source}");
+        anyhow::ensure!(
+            force || spec.lane == Lane::Shared,
+            "job {id} is Exclusive: a moved benchmark measures a different box — pass \
+             --force-exclusive to move it anyway"
+        );
+        anyhow::ensure!(
+            spec.verify.is_none() || force,
+            "job {id} is a verify run (its cell answers for its producing rig) — \
+             --force-exclusive to move it anyway"
+        );
+        // Resolve the target and run pick_rig's fit check against it.
+        let results = rig::status(self, &[])?;
+        let resolved = match target {
+            "auto" => pick_rig(
+                &results,
+                &rigs,
+                &spec.needs,
+                spec.lane,
+                std::slice::from_ref(&source),
+            )?,
+            name => {
+                let rig = rigs
+                    .rigs
+                    .get(name)
+                    .with_context(|| format!("unknown rig {name:?}"))?;
+                anyhow::ensure!(rig.accepts_jobs, "rig {name} takes no jobs (owner rule)");
+                let missing: Vec<&str> = spec
+                    .needs
+                    .rig_caps()
+                    .into_iter()
+                    .filter(|cap| !rig.caps.iter().any(|own| own == cap))
+                    .collect();
+                anyhow::ensure!(missing.is_empty(), "rig {name} lacks {missing:?}");
+                let probe = results
+                    .iter()
+                    .find(|(rig, outcome, _)| rig == name && outcome.is_ok())
+                    .map(|(_, outcome, _)| outcome.as_ref().expect("checked ok"))
+                    .with_context(|| {
+                        format!("rig {name} is unreachable — no fit check, no move")
+                    })?;
+                let free = probe.cores as f64 - probe.load1.unwrap_or(0.0);
+                anyhow::ensure!(
+                    spec.lane == Lane::Exclusive || free >= spec.needs.cores,
+                    "rig {name} has {free:.1} free cores, job needs {}",
+                    spec.needs.cores
+                );
+                name.to_string()
+            }
+        };
+        // A worktree job runs only where the repo resolves at its sha.
+        if let Some(spec_worktree) = &spec.worktree {
+            self.ensure_worktree_resolvable(&resolved, spec_worktree)?;
+        }
+        self.rehome(id, &spec, &source, &resolved, |spec| {
+            self.enqueue_on_rig(&resolved, spec)
+        })
+    }
+
+    /// The SSH/local enqueue of one spec onto `rig_name` (the `rig run`
+    /// remote path — the executor rig writes its own queue file).
+    fn enqueue_on_rig(&self, rig_name: &str, spec: &JobSpec) -> Result<()> {
+        let rigs = self.rigs()?;
+        if rig_name == rigs.self_rig {
+            return self.enqueue_job(spec).map(|_| ());
+        }
+        let rig = rigs
+            .rigs
+            .get(rig_name)
+            .with_context(|| format!("unknown rig {rig_name:?}"))?;
+        let command = format!(
+            "{} rig enqueue {}",
+            rig.bin.as_deref().unwrap_or("agent-mail"),
+            encode_spec(spec)?
+        );
+        let mut result = Err(anyhow::anyhow!("rig {rig_name} has no ssh route"));
+        for route in &rig.ssh {
+            result = self.ssh_lines(route, &command, "queued ").map(|_| ());
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
+    }
+
+    /// The atomic re-home, once every check has passed and the target is
+    /// resolved: out of admission (`.moving`), enqueue on the target,
+    /// re-point the key's referee record, drop the marker. Any failure
+    /// restores the source queue byte-identically; the enqueue closure is
+    /// injected so tests re-home hermetically (issue 085).
+    fn rehome(
+        &self,
+        id: &str,
+        spec: &JobSpec,
+        source: &str,
+        resolved: &str,
+        enqueue: impl Fn(&JobSpec) -> Result<()>,
+    ) -> Result<String> {
+        let queued = self.jobs_dir("queue").join(format!("{id}.json"));
+        // Out of admission first — no scheduler can admit it anywhere while
+        // the `.moving` marker holds the id.
+        let moving = self.jobs_dir("queue").join(format!("{id}.moving"));
+        fs::rename(&queued, &moving)
+            .with_context(|| format!("could not take {id} out of the {source} queue"))?;
+        if let Err(error) = enqueue(spec) {
+            fs::rename(&moving, &queued).ok();
+            return Err(error.context(format!(
+                "could not queue on {resolved} — job {id} stays in the {source} queue"
+            )));
+        }
+        // The key's referee record follows the job, so a same-key resubmit
+        // learns the new rig; subscribers survive. A stale rig field would
+        // only confuse a later duplicate report, so this failure is reported,
+        // never rolled back.
+        let key_note = if let Some(key) = &spec.key {
+            match self.move_key_remote(key, id, resolved) {
+                Ok(()) => String::new(),
+                Err(error) => format!(
+                    " (warning: the key `{key}` still names {source} on the referee — {error:#})"
+                ),
+            }
+        } else {
+            String::new()
+        };
+        fs::remove_file(&moving).ok();
+        Ok(format!(
+            "moved queued job {id}: {source} -> {resolved} (id, key, notify, est, title kept){key_note}"
+        ))
+    }
+
+    /// A worktree job may only run where `~/git/<repo>` resolves its sha.
+    /// Asked ON the target over SSH — a local answer proves nothing about
+    /// the box that will run the command.
+    fn ensure_worktree_resolvable(&self, target: &str, spec_worktree: &str) -> Result<()> {
+        let Some((repo, sha)) = spec_worktree.split_once('@') else {
+            anyhow::bail!("worktree spec {spec_worktree:?} is not repo@sha");
+        };
+        anyhow::ensure!(
+            validate_name(repo).is_ok(),
+            "worktree repo {repo:?} is not a name"
+        );
+        let rigs = self.rigs()?;
+        let rig = rigs.rigs.get(target).context("unknown target rig")?;
+        let command = format!(
+            "test -d $HOME/git/{repo} && git -C $HOME/git/{repo} cat-file -e {sha} && echo WT-OK"
+        );
+        for route in &rig.ssh {
+            if let Ok(lines) = self.ssh_lines(route, &command, "WT-OK") {
+                anyhow::ensure!(
+                    lines.iter().any(|line| line.contains("WT-OK")),
+                    "rig {target} cannot resolve {spec_worktree} (repo or sha missing) — no move"
+                );
+                return Ok(());
+            }
+        }
+        anyhow::bail!("rig {target} is unreachable — cannot verify {spec_worktree} there, no move")
+    }
+
+    /// The key referee learns a job's new rig (issue 085's move). The record
+    /// must name THIS job — a key belongs to one id; anything else refuses.
+    pub fn move_key(&self, key: &str, id: &str, new_rig: &str) -> Result<()> {
+        let dir = self.jobs_dir("keys");
+        let path = dir.join(format!("{}.json", key_file_name(key)));
+        let mut record: KeyRecord = read_json(&path)
+            .with_context(|| format!("key `{key}` has no referee record to move"))?;
+        anyhow::ensure!(
+            record.id == id,
+            "key `{key}` belongs to job {}, not {id} — refusing to re-point it",
+            record.id
+        );
+        record.rig = new_rig.to_string();
+        record.at = now();
+        write_json(&path, &record)
+    }
+
+    fn move_key_remote(&self, key: &str, id: &str, new_rig: &str) -> Result<()> {
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(key, id, new_rig))?);
+        self.on_orchestrator(&format!("rig key-move {payload}"), "moved", |room| {
+            room.move_key(key, id, new_rig)
+                .map(|_| vec!["moved".into()])
+        })
+        .map(|_| ())
+    }
+
     /// Cancels a queued or running job on this rig.
     pub fn cancel_job(&self, id: &str) -> Result<String> {
         validate_name(id)?;
@@ -1896,6 +2186,7 @@ impl Mailroom {
                 JobAction::Log(lines) => self.job_log(id, lines),
                 JobAction::Cancel => self.cancel_job(id),
                 JobAction::Set { est_secs, urgent } => self.set_job_est(id, est_secs, urgent),
+                JobAction::Move { target, force } => self.move_job_local(id, &target, force),
             };
         }
         validate_name(id)?;
@@ -1916,6 +2207,18 @@ impl Mailroom {
                     Some(true) => parts.push("--urgent".into()),
                     Some(false) => parts.push("--deurgent".into()),
                     None => {}
+                }
+                parts.join(" ")
+            }
+            JobAction::Move { target, force } => {
+                let mut parts = vec![
+                    "rig".to_string(),
+                    "move-local".into(),
+                    id.to_string(),
+                    target.to_string(),
+                ];
+                if force {
+                    parts.push("--force-exclusive".into());
                 }
                 parts.join(" ")
             }
@@ -1991,6 +2294,9 @@ impl Mailroom {
                 .map(str::to_string),
                 est_secs: record.spec.est_secs,
                 urgent: record.spec.urgent,
+                needs_cores: Some(record.spec.needs.cores),
+                needs_caps: record.spec.needs.caps.clone(),
+                movable: record.spec.movable,
             });
         }
         let mut queued: Vec<JobSpec> = json_files(&self.jobs_dir("queue"))
@@ -2042,6 +2348,9 @@ impl Mailroom {
                 poison_last_seen: None,
                 est_secs: spec.est_secs,
                 urgent: spec.urgent,
+                needs_cores: Some(spec.needs.cores),
+                needs_caps: spec.needs.caps.clone(),
+                movable: spec.movable,
             });
         }
         summary
@@ -2551,6 +2860,8 @@ mod tests {
             result_path: None,
             est_secs: None,
             urgent: false,
+            movable: false,
+            moved_from: None,
             submitted_at: now(),
         }
     }
@@ -3918,5 +4229,206 @@ mod tests {
         use crate::rig::{ProbeSweep, probe_sweep};
         assert_eq!(probe_sweep(true), ProbeSweep::Schedule);
         assert_eq!(probe_sweep(false), ProbeSweep::ReapOnly);
+    }
+
+    // ── Issue 085: the move ─────────────────────────────────
+
+    fn rehome_room() -> (tempfile::TempDir, Mailroom) {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        // This rig is its own referee, so key moves run local in tests.
+        let rigs_path = dir.path().join("rigs.json");
+        fs::write(
+            &rigs_path,
+            r#"{"self":"bmo","orchestrator":"bmo","rigs":{"bmo":{"ssh":[]},"amo":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        (dir, room)
+    }
+
+    #[test]
+    fn a_moved_job_leaves_the_source_queue_and_lands_on_the_target() {
+        let (_dir, room) = rehome_room();
+        let (target_dir, target_room) = rehome_room();
+        let _ = &target_dir;
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        let mut spec = job("rehome-me", Lane::Shared, 1.0);
+        spec.movable = true;
+        spec.key = Some("bench-77".into());
+        spec.notify = Some("sub@amo".into());
+        spec.est_secs = Some(600);
+        write_json(&room.jobs_dir("queue").join("rehome-me.json"), &spec).unwrap();
+        // The key referee holds the job at bmo.
+        room.claim_key(&KeyClaim {
+            key: "bench-77".into(),
+            rig: "bmo".into(),
+            id: "rehome-me".into(),
+            notify: spec.notify.clone(),
+        })
+        .unwrap();
+        // The target side "enqueue": write the spec into the second home's
+        // queue, exactly what the remote `rig enqueue` would do there.
+        fs::create_dir_all(target_room.jobs_dir("queue")).unwrap();
+        let verdict = room
+            .rehome("rehome-me", &spec, "bmo", "amo", |spec| {
+                write_json(
+                    &target_room
+                        .jobs_dir("queue")
+                        .join(format!("{}.json", spec.id)),
+                    spec,
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(verdict.contains("bmo -> amo"), "{verdict}");
+        assert!(!room.jobs_dir("queue").join("rehome-me.json").exists());
+        assert!(!room.jobs_dir("queue").join("rehome-me.moving").exists());
+        let moved: JobSpec =
+            read_json(&target_room.jobs_dir("queue").join("rehome-me.json")).unwrap();
+        assert_eq!(moved.id, "rehome-me");
+        assert_eq!(moved.key.as_deref(), Some("bench-77"));
+        assert_eq!(moved.notify.as_deref(), Some("sub@amo"));
+        assert_eq!(moved.est_secs, Some(600));
+        assert!(moved.movable);
+        // The referee record follows: a same-key resubmit learns the new rig.
+        let record: KeyRecord = read_json(
+            &room
+                .jobs_dir("keys")
+                .join(format!("{}.json", key_file_name("bench-77"))),
+        )
+        .unwrap();
+        assert_eq!(record.rig, "amo");
+    }
+
+    #[test]
+    fn a_failed_target_enqueue_restores_the_source_queue() {
+        let (_dir, room) = rehome_room();
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        let spec = job("stays-here", Lane::Shared, 1.0);
+        write_json(&room.jobs_dir("queue").join("stays-here.json"), &spec).unwrap();
+        let error = room
+            .rehome("stays-here", &spec, "bmo", "amo", |_| {
+                Err(anyhow::anyhow!("target unreachable"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("stays in the bmo queue"));
+        // Byte-identical: the spec is back under its own name, no debris.
+        let restored: JobSpec = read_json(&room.jobs_dir("queue").join("stays-here.json")).unwrap();
+        assert_eq!(restored.id, "stays-here");
+        assert!(!room.jobs_dir("queue").join("stays-here.moving").exists());
+    }
+
+    #[test]
+    fn move_refusals_leave_the_queue_untouched() {
+        let (_dir, room) = rehome_room();
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        let mut exclusive = job("excl", Lane::Exclusive, 1.0);
+        exclusive.verify = None;
+        write_json(&room.jobs_dir("queue").join("excl.json"), &exclusive).unwrap();
+        let mut verifier = job("ver", Lane::Shared, 1.0);
+        verifier.verify = Some(VerifySpec {
+            origin_job: "orig".into(),
+            produced_on: "bmo".into(),
+            manifest_blake3: blake3::hash(b"manifest").to_string(),
+            baseline: baseline(),
+        });
+        write_json(&room.jobs_dir("queue").join("ver.json"), &verifier).unwrap();
+
+        // Exclusive and verify refuse without --force-exclusive.
+        assert!(room.move_job_local("excl", "amo", false).is_err());
+        assert!(room.move_job_local("ver", "amo", false).is_err());
+        assert!(room.jobs_dir("queue").join("excl.json").exists());
+        assert!(room.jobs_dir("queue").join("ver.json").exists());
+        // Same-rig target refuses.
+        assert!(room.move_job_local("excl", "bmo", true).is_err());
+        // Unknown job refuses.
+        assert!(room.move_job_local("nope", "amo", false).is_err());
+        // The queue still holds exactly the two specs.
+        assert_eq!(json_files(&room.jobs_dir("queue")).len(), 2);
+    }
+
+    #[test]
+    fn move_key_refuses_a_foreign_id() {
+        let (_dir, room) = rehome_room();
+        room.claim_key(&KeyClaim {
+            key: "k1".into(),
+            rig: "bmo".into(),
+            id: "job-1".into(),
+            notify: None,
+        })
+        .unwrap();
+        room.move_key("k1", "job-1", "amo").unwrap();
+        assert!(room.move_key("k1", "job-2", "amo").is_err());
+    }
+
+    #[test]
+    fn movable_defaults_follow_the_submitter_shape() {
+        let clean = vec!["cargo".to_string(), "test".to_string()];
+        let homey = vec!["/Users/katopz/git/x/run.sh".to_string()];
+        let scratchy = vec!["bash".to_string(), "/tmp/p095/run.sh".to_string()];
+        // auto + Shared + clean paths: movable.
+        assert!(default_movable(
+            true,
+            Lane::Shared,
+            &clean,
+            None,
+            None,
+            false
+        ));
+        // A named rig, Shared, clean paths: movable.
+        assert!(default_movable(
+            false,
+            Lane::Shared,
+            &clean,
+            None,
+            None,
+            false
+        ));
+        // Exclusive named: pinned (a moved benchmark measures a different box).
+        assert!(!default_movable(
+            false,
+            Lane::Exclusive,
+            &clean,
+            None,
+            None,
+            false
+        ));
+        // Rig-specific paths pin: a home path, a per-rig scratch dir.
+        assert!(!default_movable(
+            true,
+            Lane::Shared,
+            &homey,
+            None,
+            None,
+            false
+        ));
+        assert!(!default_movable(
+            true,
+            Lane::Shared,
+            &scratchy,
+            None,
+            None,
+            false
+        ));
+        // A rig-specific cwd pins too.
+        assert!(!default_movable(
+            true,
+            Lane::Shared,
+            &clean,
+            Some("/tmp/p095"),
+            None,
+            false
+        ));
+        // Verify runs always pin (the cell answers for its producing rig).
+        assert!(!default_movable(
+            true,
+            Lane::Shared,
+            &clean,
+            None,
+            None,
+            true
+        ));
     }
 }

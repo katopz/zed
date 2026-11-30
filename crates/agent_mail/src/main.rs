@@ -41,7 +41,8 @@ USAGE:
   agent-mail rig run <RIG|auto> [--shared|--exclusive] [--key K] [--title T] [--cores N]
                 [--mem GB] [--gpu-mem GB] [--needs cuda,metal] [--timeout 2h]
                 [--est 30m] [--urgent] [--worktree repo@sha] [--cwd DIR]
-                [--notify name@rig] [--notify-mode M] [--verify-manifest FILE] -- <command>
+                [--notify name@rig] [--notify-mode M] [--verify-manifest FILE]
+                [--movable|--pin] -- <command>
                                    queue a job: shared jobs run when resources fit, an
                                    exclusive one waits for a quiet empty rig; mail on
                                    start/poison/end (pass --notify — without it nobody
@@ -51,6 +52,12 @@ USAGE:
                                    inside a tier — always estimate. --urgent jumps every
                                    tier (FIFO among urgents) and demands the human-approved
                                    `[urgent]` prefix in the title.
+                                   --movable/--pin (issue 085): whether the watchdog may
+                                   re-home this QUEUED job to an idle rig that fits. Default:
+                                   movable for `auto` submits and Shared jobs with no rig-
+                                   specific path in the command; pinned otherwise. Pinned
+                                   jobs still get the idle-rig mail; they just never move
+                                   themselves.
                                    --verify-manifest pins the manifest's command + repo@sha,
                                    forces exclusive, refuses the producing rig, reads the
                                    result file it names, and posts a ratio-to-baseline row
@@ -60,6 +67,14 @@ USAGE:
                                    re-tier a queued job in place: new order without a
                                    cancel — id, key, and notifies all survive. This is how
                                    the orchestrator rearranges a jammed queue.
+  agent-mail rig move <RIG> <ID> <TARGET|auto> [--force-exclusive]
+                                   re-home a QUEUED job to another rig (issue 085): id, key,
+                                   notify, est, and title all survive; the key's referee
+                                   follows; running and Exclusive jobs refuse (--force-
+                                   exclusive overrides the latter; a moved benchmark measures
+                                   a different box). `auto` picks the best fitting rig via
+                                   the same fit check `rig run auto` uses; every refusal
+                                   leaves the source queue untouched.
   agent-mail rig watch [--once|--force]   orchestrator watchdog tick (zero tokens unless an
                                    incident is new); --install writes the launchd job,
                                    --interval MIN sets the tick interval (default 10)
@@ -319,6 +334,45 @@ fn run(args: Vec<String>) -> Result<i32> {
                 println!("{}", room.job_on_rig(&target, &id, action)?);
                 Ok(0)
             }
+            Some("move") => {
+                let target = args.next().context("which rig holds the job?")?;
+                let id = args.next().context("which job id?")?;
+                let destination = args.next().context("move where? (<TARGET|auto>)")?;
+                let mut force = false;
+                for arg in args.by_ref() {
+                    match arg.as_str() {
+                        "--force-exclusive" => force = true,
+                        other => bail!("unexpected argument {other:?}"),
+                    }
+                }
+                let action = agent_mail::jobs::JobAction::Move {
+                    target: destination.into_boxed_str(),
+                    force,
+                };
+                println!("{}", room.job_on_rig(&target, &id, action)?);
+                Ok(0)
+            }
+            Some("move-local") => {
+                let id = args.next().context("job id")?;
+                let destination = args.next().context("move where? (<TARGET|auto>)")?;
+                let mut force = false;
+                for arg in args.by_ref() {
+                    match arg.as_str() {
+                        "--force-exclusive" => force = true,
+                        other => bail!("unexpected argument {other:?}"),
+                    }
+                }
+                println!("{}", room.move_job_local(&id, &destination, force)?);
+                println!("{END_MARKER}");
+                Ok(0)
+            }
+            Some("key-move") => {
+                let (key, id, new_rig): (String, String, String) =
+                    agent_mail::jobs::decode(&args.next().context("key-move needs a payload")?)?;
+                room.move_key(&key, &id, &new_rig)?;
+                println!("moved");
+                Ok(0)
+            }
             Some("set-local") => {
                 let id = args.next().context("job id")?;
                 let (est_secs, urgent) = parse_set_flags(&mut args)?;
@@ -528,6 +582,9 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     let mut verify = None;
     let mut result_path = None;
     let (mut est_secs, mut urgent) = (None, false);
+    // Issue 085: explicit --movable/--pin wins; None = the default_movable
+    // heuristic decides after the target/lane/paths are known.
+    let mut movable: Option<bool> = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().with_context(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -548,6 +605,8 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                 est_secs = Some(agent_mail::jobs::parse_duration(&value("--est")?)?.as_secs())
             }
             "--urgent" => urgent = true,
+            "--movable" => movable = Some(true),
+            "--pin" => movable = Some(false),
             "--verify-manifest" => {
                 let bytes = std::fs::read(value("--verify-manifest")?)
                     .context("reading the verify manifest")?;
@@ -683,6 +742,16 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     anyhow::ensure!(missing.is_empty(), "rig {rig_name} lacks {missing:?}");
     let title = title.unwrap_or_else(|| argv.join(" ").chars().take(80).collect());
     ensure_urgent_title(urgent, &title)?;
+    let movable = movable.unwrap_or_else(|| {
+        agent_mail::jobs::default_movable(
+            target == "auto",
+            lane,
+            &argv,
+            cwd.as_deref(),
+            worktree.as_deref(),
+            verify.is_some(),
+        )
+    });
     let spec = JobSpec {
         id: uuid::Uuid::now_v7().to_string(),
         lane,
@@ -699,6 +768,8 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         result_path,
         est_secs,
         urgent,
+        movable,
+        moved_from: None,
         submitted_at: chrono::Utc::now().to_rfc3339(),
     };
     if notify.is_none() {
