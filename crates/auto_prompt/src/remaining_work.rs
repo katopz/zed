@@ -15,7 +15,10 @@ fn advisory_next_actions_offset(text: &str) -> Option<usize> {
     for line in text.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_lowercase();
+        let unnumbered = numbered_item_text(&lower).unwrap_or(&lower);
         let is_label = lower.starts_with("**(5) suggested next actions")
+            || unnumbered.starts_with("**suggested next actions")
+            || unnumbered.starts_with("suggested next actions")
             || lower.starts_with("(5) suggested next actions")
             || (trimmed.starts_with('#') && lower.contains("suggested next actions"));
         if is_label {
@@ -202,6 +205,39 @@ fn continues_remaining_region(paragraph: &str) -> bool {
         })
 }
 
+/// The what-remains slice of a trigger paragraph: from the last line that
+/// carries a trigger up to (not including) the next top-level summary label.
+/// A summary written as one numbered list without blank lines (`1. **Original
+/// task:**` … `4. **Active plan state:**`) is a single paragraph, and reading
+/// all of it would count the original-task and accomplished items as open
+/// work. The flag reports whether a later label ended the slice, so the
+/// caller does not extend the region past it.
+fn trigger_line_section<'a>(paragraph: &'a str, triggers: &[&str]) -> (&'a str, bool) {
+    let mut line_starts = Vec::new();
+    let mut offset = 0;
+    for line in paragraph.split_inclusive('\n') {
+        line_starts.push((offset, line.trim_end_matches('\n')));
+        offset += line.len();
+    }
+    let Some(start) = line_starts.iter().rposition(|(_, line)| {
+        let lower = line.to_lowercase();
+        triggers.iter().any(|trigger| lower.contains(trigger))
+    }) else {
+        return (paragraph, false);
+    };
+    let begin = line_starts[start].0;
+    let label_end = line_starts[start + 1..].iter().find(|(_, line)| {
+        !line.starts_with(char::is_whitespace)
+            && (line.starts_with("**")
+                || line.starts_with('#')
+                || numbered_item_text(line).is_some())
+    });
+    match label_end {
+        Some((finish, _)) => (paragraph[begin..*finish].trim_end(), true),
+        None => (&paragraph[begin..], false),
+    }
+}
+
 /// The message's what-remains region: the last trigger paragraph plus any
 /// pure-list paragraphs that follow it. None when no trigger paragraph sits
 /// in the last three paragraphs — a keyword stop without a recognizable
@@ -233,9 +269,10 @@ fn stop_violation_region(text: &str) -> Option<(String, String)> {
     for idx in (scan_start..paragraphs.len()).rev() {
         let lower = paragraphs[idx].to_lowercase();
         if TRIGGERS.iter().any(|trigger| lower.contains(trigger)) {
-            let mut region = vec![paragraphs[idx]];
+            let (trigger_section, ends_inside) = trigger_line_section(paragraphs[idx], TRIGGERS);
+            let mut region = vec![trigger_section];
             for paragraph in &paragraphs[idx + 1..] {
-                if continues_remaining_region(paragraph) {
+                if !ends_inside && continues_remaining_region(paragraph) {
                     region.push(paragraph);
                 } else {
                     break;
@@ -406,6 +443,7 @@ pub(crate) const DEFERRED_ITEM_MARKERS: &[&str] = &[
     "on hold",
     "[-]",
     "blocked on",
+    "blocked behind",
     "blocked until",
     "blocked by",
     "still blocked",
@@ -1330,6 +1368,39 @@ mod tests {
         let awaiting_review = "**(3) What remains:** PR #12 still open, \
             awaiting owner review.\n\n<stop>";
         assert!(stop_keyword_violation_section(awaiting_review).is_none());
+    }
+
+    #[test]
+    fn stop_violation_reads_only_section_three_of_a_numbered_summary() {
+        // The rejected-five-times shape (2026-11-30): a numbered summary with
+        // no blank lines is ONE paragraph, and `5. **Suggested next
+        // actions:**` was not recognized as the advisory cut — so the
+        // original-task, accomplished and advisory items all read as open.
+        let blocked = "Holding.\n\n## Summary\n\
+            1. **Original task:** fix issue 086 and open the DMG on both rigs.\n\
+            2. **Accomplished:**\n   \
+               - Commits `26854e3967` and `6f8e8bc3b3`.\n   \
+               - Install job `01a22c6a` queued.\n\
+            3. **What remains (every item is blocked or waiting on you):**\n   \
+               - Install job `01a22c6a`: BLOCKED behind the running Exclusive job.\n   \
+               - Zed install and restart: WAITING ON YOU.\n\
+            4. **Active plan state:** issue 086 landed, rollout queued.\n\
+            5. **Suggested next actions:**\n   \
+               - **Install job:** the job's start and end mail will wake me.\n\n\
+            <stop>";
+        assert_eq!(stop_keyword_violation_section(blocked), None);
+
+        let open = blocked.replace(
+            "Zed install and restart: WAITING ON YOU.",
+            "Port the serializer.",
+        );
+        let section = stop_keyword_violation_section(&open).expect("violation expected");
+        assert!(
+            section.contains("Port the serializer"),
+            "section: {section}"
+        );
+        assert!(!section.contains("Original task"), "section: {section}");
+        assert!(!section.contains("Active plan state"), "section: {section}");
     }
 
     #[test]
