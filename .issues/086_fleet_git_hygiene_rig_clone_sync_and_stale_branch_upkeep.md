@@ -1,5 +1,7 @@
 # Issue 086: fleet git hygiene — rig clones rot (no sync on amo/bmo) and parked branches are never rebased or test-merged, so "rebase later" fails late
 
+**Claimed:** zed-5426a3b4@amo, 1795872400, expires 2026-12-02T00:00:00+00:00 (the katgpt-rs-11@m3 work order routed *@amo — "Unclaimed: claim it with a lease line on its own line"; build in THIS clone, never the m3 clone which holds a sibling's uncommitted agent_mail work)
+
 **Status:** Open — filed 2026-11-30 (katgpt-rs-11@m3, the owner asked "why can't we sync bmo git, why so many leftover branches that never try to rebase on develop and test on bmo?"). Unclaimed.
 
 ## Measured (2026-11-30 ~10:40Z)
