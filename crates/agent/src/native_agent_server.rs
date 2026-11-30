@@ -32,7 +32,7 @@ impl AgentServer for NativeAgentServer {
     fn connect(
         &self,
         _delegate: AgentServerDelegate,
-        _project: Entity<Project>,
+        project: Entity<Project>,
         cx: &mut App,
     ) -> Task<Result<Rc<dyn acp_thread::AgentConnection>>> {
         log::debug!("NativeAgentServer::connect");
@@ -44,6 +44,7 @@ impl AgentServer for NativeAgentServer {
 
             log::debug!("Creating native agent entity");
             let agent = cx.update(|cx| NativeAgent::new(thread_store, templates, fs, cx));
+            agent.update(cx, |agent, _| agent.set_mail_home_project(&project));
 
             // Create the connection wrapper
             let connection = NativeAgentConnection(agent);

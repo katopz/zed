@@ -1696,3 +1696,144 @@ async fn test_agent_mail_never_spawns_for_zed_names(cx: &mut TestAppContext) {
     });
     assert_eq!(sender.peek(&["zed-99999999".to_string()]).unwrap().len(), 1);
 }
+
+/// Issue 082, cold start: after a restart no session is live, so there is no
+/// donor to pin. The workspace project the connection was created with hosts
+/// the resume instead, and parked mail wakes its saved thread with no click.
+#[gpui::test]
+async fn test_cold_start_mail_resumes_saved_thread_without_live_session(
+    cx: &mut TestAppContext,
+) {
+    let fake = init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({ "a": { "b.md": "Lorem" } }))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    let thread_store = cx.new(|cx| ThreadStore::new(cx));
+    let agent =
+        cx.update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
+    let (_home, sender) = enable_agent_mail(&agent, cx);
+    agent.update(cx, |agent, _| agent.set_mail_home_project(&project));
+
+    let departed_id = acp_v2::SessionId::new("11111111-2222-3333-4444-555555555555");
+    let mail_name = agent_mail_bridge::native_thread_mail_name(&departed_id);
+    let database = cx
+        .update(|cx| crate::db::ThreadsDatabase::connect(cx))
+        .await
+        .unwrap();
+    database
+        .save_thread(
+            departed_id.clone(),
+            make_saved_thread("Departed"),
+            PathList::new(&[Path::new(path!("/a"))]),
+        )
+        .await
+        .unwrap();
+    assert!(agent.read_with(cx, |agent, _| agent.sessions.is_empty()));
+
+    mail_to_name(&sender, &mail_name, "continue where you left off");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    let resumed_model = agent.read_with(cx, |agent, cx| {
+        assert!(
+            agent.sessions.contains_key(&departed_id),
+            "cold-start mail must resume the saved thread on the home project"
+        );
+        agent.sessions[&departed_id]
+            .thread
+            .read(cx)
+            .model()
+            .unwrap()
+            .clone()
+    });
+    let pending = fake.pending_completions_for(&resumed_model);
+    assert_eq!(pending.len(), 1, "the mail should start the resumed turn");
+    let prompt = pending[0].messages.last().unwrap().string_contents();
+    assert!(prompt.contains("continue where you left off"), "{prompt}");
+}
+
+/// Issue 082, `[M]` persistence: once a mail-spawned thread's session is
+/// gone, mail to its name must resume that same thread (and answer as the
+/// same name), not spawn a fresh empty `[M]` duplicate.
+#[gpui::test]
+async fn test_spawned_name_resumes_original_thread_after_release(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let (_home, sender) = enable_agent_mail(agent, cx);
+    enable_mail_spawn(cx);
+    // Let the donor keep-alive pin the setup thread before anything spawns.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    mail_to_name(&sender, "task-foo", "run the batch job");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let (spawned_id, spawned_model) = agent.read_with(cx, |agent, cx| {
+        let session_id = agent
+            .agent_mail
+            .as_ref()
+            .and_then(|state| state.spawned_names.keys().next().cloned())
+            .expect("mail to an unknown inbox should spawn a thread");
+        let model = agent.sessions[&session_id]
+            .thread
+            .read(cx)
+            .model()
+            .unwrap()
+            .clone();
+        (session_id, model)
+    });
+    fake.send_last_text(&spawned_model, "Batch done.");
+    fake.end_last(&spawned_model);
+    cx.run_until_parked();
+
+    // The session dies (a restart, or the pin map pruned): drop every pin.
+    agent.update(cx, |agent, _| {
+        let state = agent.agent_mail.as_mut().unwrap();
+        state.pinned_threads.remove(&spawned_id);
+        state.waiting_pins.remove(&spawned_id);
+        assert!(
+            state
+                .donor_pin
+                .as_ref()
+                .is_some_and(|(session_id, _)| session_id != &spawned_id),
+            "the donor must be the setup thread"
+        );
+    });
+    cx.update(|_| {});
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    agent.read_with(cx, |agent, _| {
+        assert!(!agent.sessions.contains_key(&spawned_id));
+        assert!(agent.agent_mail.as_ref().unwrap().spawned_names.is_empty());
+    });
+
+    mail_to_name(&sender, "task-foo", "second batch");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    agent.read_with(cx, |agent, cx| {
+        assert_eq!(
+            agent.sessions.len(),
+            2,
+            "the original thread resumes; no duplicate [M] thread spawns"
+        );
+        assert!(agent.sessions.contains_key(&spawned_id));
+        assert_eq!(
+            agent.agent_mail_address(&spawned_id).unwrap(),
+            "task-foo@m3",
+            "the resumed thread must answer as its spawned name again"
+        );
+        assert_eq!(
+            agent.sessions[&spawned_id]
+                .thread
+                .read(cx)
+                .title()
+                .unwrap()
+                .to_string(),
+            "[M] task-foo"
+        );
+    });
+    assert!(sender.peek(&["task-foo".to_string()]).unwrap().is_empty());
+}

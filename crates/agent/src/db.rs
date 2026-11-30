@@ -505,6 +505,17 @@ impl ThreadsDatabase {
             .map_err(|e| e.context("Failed to create threads list index"))
             .log_err();
 
+        // Inbox names of mail-spawned `[M]` threads (issue 082): without a
+        // disk row, mail to `<name>@rig` after a restart cannot find the
+        // thread it spawned and would spawn a duplicate instead of resuming.
+        connection.exec(indoc! {"
+            CREATE TABLE IF NOT EXISTS agent_mail_names (
+                name TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL
+            )
+        "})?()
+        .map_err(|e| e.context("Failed to create agent_mail_names table"))?;
+
         let db = Self {
             executor,
             connection: Arc::new(Mutex::new(connection)),
@@ -649,6 +660,35 @@ impl ThreadsDatabase {
         })
     }
 
+    /// Records the inbox name a mail-spawned thread answers as. A name
+    /// reused by a later spawn re-points to the newest thread.
+    pub fn save_mail_name(&self, name: String, id: acp_v2::SessionId) -> Task<Result<()>> {
+        let connection = self.connection.clone();
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+            let mut insert = connection.exec_bound::<(String, Arc<str>)>(indoc! {"
+                INSERT INTO agent_mail_names (name, session_id) VALUES (?1, ?2)
+                ON CONFLICT(name) DO UPDATE SET session_id = excluded.session_id
+            "})?;
+            insert((name, id.0))
+        })
+    }
+
+    /// Inbox name → session id for every mail-spawned thread.
+    pub fn list_mail_names(&self) -> Task<Result<HashMap<String, acp_v2::SessionId>>> {
+        let connection = self.connection.clone();
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+            let mut select = connection.select::<(String, Arc<str>)>(indoc! {"
+                SELECT name, session_id FROM agent_mail_names
+            "})?;
+            Ok(select()?
+                .into_iter()
+                .map(|(name, id)| (name, acp_v2::SessionId::new(id)))
+                .collect())
+        })
+    }
+
     pub fn load_thread(&self, id: acp_v2::SessionId) -> Task<Result<Option<DbThread>>> {
         let connection = self.connection.clone();
 
@@ -764,6 +804,9 @@ impl ThreadsDatabase {
                 let mut delete = connection.exec_bound::<Arc<str>>(indoc! {"
                     DELETE FROM threads WHERE id = ?
                 "})?;
+                let mut delete_mail_name = connection.exec_bound::<Arc<str>>(indoc! {"
+                    DELETE FROM agent_mail_names WHERE session_id = ?
+                "})?;
 
                 let mut sandboxed_terminal_temp_dirs = Vec::new();
                 for thread_id in ids_to_delete {
@@ -772,6 +815,7 @@ impl ThreadsDatabase {
                     ) {
                         sandboxed_terminal_temp_dirs.push(temp_dir);
                     }
+                    delete_mail_name(thread_id.clone())?;
                     delete(thread_id)?;
                 }
 
@@ -809,6 +853,9 @@ impl ThreadsDatabase {
                 "})?;
 
                 delete(())?;
+                connection.exec(indoc! {"
+                    DELETE FROM agent_mail_names
+                "})?()?;
 
                 sandboxed_terminal_temp_dirs
             };

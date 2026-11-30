@@ -20,6 +20,10 @@ const LIVE_REFRESH_TICKS: u32 = 10;
 /// Cap on live threads spawned from mail (plan 053): a runaway sender must
 /// not fill the sidebar with threads.
 const MAX_MAIL_SPAWNED_THREADS: usize = 8;
+/// Backoff ceiling for orphan inboxes whose name resolves to no saved thread
+/// (issue 082): ~5 min of poll ticks between re-probes, so a stuck `zed-*`
+/// inbox costs a thread-database query every few minutes, not every tick.
+const MAX_UNRESOLVED_BACKOFF_TICKS: u32 = 600;
 /// Reconcile cadence for the scheduled-mail arm leg (issue 080): one
 /// `later/` spool listing per live session every ~5 s, cheap enough to run
 /// alongside the 500 ms claim loop.
@@ -37,8 +41,8 @@ pub(crate) struct AgentMailState {
     pub(crate) live_since: HashMap<acp_v2::SessionId, chrono::DateTime<chrono::Utc>>,
     /// Inbox-name overrides for mail-spawned threads (plan 053): the session
     /// → the requested inbox name it answers as. Pruned alongside
-    /// `live_since`; closing the thread releases the name, so a later mail
-    /// respawns a fresh `[M]` thread for it.
+    /// `live_since`; the name also lives in the thread database (issue 082),
+    /// so a later mail resumes the original `[M]` thread, which re-binds it.
     pub(crate) spawned_names: HashMap<acp_v2::SessionId, String>,
     /// Strong handles keeping mail-driven threads alive (plan 053): spawned
     /// threads and resumed threads have no panel view to own them, so without
@@ -62,6 +66,12 @@ pub(crate) struct AgentMailState {
     /// so it is normally a one-time pick that survives view closes. Not a
     /// mail-driven thread: it consumes no spawn/resume budget slot.
     pub(crate) donor_pin: Option<(acp_v2::SessionId, Entity<acp_thread::AcpThread>)>,
+    /// The cold-start host (issue 082): the project of the workspace whose
+    /// connection created this agent. After a restart no session exists to
+    /// pin as a donor, so wake-resume and mail-spawn borrow this project
+    /// instead. Weak: the workspace owns it, and a closed window must not be
+    /// kept alive by mail.
+    pub(crate) home_project: Option<WeakEntity<Project>>,
     _poller: Task<()>,
     _settings: Subscription,
 }
@@ -88,6 +98,7 @@ impl AgentMailState {
             let mailroom = mailroom.clone();
             async move |this, cx| {
                 let mut ticks: u32 = 0;
+                let mut unresolved: HashMap<String, UnresolvedProbe> = HashMap::default();
                 loop {
                     cx.background_executor().timer(MAIL_POLL_INTERVAL).await;
                     ticks = ticks.wrapping_add(1);
@@ -102,7 +113,7 @@ impl AgentMailState {
                     // appeared (a new thread, or a stopped thread the user
                     // just clicked back open) re-enter at `now`, so they
                     // claim only broadcasts sent from then on.
-                    let Ok(Some((claims, live_entries, inbox_names, mail_budget, spawn_budget))) =
+                    let Ok(Some((claims, live_entries, inbox_names, mail_budget, spawn_enabled))) =
                         this.update(cx, |agent, cx| {
                             let Some(state) = agent.agent_mail.as_mut() else {
                                 return None;
@@ -162,20 +173,21 @@ impl AgentMailState {
                                 live_entries.push((inbox.clone(), status, kind));
                                 inbox_names.push(inbox);
                             }
-                            let mail_budget = if !agent.sessions.is_empty()
+                            let has_host = !agent.sessions.is_empty()
+                                || state
+                                    .home_project
+                                    .as_ref()
+                                    .is_some_and(|project| project.upgrade().is_some());
+                            let mail_budget = if has_host
                                 && state.pinned_threads.len() < MAX_MAIL_SPAWNED_THREADS
                             {
                                 Some(MAX_MAIL_SPAWNED_THREADS - state.pinned_threads.len())
                             } else {
                                 None
                             };
-                            let spawn_budget =
-                                if AgentSettings::get_global(cx).fork.agent_mail_spawn_threads {
-                                    mail_budget
-                                } else {
-                                    None
-                                };
-                            Some((claims, live_entries, inbox_names, mail_budget, spawn_budget))
+                            let spawn_enabled =
+                                AgentSettings::get_global(cx).fork.agent_mail_spawn_threads;
+                            Some((claims, live_entries, inbox_names, mail_budget, spawn_enabled))
                         })
                     else {
                         break;
@@ -193,54 +205,59 @@ impl AgentMailState {
                         }
                     })
                     .detach();
-                    // Plan 053: mail waiting in an inbox no live session
-                    // claims is addressed to a thread that does not exist
-                    // yet. Discover candidates and claim them only when a
-                    // spawn can actually start: enabled, under the cap, a
-                    // donor project exists (a live session), and the batch is
-                    // not fyi-only, which must never wake anyone. Discovery
-                    // precedes the claim, so a spawn that fails on the next
-                    // tick's retry never drops mail already claimed.
-                    let spawn_targets = if let Some(budget) = spawn_budget {
+                    // Plan 053 + issues 075/082: mail waiting in an inbox no
+                    // live session claims names a thread that is not live.
+                    // A name that resolves to a saved thread (`zed-<id>`, or
+                    // a persisted `[M]` name) resumes it — the address names
+                    // that thread, so this is not opt-in. Any other name is
+                    // a thread that does not exist yet: spawned when
+                    // `agent_mail_spawn_threads` is on, else parked. Both
+                    // share the cap and need a host project (mail_budget is
+                    // None without one); fyi-only batches never wake anyone.
+                    // Discovery precedes the claim, so a spawn or resume that
+                    // fails on the next tick's retry never drops mail already
+                    // claimed.
+                    let (resume_targets, spawn_targets) = if let Some(budget) = mail_budget {
                         let mailroom = mailroom.clone();
-                        let inbox_names = inbox_names.clone();
-                        cx.background_spawn(async move {
-                            discover_spawn_targets(&mailroom, &inbox_names, budget)
-                        })
-                        .await
-                    } else {
-                        Vec::new()
-                    };
-                    // Plan 053 follow-up, widened by issue 075: mail to a
-                    // `zed-*` inbox whose session is not live names a thread
-                    // in this rig's history — resume it instead of parking.
-                    // The address names that specific thread, so waking it is
-                    // what the mail asks for; unlike `[M]` spawning this is
-                    // not opt-in, but it stays under the same cap and needs a
-                    // donor session like spawning (mail_budget is None
-                    // without one).
-                    let resume_targets = if let Some(budget) = mail_budget {
-                        let mailroom = mailroom.clone();
-                        let resume_names = cx
+                        let pending = cx
                             .background_spawn(async move {
-                                discover_resume_targets(&mailroom, &inbox_names, budget)
+                                discover_orphan_targets(&mailroom, &inbox_names)
                             })
                             .await;
-                        if resume_names.is_empty() {
-                            Vec::new()
+                        unresolved.retain(|name, _| pending.contains(name));
+                        let candidates = pending
+                            .into_iter()
+                            .filter(|name| {
+                                unresolved
+                                    .get(name)
+                                    .is_none_or(|probe| probe.is_due(ticks))
+                            })
+                            .collect::<Vec<_>>();
+                        if candidates.is_empty() {
+                            (Vec::new(), Vec::new())
                         } else {
-                            match lookup_saved_threads(cx, resume_names).await {
-                                Ok(targets) => targets,
+                            match lookup_saved_threads(cx, candidates.clone()).await {
+                                Ok(resolved) => {
+                                    let (resume, spawn) = route_orphan_targets(
+                                        candidates,
+                                        resolved,
+                                        spawn_enabled,
+                                        budget,
+                                        &mut unresolved,
+                                        ticks,
+                                    );
+                                    (resume, spawn)
+                                }
                                 Err(error) => {
                                     log::error!(
                                         "agent-mail: looking up saved threads failed: {error:#}"
                                     );
-                                    Vec::new()
+                                    (Vec::new(), Vec::new())
                                 }
                             }
                         }
                     } else {
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     };
                     let claimed = if claims.is_empty() {
                         Vec::new()
@@ -400,6 +417,13 @@ impl AgentMailState {
                         match task.await {
                             Ok(acp_thread) => {
                                 let Ok(delivery) = this.update(cx, |agent, cx| {
+                                    if let Some(name) = target.name_override.clone()
+                                        && let Some(state) = agent.agent_mail.as_mut()
+                                    {
+                                        state
+                                            .spawned_names
+                                            .insert(target.session_id.clone(), name);
+                                    }
                                     agent.pin_mail_thread(&target.session_id, acp_thread);
                                     agent.post_agent_mail(&target.session_id, mail, cx)
                                 }) else {
@@ -436,6 +460,7 @@ impl AgentMailState {
             pinned_threads: HashMap::default(),
             waiting_pins: HashMap::default(),
             donor_pin: None,
+            home_project: None,
             _poller: poller,
             _settings: settings,
         };
@@ -542,39 +567,75 @@ fn claim_inboxes(
         .collect()
 }
 
-/// Plan 053: inbox names holding mail that no live session claims — each one
-/// is a thread that does not exist yet, so spawning is what the mail asks
-/// for. Machine addresses never spawn: `zed-*` names a specific session that
-/// is gone (its mail stays parked), and `_any` is the shared `*@rig` fallback
-/// claimed by whichever agent gets there first. An fyi-only batch never wakes
-/// anyone, so it never spawns either.
-fn discover_spawn_targets(
-    mailroom: &Mailroom,
-    live_names: &[String],
-    budget: usize,
-) -> Vec<String> {
+/// Inbox names holding waking mail that no live session claims: each one asks
+/// for a thread that is not live (resume) or does not exist yet (spawn).
+fn discover_orphan_targets(mailroom: &Mailroom, live_names: &[String]) -> Vec<String> {
     orphan_names(mailroom, live_names)
         .into_iter()
-        .filter(|name| !name.starts_with("zed-"))
         .filter(|name| has_waking_mail(mailroom, name))
-        .take(budget)
         .collect()
 }
 
-/// Plan 053 follow-up: `zed-*` inboxes whose mail no live session claims name
-/// a specific thread sitting in this rig's history — resume it instead of
-/// parking, when the same gate is on.
-fn discover_resume_targets(
-    mailroom: &Mailroom,
-    live_names: &[String],
+/// Re-probe schedule for an orphan inbox that resolved to no saved thread
+/// (issue 082): an empty thread is never saved and a deleted one is gone, so
+/// its mail can sit in `new/` indefinitely; doubling the gap per miss keeps
+/// the poller from querying the thread database for it every tick, while a
+/// thread saved later is still found within the ceiling.
+#[derive(Debug, Clone, Copy)]
+struct UnresolvedProbe {
+    misses: u32,
+    next_tick: u32,
+}
+
+impl UnresolvedProbe {
+    fn is_due(&self, tick: u32) -> bool {
+        tick.wrapping_sub(self.next_tick) < u32::MAX / 2
+    }
+
+    fn record_miss(previous: Option<Self>, tick: u32) -> Self {
+        let misses = previous.map_or(1, |probe| probe.misses.saturating_add(1));
+        let gap = 1u32
+            .checked_shl(misses.min(31))
+            .unwrap_or(u32::MAX)
+            .min(MAX_UNRESOLVED_BACKOFF_TICKS);
+        Self {
+            misses,
+            next_tick: tick.wrapping_add(gap),
+        }
+    }
+}
+
+/// Splits orphan inboxes into resumes (names that resolved to a saved
+/// thread) and spawns (unknown non-`zed-*` names, when spawning is on), under
+/// one shared budget with resumes first. A name that resolves to a saved
+/// thread never spawns — that duplicate `[M]` thread is what issue 082 kills.
+/// Names that go neither way back off.
+fn route_orphan_targets(
+    candidates: Vec<String>,
+    resolved: Vec<SavedThreadTarget>,
+    spawn_enabled: bool,
     budget: usize,
-) -> Vec<String> {
-    orphan_names(mailroom, live_names)
+    unresolved: &mut HashMap<String, UnresolvedProbe>,
+    tick: u32,
+) -> (Vec<SavedThreadTarget>, Vec<String>) {
+    let mut spawn = Vec::new();
+    for name in candidates {
+        if resolved.iter().any(|target| target.inbox == name) {
+            unresolved.remove(&name);
+        } else if spawn_enabled && !name.starts_with("zed-") {
+            unresolved.remove(&name);
+            spawn.push(name);
+        } else {
+            let probe = UnresolvedProbe::record_miss(unresolved.get(&name).copied(), tick);
+            unresolved.insert(name, probe);
+        }
+    }
+    let resume = resolved.into_iter().take(budget).collect::<Vec<_>>();
+    let spawn = spawn
         .into_iter()
-        .filter(|name| name.starts_with("zed-"))
-        .filter(|name| has_waking_mail(mailroom, name))
-        .take(budget)
-        .collect()
+        .take(budget - resume.len())
+        .collect::<Vec<_>>();
+    (resume, spawn)
 }
 
 /// Inbox names with pending mail that no live session claims, minus the
@@ -598,16 +659,20 @@ fn has_waking_mail(mailroom: &Mailroom, name: &String) -> bool {
         .is_ok_and(|mail| mail.iter().any(|envelope| envelope.mode != MailMode::Fyi))
 }
 
-/// A saved thread a `zed-*` inbox asks for: its full session id (the inbox
-/// name is its first 8 alphanumeric characters) and its original work dirs.
+/// A saved thread an orphan inbox asks for: its full session id, its
+/// original work dirs, and — for a mail-spawned `[M]` thread — the inbox
+/// name it answers as, re-bound when the resume lands.
 #[derive(Debug)]
 struct SavedThreadTarget {
     inbox: String,
     session_id: acp_v2::SessionId,
     work_dirs: PathList,
+    name_override: Option<String>,
 }
 
-/// Finds the saved top-level thread each `zed-*` inbox name asks for.
+/// Finds the saved top-level thread each inbox name asks for: `zed-*` names
+/// derive from the session id (the first 8 alphanumeric characters); any
+/// other name resolves through the persisted `[M]` names (issue 082).
 async fn lookup_saved_threads(
     cx: &mut AsyncApp,
     names: Vec<String>,
@@ -617,16 +682,28 @@ async fn lookup_saved_threads(
         .await
         .map_err(|error| anyhow::anyhow!(error))?;
     let threads = database.list_threads().await?;
+    let mail_names = if names.iter().any(|name| !name.starts_with("zed-")) {
+        database.list_mail_names().await?
+    } else {
+        HashMap::default()
+    };
     Ok(names
         .into_iter()
         .filter_map(|inbox| {
+            let spawned_id = (!inbox.starts_with("zed-"))
+                .then(|| mail_names.get(&inbox))
+                .flatten();
             threads
                 .iter()
                 .find(|thread| {
                     thread.parent_session_id.is_none()
-                        && native_thread_mail_name(&thread.id) == inbox
+                        && match spawned_id {
+                            Some(session_id) => &thread.id == session_id,
+                            None => native_thread_mail_name(&thread.id) == inbox,
+                        }
                 })
                 .map(|thread| SavedThreadTarget {
+                    name_override: spawned_id.map(|_| inbox.clone()),
                     inbox,
                     session_id: thread.id.clone(),
                     work_dirs: thread.folder_paths.clone(),
@@ -657,25 +734,76 @@ impl NativeAgent {
         native_thread_mail_name(session_id)
     }
 
+    /// Records the workspace project whose connection created this agent as
+    /// the cold-start host for mail-driven threads (issue 082). The first
+    /// live project wins; a later connection only replaces a dead one.
+    pub fn set_mail_home_project(&mut self, project: &Entity<Project>) {
+        if let Some(state) = self.agent_mail.as_mut()
+            && state
+                .home_project
+                .as_ref()
+                .is_none_or(|home| home.upgrade().is_none())
+        {
+            state.home_project = Some(project.downgrade());
+        }
+    }
+
+    /// The project a mail-driven thread runs in, plus the work dirs to use
+    /// when the thread has none of its own: a live session whose project
+    /// covers `work_dirs`, else the cold-start home project if it covers
+    /// them, else any live session, else the home project (issue 082 — the
+    /// restart case, where no session exists yet).
+    fn mail_host(&self, work_dirs: &PathList, cx: &App) -> Option<(Entity<Project>, PathList)> {
+        let home = self
+            .agent_mail
+            .as_ref()
+            .and_then(|state| state.home_project.as_ref())
+            .and_then(|project| project.upgrade());
+        let session_host = |session: &Session| {
+            let project = self.projects.get(&session.project_id)?.project.clone();
+            let dirs = session
+                .acp_thread
+                .upgrade()
+                .and_then(|acp_thread| acp_thread.read(cx).work_dirs().cloned())
+                .unwrap_or_default();
+            Some((project, dirs))
+        };
+        let home_host = |project: Entity<Project>| {
+            let roots = project
+                .read(cx)
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path())
+                .collect::<Vec<_>>();
+            (project, PathList::new(&roots))
+        };
+        if let Some(session) = self.donor_for_work_dirs(work_dirs, cx) {
+            return session_host(session);
+        }
+        if let Some(project) = home.clone()
+            && project_covers(&project, work_dirs, cx)
+        {
+            return Some(home_host(project));
+        }
+        if let Some(session) = self.sessions.values().next() {
+            return session_host(session);
+        }
+        home.map(home_host)
+    }
+
     /// Creates the thread an unknown inbox name asks for (plan 053): a fresh
-    /// top-level thread titled `[M] <name>` on a live session's project,
-    /// answering as `<name>@<this rig>` from then on. `None` when no live
-    /// session exists to borrow a project from — normally filtered out by the
-    /// budget gate, but possible if the last session closed between the
-    /// poller's snapshot and this call, in which case the already-claimed
-    /// mail is dropped with an error log.
+    /// top-level thread titled `[M] <name>` on a live session's project (or
+    /// the cold-start home project), answering as `<name>@<this rig>` from
+    /// then on — persisted, so the name survives a restart (issue 082).
+    /// `None` when no host project exists — normally filtered out by the
+    /// budget gate, but possible if the last host closed between the poller's
+    /// snapshot and this call, in which case the already-claimed mail is
+    /// dropped with an error log.
     fn spawn_mail_thread(
         &mut self,
         name: &str,
         cx: &mut Context<Self>,
     ) -> Option<acp_v2::SessionId> {
-        let donor = self.sessions.values().next()?;
-        let project = self.projects.get(&donor.project_id)?.project.clone();
-        let work_dirs = donor
-            .acp_thread
-            .upgrade()
-            .and_then(|acp_thread| acp_thread.read(cx).work_dirs().cloned())
-            .unwrap_or_default();
+        let (project, work_dirs) = self.mail_host(&PathList::default(), cx)?;
         let acp_thread = self.new_session(project, work_dirs, cx);
         let session_id = acp_thread.read(cx).session_id().clone();
         if let Some(session) = self.sessions.get(&session_id) {
@@ -690,32 +818,32 @@ impl NativeAgent {
                 .insert(session_id.clone(), name.to_string());
         }
         self.pin_mail_thread(&session_id, acp_thread);
+        let database = ThreadsDatabase::connect(cx);
+        let (name_to_save, id_to_save) = (name.to_string(), session_id.clone());
+        cx.spawn(async move |_, _| {
+            let database = database.await.map_err(|error| anyhow::anyhow!(error))?;
+            database.save_mail_name(name_to_save, id_to_save).await
+        })
+        .detach_and_log_err(cx);
         log::info!("agent-mail: spawned thread [M] {name} as {session_id}");
         Some(session_id)
     }
 
-    /// Begins resuming the saved thread a `zed-*` inbox asks for (plan 053
-    /// follow-up): the thread's original work dirs, hosted by the session
-    /// whose project covers them when one exists (so the resumed thread lands
-    /// in the right repository instead of an arbitrary donor's), else any
-    /// live session. `None` when no live session exists to borrow a project
-    /// from — the mail stays claimed-but-parked in that rare case, retried
-    /// next tick (the donor keep-alive exists precisely to keep this live).
+    /// Begins resuming the saved thread an orphan inbox asks for (plan 053
+    /// follow-up): the thread's original work dirs, hosted by the project
+    /// that covers them when one exists (so the resumed thread lands in the
+    /// right repository instead of an arbitrary donor's), else any host —
+    /// including the cold-start home project when no session is live (issue
+    /// 082). `None` when no host project exists; the claimed mail is then
+    /// dropped with an error log.
     fn open_saved_mail_thread(
         &mut self,
         target: &SavedThreadTarget,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Entity<acp_thread::AcpThread>>>> {
-        let donor = self
-            .donor_for_work_dirs(&target.work_dirs, cx)
-            .or_else(|| self.sessions.values().next())?;
-        let project = self.projects.get(&donor.project_id)?.project.clone();
+        let (project, host_dirs) = self.mail_host(&target.work_dirs, cx)?;
         let work_dirs = if target.work_dirs.is_empty() {
-            donor
-                .acp_thread
-                .upgrade()
-                .and_then(|acp_thread| acp_thread.read(cx).work_dirs().cloned())
-                .unwrap_or_default()
+            host_dirs
         } else {
             target.work_dirs.clone()
         };
@@ -732,19 +860,10 @@ impl NativeAgent {
     /// dirs. `None` when no session's project covers them.
     fn donor_for_work_dirs(&self, work_dirs: &PathList, cx: &App) -> Option<&Session> {
         self.sessions.values().find(|session| {
-            let Some(project_state) = self.projects.get(&session.project_id) else {
-                return false;
-            };
-            project_state
-                .project
-                .read(cx)
-                .worktrees(cx)
-                .any(|worktree| {
-                    let root = worktree.read(cx).abs_path();
-                    work_dirs
-                        .paths()
-                        .iter()
-                        .any(|dir| root.starts_with(dir) || dir.starts_with(&*root))
+            self.projects
+                .get(&session.project_id)
+                .is_some_and(|project_state| {
+                    project_covers(&project_state.project, work_dirs, cx)
                 })
         })
     }
@@ -865,6 +984,18 @@ impl NativeAgent {
         }
         None
     }
+}
+
+/// Whether `project` holds a worktree inside (or containing) one of
+/// `work_dirs`.
+fn project_covers(project: &Entity<Project>, work_dirs: &PathList, cx: &App) -> bool {
+    project.read(cx).worktrees(cx).any(|worktree| {
+        let root = worktree.read(cx).abs_path();
+        work_dirs
+            .paths()
+            .iter()
+            .any(|dir| root.starts_with(dir) || dir.starts_with(&*root))
+    })
 }
 
 /// Preempts a mid-turn thread for urgent mail (issue 046): cancels the
@@ -993,5 +1124,56 @@ impl NativeThreadEnvironment {
                 },
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_probe_backs_off_to_the_ceiling() {
+        let first = UnresolvedProbe::record_miss(None, 10);
+        assert_eq!((first.misses, first.next_tick), (1, 12));
+        assert!(!first.is_due(11));
+        assert!(first.is_due(12));
+
+        let mut probe = first;
+        for _ in 0..40 {
+            probe = UnresolvedProbe::record_miss(Some(probe), 100);
+        }
+        assert_eq!(probe.next_tick, 100 + MAX_UNRESOLVED_BACKOFF_TICKS);
+
+        let wrapped = UnresolvedProbe::record_miss(None, u32::MAX);
+        assert!(!wrapped.is_due(u32::MAX));
+        assert!(wrapped.is_due(1));
+    }
+
+    #[test]
+    fn route_never_spawns_a_name_that_resolves_to_a_saved_thread() {
+        let mut unresolved = HashMap::default();
+        let resolved = vec![SavedThreadTarget {
+            inbox: "task-foo".into(),
+            session_id: acp_v2::SessionId::new("abc"),
+            work_dirs: PathList::default(),
+            name_override: Some("task-foo".into()),
+        }];
+        let candidates = ["task-foo", "task-new", "zed-dead0000"]
+            .map(String::from)
+            .to_vec();
+        let (resume, spawn) =
+            route_orphan_targets(candidates.clone(), resolved, true, 8, &mut unresolved, 5);
+        assert_eq!(resume.len(), 1);
+        assert_eq!(spawn, vec!["task-new".to_string()]);
+        assert_eq!(
+            unresolved.keys().cloned().collect::<Vec<_>>(),
+            vec!["zed-dead0000".to_string()]
+        );
+
+        let (resume, spawn) =
+            route_orphan_targets(candidates, Vec::new(), false, 8, &mut unresolved, 6);
+        assert!(resume.is_empty() && spawn.is_empty());
+        assert_eq!(unresolved.len(), 3, "with spawning off every miss backs off");
+        assert_eq!(unresolved["zed-dead0000"].misses, 2);
     }
 }
