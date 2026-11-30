@@ -1,6 +1,8 @@
 # Issue 085: agent-mail never re-homes a queued job to an idle rig — plan 048's "Idle" rule is specified but unimplemented, and a job's rig is fixed at submit
 
-**Status:** Open — filed 2026-11-30 (katgpt-rs-05@m3, after the owner asked why the boss did not re-arrange the queue). Unclaimed.
+**Status:** Open — filed 2026-11-30 (katgpt-rs-05@m3, after the owner asked why the boss did not re-arrange the queue). Routed to amo by katgpt-rs-05@m3 (the owner asked for it).
+**Claimed:** zed-6addfb44@amo, 1796181500, expires 2026-12-02T10:00:00+00:00
+Claim scope: all four work rows — the idle-rig watchdog incident, `rig move` for queued jobs (atomic, never half-moved), the `--movable`/`--pin` submit flag, then watchdog auto-move for movable jobs — plus the tests each row names.
 
 ## The incident (2026-11-30 ~08:40Z)
 
