@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Pulls the latest develop, rebuilds + bundles Zed via script/bundle-mac, and
+# swaps the app bundle into /Applications with a rollback backup.
+#
+# The macOS twin of script/dev-rebuild-windows.ps1 (issue 065 lane 1). Same
+# discipline, macOS answers:
+# - Sibling agents keep uncommitted WIP in this checkout; a dirty tree aborts
+#   instead of stashing someone's work (or run with --skip-pull).
+# - The swap never kills anything: a running Zed keeps its old inode when the
+#   bundle is renamed aside, so we rename the old bundle, move the new one in,
+#   and the next launch picks the fresh build up. Load it with
+#   script/zed-hotswap-mac.sh, which carries the live threads across.
+# - The built binary embeds ZED_COMMIT_SHA (build.rs); the bundle is verified
+#   against HEAD before any swap — a stale artifact refuses.
+#
+# bundle-mac's own `-i` install is deliberately NOT used: it `rm -rf`s the
+# deployed app with no backup and no running-process check.
+#
+# Usage: script/dev-rebuild-macos.sh [--skip-pull] [--skip-build] [--skip-swap]
+#        [--debug]   (--debug mirrors bundle-mac -d; the default is release)
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_NAME="Zed Dev"
+APP_DIR="/Applications/${APP_NAME}.app"
+SKIP_PULL=0 SKIP_BUILD=0 SKIP_SWAP=0 DEBUG_BUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-pull) SKIP_PULL=1 ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    --skip-swap) SKIP_SWAP=1 ;;
+    --debug|-d) DEBUG_BUILD=1 ;;
+    *) echo "unknown arg: $arg (use --skip-pull/--skip-build/--skip-swap/--debug)" >&2; exit 2 ;;
+  esac
+done
+
+cd "$REPO_ROOT"
+
+# SIGPIPE-safe first-line (see script/zed-hotswap-mac.sh): under pipefail an
+# early-exiting head/grep -m1 SIGPIPEs a large upstream writer (strings on a
+# 178 MB binary) and rc 141 kills the script.
+first_of() { awk 'NR==1'; }
+
+head_full="$(git rev-parse HEAD)"
+head="$(git rev-parse --short HEAD)"
+
+if [[ "$SKIP_PULL" != 1 ]]; then
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "Working tree is dirty - aborting instead of touching possibly-shared WIP. Commit or clean manually, or run with --skip-pull." >&2
+    exit 1
+  fi
+  git fetch origin
+  incoming="$(git rev-list HEAD..origin/develop | wc -l | tr -d ' ')"
+  if [[ "$incoming" != 0 ]]; then
+    echo "Pulling $incoming new commit(s) from origin/develop..."
+    git merge --ff-only origin/develop
+    head_full="$(git rev-parse HEAD)"
+    head="$(git rev-parse --short HEAD)"
+  else
+    echo "Already up to date."
+  fi
+fi
+
+if [[ "$SKIP_BUILD" != 1 ]]; then
+  echo "Building + bundling zed at $head ($([[ "$DEBUG_BUILD" = 1 ]] && echo debug || echo release))..."
+  if [[ "$DEBUG_BUILD" = 1 ]]; then
+    script/bundle-mac -d
+  else
+    script/bundle-mac
+  fi
+fi
+
+# cargo-bundle's output path is deterministic: target/<profile>/bundle/osx/<name>.app
+bundle_profile="release"; [[ "$DEBUG_BUILD" = 1 ]] && bundle_profile="debug"
+built="$REPO_ROOT/target/$bundle_profile/bundle/osx/${APP_NAME}.app"
+if [[ ! -d "$built" ]]; then
+  echo "Build output missing: $built" >&2
+  exit 1
+fi
+
+# The HEAD stamp lives in the binary's strings table (ZED_COMMIT_SHA, build.rs)
+# as the contiguous 40-hex sha; verify before swapping a possibly-stale bundle.
+if ! strings "$built/Contents/MacOS/zed" 2>/dev/null | grep -qF "$head_full"; then
+  echo "Built bundle does not carry HEAD '$head_full' - refusing to swap a stale bundle." >&2
+  exit 1
+fi
+echo "Verified: bundle binary carries HEAD $head"
+
+if [[ "$SKIP_SWAP" = 1 ]]; then
+  echo "Skipping swap (--skip-swap); bundle ready at $built"
+  exit 0
+fi
+
+backup=""
+if [[ -d "$APP_DIR" ]]; then
+  running_head="unknown"
+  old_stamp="$(strings "$APP_DIR/Contents/MacOS/zed" 2>/dev/null | grep -oE '[0-9a-f]{40}[0-9]+\.[0-9]+\.[0-9]+' | awk 'NR==1' | cut -c1-40 || true)"
+  if git -C "$REPO_ROOT" cat-file -e "${old_stamp:-}" 2>/dev/null; then
+    running_head="$(git -C "$REPO_ROOT" log --oneline -1 "$old_stamp" 2>/dev/null | cut -d' ' -f1)"
+  fi
+  backup="${APP_DIR}.prev-${running_head}"
+  if pgrep -f "$APP_DIR/Contents/MacOS/zed" >/dev/null 2>&1; then
+    echo "Zed is running from $APP_DIR - renaming the old bundle aside (safe while running; the process keeps its inode)."
+  else
+    echo "No running Zed found; replacing the on-disk bundle."
+  fi
+  mv "$APP_DIR" "$backup"
+fi
+
+if mv "$built" "$APP_DIR"; then
+  echo "Installed: $APP_DIR (build $head)."
+  echo "Restart to load it: script/zed-hotswap-mac.sh   (carries live threads across)"
+else
+  if [[ -n "$backup" && -d "$backup" ]]; then
+    mv "$backup" "$APP_DIR"
+    echo "Swap failed; restored the previous bundle." >&2
+  fi
+  exit 1
+fi
+
+# Keep the newest two rollback bundles; pruning is housekeeping, never fatal
+# (`|| true`: no backups yet is the normal first-run case, and under pipefail
+# the no-match ls's rc 2 would otherwise fail the whole script at success).
+{ ls -dt "${APP_DIR}".prev-* 2>/dev/null | tail -n +3 | while IFS= read -r old; do
+  echo "Pruning old backup: $old"
+  rm -rf "$old" || echo "  could not delete - skipping"
+done; } || true
