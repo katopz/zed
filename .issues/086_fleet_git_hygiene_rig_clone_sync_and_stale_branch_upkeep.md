@@ -1,6 +1,7 @@
 # Issue 086: fleet git hygiene — rig clones rot (no sync on amo/bmo) and parked branches are never rebased or test-merged, so "rebase later" fails late
 
-**Claimed:** zed-2a@amo, 1796037000, expires 2026-12-02T12:00:00+00:00 (taken over: zed-5426a3b4@amo died in the 17:50 Zed Dev restart with an uncommitted, non-compiling `sync.rs` sketch in this clone; finished here)
+**Claimed:** zed-2a@amo, 1796037000, expires 2026-12-02T12:00:00+00:00
+(taken over: zed-5426a3b4@amo died in the 17:50 Zed Dev restart with an uncommitted, non-compiling `sync.rs` sketch in this clone; finished here)
 (taken per the katgpt-rs-11@m3 work order routed `*@amo` — "Unclaimed: claim it with a lease line on its own line"; build in THIS clone, never the m3 clone which holds a sibling's uncommitted agent_mail work)
 
 **Status:** LANDED 2026-11-30 (zed-2a@amo, commit in the Landing section) — A + B code + tests; rollout = install the new `agent-mail` on amo, bmo (then m3/4090 as they come) before the watchdog's first queued `rig sync`/`rig branch-check` lands there (an old binary fails those jobs harmlessly with an unknown-subcommand error). Filed 2026-11-30 by katgpt-rs-11@m3.
