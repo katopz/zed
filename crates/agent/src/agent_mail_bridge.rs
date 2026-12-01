@@ -10,6 +10,8 @@ use agent_settings::AgentSettings;
 use futures::channel::oneshot;
 use futures::future::Shared;
 use settings::{Settings as _, SettingsStore};
+use std::path::{Path, PathBuf};
+use util::paths::home_dir;
 
 /// Same cadence as the Claude Code waiter hook: a directory listing per live
 /// session, cheap enough to run continuously.
@@ -17,9 +19,11 @@ const MAIL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const OUTBOX_FLUSH_TICKS: u32 = 120;
 /// Refresh liveness entries every ~5 s of poll ticks (issue 046).
 const LIVE_REFRESH_TICKS: u32 = 10;
-/// Cap on live threads spawned from mail (plan 053): a runaway sender must
-/// not fill the sidebar with threads.
-const MAX_MAIL_SPAWNED_THREADS: usize = 8;
+/// The mail-body directive naming the workspace a spawned `[M]` thread
+/// should run in (issue 065 lane 3). Line-anchored in any envelope of the
+/// claimed batch; the first one wins and every directive line is stripped
+/// from the delivered bodies (wire metadata, not thread content).
+const WORKSPACE_DIRECTIVE: &str = "workspace:";
 /// Backoff ceiling for orphan inboxes whose name resolves to no saved thread
 /// (issue 082): ~5 min of poll ticks between re-probes, so a stuck `zed-*`
 /// inbox costs a thread-database query every few minutes, not every tick.
@@ -113,8 +117,13 @@ impl AgentMailState {
                     // appeared (a new thread, or a stopped thread the user
                     // just clicked back open) re-enter at `now`, so they
                     // claim only broadcasts sent from then on.
-                    let Ok(Some((claims, live_entries, inbox_names, mail_budget, spawn_enabled))) =
-                        this.update(cx, |agent, cx| {
+                    let Ok(Some((
+                        claims,
+                        live_entries,
+                        inbox_names,
+                        mail_budget,
+                        spawn_enabled,
+                    ))) = this.update(cx, |agent, cx| {
                             let Some(state) = agent.agent_mail.as_mut() else {
                                 return None;
                             };
@@ -178,15 +187,18 @@ impl AgentMailState {
                                     .home_project
                                     .as_ref()
                                     .is_some_and(|project| project.upgrade().is_some());
+                            let fork_settings = AgentSettings::get_global(cx).fork.clone();
+                            let spawn_enabled = fork_settings.agent_mail_spawn_threads;
                             let mail_budget = if has_host
-                                && state.pinned_threads.len() < MAX_MAIL_SPAWNED_THREADS
+                                && state.pinned_threads.len() < fork_settings.mail_spawn_thread_cap
                             {
-                                Some(MAX_MAIL_SPAWNED_THREADS - state.pinned_threads.len())
+                                Some(
+                                    fork_settings.mail_spawn_thread_cap
+                                        - state.pinned_threads.len(),
+                                )
                             } else {
                                 None
                             };
-                            let spawn_enabled =
-                                AgentSettings::get_global(cx).fork.agent_mail_spawn_threads;
                             Some((claims, live_entries, inbox_names, mail_budget, spawn_enabled))
                         })
                     else {
@@ -384,7 +396,8 @@ impl AgentMailState {
                         let mut deliveries = Vec::new();
                         for (name, mail) in claimed_spawns {
                             let message_count = mail.len();
-                            match agent.spawn_mail_thread(&name, cx) {
+                            let (workspace, mail) = extract_workspace_target(mail);
+                            match agent.spawn_mail_thread(&name, workspace.as_deref(), cx) {
                                 Some(session_id) => {
                                     if let Some(delivery) =
                                         agent.post_agent_mail(&session_id, mail, cx)
@@ -790,6 +803,36 @@ impl NativeAgent {
         home.map(home_host)
     }
 
+    /// The project to host a mail spawn that names a workspace (issue 065
+    /// lane 3): a live session's project covering the target (the donor
+    /// machinery), else the cold-start home project covering it, else `None`
+    /// — the caller logs and falls back to the incumbent host. Work dirs are
+    /// the target itself, so the spawned thread starts in the named
+    /// workspace; a covering project means its worktrees already resolve the
+    /// target's files.
+    fn mail_host_for_workspace(
+        &self,
+        target: &Path,
+        cx: &App,
+    ) -> Option<(Entity<Project>, PathList)> {
+        let dirs = PathList::new(&[target]);
+        if let Some(session) = self.donor_for_work_dirs(&dirs, cx) {
+            let project = self.projects.get(&session.project_id)?.project.clone();
+            return Some((project, dirs));
+        }
+        let home = self
+            .agent_mail
+            .as_ref()
+            .and_then(|state| state.home_project.as_ref())
+            .and_then(|project| project.upgrade());
+        if let Some(project) = home
+            && project_covers(&project, &dirs, cx)
+        {
+            return Some((project, dirs));
+        }
+        None
+    }
+
     /// Creates the thread an unknown inbox name asks for (plan 053): a fresh
     /// top-level thread titled `[M] <name>` on a live session's project (or
     /// the cold-start home project), answering as `<name>@<this rig>` from
@@ -801,9 +844,23 @@ impl NativeAgent {
     fn spawn_mail_thread(
         &mut self,
         name: &str,
+        workspace: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> Option<acp_v2::SessionId> {
-        let (project, work_dirs) = self.mail_host(&PathList::default(), cx)?;
+        let (project, work_dirs) = match workspace {
+            Some(target) => match self.mail_host_for_workspace(target, cx) {
+                Some((project, dirs)) => (project, dirs),
+                None => {
+                    log::warn!(
+                        "agent-mail: workspace {target:?} has no open project to host \
+                         [M] {name}; spawning in the incumbent host instead — open the \
+                         workspace in a window so its mail spawns land there"
+                    );
+                    self.mail_host(&PathList::default(), cx)?
+                }
+            },
+            None => self.mail_host(&PathList::default(), cx)?,
+        };
         let acp_thread = self.new_session(project, work_dirs, cx);
         let session_id = acp_thread.read(cx).session_id().clone();
         if let Some(session) = self.sessions.get(&session_id) {
@@ -862,9 +919,7 @@ impl NativeAgent {
         self.sessions.values().find(|session| {
             self.projects
                 .get(&session.project_id)
-                .is_some_and(|project_state| {
-                    project_covers(&project_state.project, work_dirs, cx)
-                })
+                .is_some_and(|project_state| project_covers(&project_state.project, work_dirs, cx))
         })
     }
 
@@ -996,6 +1051,124 @@ fn project_covers(project: &Entity<Project>, work_dirs: &PathList, cx: &App) -> 
             .iter()
             .any(|dir| root.starts_with(dir) || dir.starts_with(&*root))
     })
+}
+
+/// The mail-body `workspace:` target of a claimed spawn batch (issue 065
+/// lane 3): a line whose trimmed form starts with [`WORKSPACE_DIRECTIVE`] in
+/// any envelope names the workspace the spawned `[M]` thread should run in —
+/// per-spawn, not per-box. The first absolute target wins (a `~/` prefix
+/// expands to the home dir); every directive line is stripped from the
+/// delivered bodies, in every envelope, so the thread never sees the wire
+/// metadata. A relative or empty value is refused with one loud warning and
+/// the spawn keeps the incumbent host.
+fn extract_workspace_target(mail: Vec<Envelope>) -> (Option<PathBuf>, Vec<Envelope>) {
+    let mut target: Option<PathBuf> = None;
+    let mut refused: Option<String> = None;
+    let mail = mail
+        .into_iter()
+        .map(|mut envelope| {
+            let body = std::mem::take(&mut envelope.body);
+            let trailing_newline = body.ends_with('\n');
+            let mut kept: Vec<&str> = Vec::new();
+            for line in body.lines() {
+                if let Some(value) = line.trim_start().strip_prefix(WORKSPACE_DIRECTIVE) {
+                    let value = value.trim();
+                    if target.is_none() && refused.is_none() {
+                        match expand_workspace_value(value) {
+                            Some(path) if path.is_absolute() => target = Some(path),
+                            _ => refused = Some(value.to_string()),
+                        }
+                    }
+                    continue;
+                }
+                kept.push(line);
+            }
+            envelope.body = kept.join("\n");
+            if trailing_newline {
+                envelope.body.push('\n');
+            }
+            envelope
+        })
+        .collect::<Vec<_>>();
+    if let Some(value) = refused {
+        log::warn!("agent-mail: workspace directive {value:?} is not an absolute path; ignored");
+    }
+    (target, mail)
+}
+
+/// A `workspace:` value: trimmed, with a leading `~` expanded to the home
+/// dir (`~/git/riir-ai`, plain `~`). Everything else passes through — the
+/// absolute check happens at the caller.
+fn expand_workspace_value(value: &str) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if value == "~" {
+        return Some(home_dir().clone());
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return Some(home_dir().join(rest));
+    }
+    Some(PathBuf::from(value))
+}
+
+#[cfg(test)]
+mod workspace_directive_tests {
+    use super::*;
+
+    fn envelope(body: &str) -> Envelope {
+        Envelope {
+            id: "id".into(),
+            from: "sender@rig".into(),
+            to: "zed-new@rig".into(),
+            sent_at: "2026-12-02T00:00:00Z".into(),
+            reply_to: None,
+            deliver_at: None,
+            mode: MailMode::Queued,
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn first_absolute_target_wins_and_lines_are_stripped() {
+        let (target, mail) = extract_workspace_target(vec![
+            envelope("plain text\n"),
+            envelope("workspace: /Users/katopz/git/riir-ai\ndo the thing"),
+            envelope("workspace: /Users/katopz/git/other"),
+        ]);
+        assert_eq!(
+            target.as_deref(),
+            Some(Path::new("/Users/katopz/git/riir-ai"))
+        );
+        assert_eq!(mail[0].body, "plain text\n");
+        assert_eq!(mail[1].body, "do the thing");
+        assert_eq!(mail[2].body, "");
+    }
+
+    #[test]
+    fn home_relative_value_expands() {
+        let (target, mail) =
+            extract_workspace_target(vec![envelope("workspace: ~/git/katgpt-rs\nhi")]);
+        assert_eq!(
+            target.as_deref(),
+            Some(home_dir().join("git/katgpt-rs").as_path())
+        );
+        assert_eq!(mail[0].body, "hi");
+    }
+
+    #[test]
+    fn relative_value_is_refused_and_body_still_stripped() {
+        let (target, mail) = extract_workspace_target(vec![envelope("workspace: riir-ai\nhi")]);
+        assert_eq!(target, None);
+        assert_eq!(mail[0].body, "hi");
+    }
+
+    #[test]
+    fn no_directive_is_a_no_op() {
+        let (target, mail) = extract_workspace_target(vec![envelope("just words\n")]);
+        assert_eq!(target, None);
+        assert_eq!(mail[0].body, "just words\n");
+    }
 }
 
 /// Preempts a mid-turn thread for urgent mail (issue 046): cancels the
@@ -1173,7 +1346,11 @@ mod tests {
         let (resume, spawn) =
             route_orphan_targets(candidates, Vec::new(), false, 8, &mut unresolved, 6);
         assert!(resume.is_empty() && spawn.is_empty());
-        assert_eq!(unresolved.len(), 3, "with spawning off every miss backs off");
+        assert_eq!(
+            unresolved.len(),
+            3,
+            "with spawning off every miss backs off"
+        );
         assert_eq!(unresolved["zed-dead0000"].misses, 2);
     }
 }

@@ -11,6 +11,10 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 240;
 /// Default for `AgentSettings::verdict_max_rounds` (proposal 001).
 pub const DEFAULT_VERDICT_MAX_ROUNDS: usize = 3;
 
+/// Default for `AgentSettings::fork.mail_spawn_thread_cap` (issue 065 lane
+/// 2): the historical hard cap the bridge carried as a const.
+pub const DEFAULT_MAIL_SPAWN_THREAD_CAP: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct ForkAgentSettings {
     /// Whether the `request_verdict` tool is registered for native agent
@@ -54,6 +58,12 @@ pub struct ForkAgentSettings {
     /// `zed-*` inbox is not affected: its saved thread is resumed whenever it
     /// holds waking mail (issue 075), spawn setting or not.
     pub agent_mail_spawn_threads: bool,
+    /// How many mail-driven threads (spawned plus resumed-without-a-panel)
+    /// may be pinned live at once (issue 065 lane 2). Shared by the spawn and
+    /// resume budget; clamped to at least 1, so a typo'd 0 parks everything
+    /// instead of silently disabling mail-driven threads — to stop spawns,
+    /// turn `agent_mail_spawn_threads` off instead.
+    pub mail_spawn_thread_cap: usize,
 }
 
 impl ForkAgentSettings {
@@ -77,6 +87,10 @@ impl ForkAgentSettings {
             external_subagents: content.external_subagents.unwrap_or(true),
             agent_mail_watch_interval_minutes: content.agent_mail_watch_interval_minutes,
             agent_mail_spawn_threads: content.agent_mail_spawn_threads.unwrap_or(false),
+            mail_spawn_thread_cap: content
+                .mail_spawn_thread_cap
+                .unwrap_or(DEFAULT_MAIL_SPAWN_THREAD_CAP)
+                .max(1),
         }
     }
 }

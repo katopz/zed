@@ -4,10 +4,12 @@
 use crate::LanguageModelSelection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use settings_macros::{MergeFrom, with_fallible_options};
+use settings_macros::{MergeFrom as MergeFromDerive, with_fallible_options};
+
+use crate::merge_from::MergeFrom;
 
 #[with_fallible_options]
-#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFromDerive, Debug, Default)]
 pub struct ForkAgentSettingsContent {
     /// Whether the `request_verdict` tool is registered for native agent
     /// threads (verdict ping-pong, `.proposals/001_claude_sub_agent_verdict.md`).
@@ -139,12 +141,176 @@ pub struct ForkAgentSettingsContent {
     ///
     /// Default: false
     pub agent_mail_spawn_threads: Option<bool>,
+
+    /// How many mail-driven threads (mail-spawned `[M]` threads plus mail-
+    /// resumed threads pinned without a panel view) may be live at once
+    /// (issue 065 lane 2). The poller claims waking mail for that many
+    /// threads per tick; the rest stay parked in their inboxes and resume as
+    /// pinned threads free up. Values below 1 are treated as 1 — a box that
+    /// parks more threads than the default 8 raises this.
+    ///
+    /// Default: 8
+    pub mail_spawn_thread_cap: Option<usize>,
+}
+
+/// Fork agent settings as they load through [`AgentSettingsContent`]'s
+/// `#[serde(flatten)]` field. A transparent wrapper around
+/// [`ForkAgentSettingsContent`] that accepts BOTH spellings: the documented
+/// flat keys directly under `agent` (`agent.mail_spawn_thread_cap`) and the
+/// legacy nested object (`agent.fork.mail_spawn_thread_cap`). The nested
+/// spelling existed in operator settings before any key was honored through
+/// it (measured live 2026-12-02 — it read silently inert); the flat key wins
+/// when both spellings carry the same key.
+#[derive(Clone, PartialEq, Serialize, JsonSchema, Debug, Default)]
+#[serde(transparent)]
+pub struct ForkAgentSettingsContentCompat(pub ForkAgentSettingsContent);
+
+impl<'de> Deserialize<'de> for ForkAgentSettingsContentCompat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize, Default)]
+        struct WithNested {
+            /// The legacy nested object.
+            #[serde(default)]
+            fork: Option<ForkAgentSettingsContent>,
+            /// The documented flat keys.
+            #[serde(flatten)]
+            direct: ForkAgentSettingsContent,
+        }
+        let WithNested { fork, direct } = WithNested::deserialize(deserializer)?;
+        let mut out = direct;
+        if let Some(nested) = fork {
+            out.fill_unset_from(&nested);
+        }
+        Ok(Self(out))
+    }
+}
+
+impl MergeFrom for ForkAgentSettingsContentCompat {
+    fn merge_from(&mut self, other: &Self) {
+        self.0.merge_from(&other.0);
+    }
+}
+
+impl ForkAgentSettingsContent {
+    /// The compat rule (issue 065 lane 2): the nested `fork` object only
+    /// fills keys the flat spelling left unset — the documented flat key
+    /// wins on conflict.
+    fn fill_unset_from(&mut self, nested: &Self) {
+        if self.verdict_ping_pong.is_none() {
+            self.verdict_ping_pong = nested.verdict_ping_pong;
+        }
+        if self.verdict_model.is_none() {
+            self.verdict_model = nested.verdict_model.clone();
+        }
+        if self.verdict_max_rounds.is_none() {
+            self.verdict_max_rounds = nested.verdict_max_rounds;
+        }
+        if self.verdict_reviewer.is_none() {
+            self.verdict_reviewer = nested.verdict_reviewer.clone();
+        }
+        if self.verdict_secondary_model.is_none() {
+            self.verdict_secondary_model = nested.verdict_secondary_model.clone();
+        }
+        if self.verdict_advisor.is_none() {
+            self.verdict_advisor = nested.verdict_advisor.clone();
+        }
+        if self.claude_md_symlink.is_none() {
+            self.claude_md_symlink = nested.claude_md_symlink;
+        }
+        if self.project_claude_md_symlink.is_none() {
+            self.project_claude_md_symlink = nested.project_claude_md_symlink;
+        }
+        if self.auto_focus_new_thread.is_none() {
+            self.auto_focus_new_thread = nested.auto_focus_new_thread;
+        }
+        if self.auto_allow_permissions_after_seconds.is_none() {
+            self.auto_allow_permissions_after_seconds = nested.auto_allow_permissions_after_seconds;
+        }
+        if self.stream_idle_timeout_secs.is_none() {
+            self.stream_idle_timeout_secs = nested.stream_idle_timeout_secs;
+        }
+        if self.external_subagents.is_none() {
+            self.external_subagents = nested.external_subagents;
+        }
+        if self.agent_mail_watch_interval_minutes.is_none() {
+            self.agent_mail_watch_interval_minutes = nested.agent_mail_watch_interval_minutes;
+        }
+        if self.agent_mail_spawn_threads.is_none() {
+            self.agent_mail_spawn_threads = nested.agent_mail_spawn_threads;
+        }
+        if self.mail_spawn_thread_cap.is_none() {
+            self.mail_spawn_thread_cap = nested.mail_spawn_thread_cap;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_fork_object_fills_unset_keys() {
+        // The operator spelling measured inert on amo before the compat lift.
+        let content: ForkAgentSettingsContentCompat =
+            serde_json::from_value(json!({ "fork": { "agent_mail_spawn_threads": true } }))
+                .unwrap();
+        assert_eq!(content.0.agent_mail_spawn_threads, Some(true));
+    }
+
+    #[test]
+    fn flat_keys_still_parse_directly() {
+        let content: ForkAgentSettingsContentCompat = serde_json::from_value(json!({
+            "mail_spawn_thread_cap": 24,
+            "agent_mail_spawn_threads": true,
+        }))
+        .unwrap();
+        assert_eq!(content.0.mail_spawn_thread_cap, Some(24));
+        assert_eq!(content.0.agent_mail_spawn_threads, Some(true));
+    }
+
+    #[test]
+    fn flat_key_wins_on_conflict_nested_fills_unset() {
+        let content: ForkAgentSettingsContentCompat = serde_json::from_value(json!({
+            "mail_spawn_thread_cap": 24,
+            "fork": {
+                "mail_spawn_thread_cap": 8,
+                "agent_mail_spawn_threads": true,
+            },
+        }))
+        .unwrap();
+        assert_eq!(content.0.mail_spawn_thread_cap, Some(24));
+        assert_eq!(content.0.agent_mail_spawn_threads, Some(true));
+    }
+
+    #[test]
+    fn nested_object_through_the_full_settings_shape() {
+        // The live failure shape (amo 2026-12-02): the nested object one
+        // level further down, deserialized through the flattened
+        // `AgentSettingsContent` inside the whole `SettingsContent`.
+        let content: crate::SettingsContent = serde_json::from_value(json!({
+            "agent": { "fork": { "mail_spawn_thread_cap": 32 } }
+        }))
+        .unwrap();
+        let agent = content.agent.unwrap();
+        assert_eq!(agent.fork.0.mail_spawn_thread_cap, Some(32));
+    }
+
+    #[test]
+    fn round_trip_serializes_flat() {
+        let compat = ForkAgentSettingsContentCompat(ForkAgentSettingsContent {
+            mail_spawn_thread_cap: Some(24),
+            ..Default::default()
+        });
+        let serialized = serde_json::to_value(&compat).unwrap();
+        assert_eq!(serialized, json!({ "mail_spawn_thread_cap": 24 }));
+    }
 }
 
 /// Model pairing for the advisor route of the `claude_code` verdict reviewer.
 /// Both are Claude Code model names or aliases.
 #[with_fallible_options]
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFromDerive, PartialEq)]
 pub struct VerdictAdvisorSetting {
     /// The model that runs the reviewer session and writes the verdict.
     pub executor_model: String,
@@ -153,7 +319,7 @@ pub struct VerdictAdvisorSetting {
 }
 
 /// Which backend provides the reviewer thread for the `request_verdict` tool.
-#[derive(Clone, Default, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize, JsonSchema, MergeFromDerive, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictReviewerSetting {
     /// Subagent pinned to `verdict_model` (inherits parent model when unset).

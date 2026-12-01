@@ -59,7 +59,27 @@ PROBE_INBOX="hotswap-probe"
 SENDER="${PROBE_INBOX}@${RIG}"
 TS="$(date +%Y%m%d-%H%M%S)"
 SNAP="$MAIL_HOME/hotswap-snapshot-$TS.json"
-MAX_MAIL_THREADS=8   # crates/agent/src/agent_mail_bridge.rs MAX_MAIL_SPAWNED_THREADS
+# The fork's mail-driven-thread cap — the `agent.mail_spawn_thread_cap`
+# setting (issue 065 lane 2), default 8 (the pre-setting const it replaced).
+# Read from the settings file so the wave plan matches what the app will
+# actually honor; the settings file is JSONC (// comments, trailing commas),
+# so the reader strips both before parsing.
+MAIL_CAP_READER='
+import json, pathlib, re, sys
+raw = pathlib.Path(sys.argv[1]).read_text() if len(sys.argv) > 1 else ""
+raw = re.sub(r"(?m)^\s*//.*$", "", raw)
+raw = re.sub(r",\s*([}\]])", r"\1", raw)
+try:
+    settings = json.loads(raw)
+except Exception:
+    print(8)
+    raise SystemExit
+agent = settings.get("agent", {})
+fork = agent.get("fork", {})
+cap = agent.get("mail_spawn_thread_cap", fork.get("mail_spawn_thread_cap", 8))
+print(max(1, int(cap)))
+'
+MAX_MAIL_THREADS="$(python3 -c "$MAIL_CAP_READER" "$HOME/.config/zed/settings.json")"
 
 zed_pids() {
   # ps-based: pgrep cannot see the LaunchServices-detached app (see header).
@@ -75,9 +95,9 @@ first_pid() { zed_pids | first_of; }
 if [[ "$VERDICT_ONLY" = 1 ]]; then
   latest="$(ls -t "$MAIL_HOME"/hotswap-snapshot-*.json 2>/dev/null | first_of || true)"
   [[ -n "$latest" ]] || { echo "no snapshot found" >&2; exit 1; }
-  python3 - "$MAIL_HOME" "$latest" <<'PYEOF'
+  python3 - "$MAIL_HOME" "$latest" "$MAX_MAIL_THREADS" <<'PYEOF'
 import glob, json, os, sys
-home, snap_path = sys.argv[1], sys.argv[2]
+home, snap_path, cap = sys.argv[1], sys.argv[2], sys.argv[3]
 snap = json.load(open(snap_path))
 sent = [r["name"] for r in snap.get("threads", [])]
 ok = set()
@@ -99,7 +119,7 @@ back = [n for n in sent if n in ok or n in live_now]
 parked = [n for n in sent if n not in back]
 print(f"resumed ({len(back)}/{len(sent)}):", ", ".join(back) or "-")
 if parked:
-    print(f"parked ({len(parked)}) — cap-gated (8 mail-driven threads max): their pings sit")
+    print(f"parked ({len(parked)}) — cap-gated ({cap} mail-driven threads max): their pings sit")
     print("  in their inboxes and resume as slots free, or click them open in the panel:")
     print(" ", ", ".join(parked))
 PYEOF
@@ -264,9 +284,9 @@ fi
 
 # ---------- verdict ----------
 echo "== verdict =="
-python3 - "$MAIL_HOME" "$SNAP" <<'PYEOF'
+python3 - "$MAIL_HOME" "$SNAP" "$MAX_MAIL_THREADS" <<'PYEOF'
 import glob, json, os, sys
-home, snap_path = sys.argv[1], sys.argv[2]
+home, snap_path, cap = sys.argv[1], sys.argv[2], sys.argv[3]
 snap = json.load(open(snap_path))
 sent = [r["name"] for r in snap.get("threads", [])]
 ok = set()
@@ -288,7 +308,7 @@ back = [n for n in sent if n in ok or n in live_now]
 parked = [n for n in sent if n not in back]
 print(f"resumed ({len(back)}/{len(sent)}):", ", ".join(back) or "-")
 if parked:
-    print(f"parked ({len(parked)}) — cap-gated (8 mail-driven threads max): their pings sit")
+    print(f"parked ({len(parked)}) — cap-gated ({cap} mail-driven threads max): their pings sit")
     print("  in their inboxes and resume as slots free, or click them open in the panel:")
     print(" ", ", ".join(parked))
 with open(snap_path + ".verdict", "w") as f:

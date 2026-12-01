@@ -852,7 +852,7 @@ impl Settings for AgentSettings {
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
-            fork: ForkAgentSettings::from_content(agent.fork),
+            fork: ForkAgentSettings::from_content(agent.fork.0),
         }
     }
 }
@@ -1414,10 +1414,13 @@ mod tests {
             "auto_allow_permissions_after_seconds": 30
         });
         let content: settings::AgentSettingsContent = serde_json::from_value(json).unwrap();
-        assert_eq!(content.fork.auto_allow_permissions_after_seconds, Some(30));
+        assert_eq!(
+            content.fork.0.auto_allow_permissions_after_seconds,
+            Some(30)
+        );
 
         let empty: settings::AgentSettingsContent = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(empty.fork.auto_allow_permissions_after_seconds, None);
+        assert_eq!(empty.fork.0.auto_allow_permissions_after_seconds, None);
     }
 
     #[test]
@@ -1426,14 +1429,14 @@ mod tests {
             "stream_idle_timeout_secs": 45
         });
         let content: settings::AgentSettingsContent = serde_json::from_value(json).unwrap();
-        assert_eq!(content.fork.stream_idle_timeout_secs, Some(45));
+        assert_eq!(content.fork.0.stream_idle_timeout_secs, Some(45));
 
         let disabled: settings::AgentSettingsContent =
             serde_json::from_value(json!({ "stream_idle_timeout_secs": 0 })).unwrap();
-        assert_eq!(disabled.fork.stream_idle_timeout_secs, Some(0));
+        assert_eq!(disabled.fork.0.stream_idle_timeout_secs, Some(0));
 
         let empty: settings::AgentSettingsContent = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(empty.fork.stream_idle_timeout_secs, None);
+        assert_eq!(empty.fork.0.stream_idle_timeout_secs, None);
     }
 
     #[test]

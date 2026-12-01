@@ -415,9 +415,10 @@ pub struct AgentSettingsContent {
     pub sandbox_permissions: Option<SandboxPermissionsContent>,
 
     /// Fork-only agent settings (plan 038). Flattened, so their JSON keys
-    /// still sit directly under `agent`.
+    /// still sit directly under `agent`; the wrapper also accepts the legacy
+    /// nested `agent.fork.{...}` object (issue 065 lane 2).
     #[serde(flatten)]
-    pub fork: ForkAgentSettingsContent,
+    pub fork: ForkAgentSettingsContentCompat,
 }
 
 impl AgentSettingsContent {
