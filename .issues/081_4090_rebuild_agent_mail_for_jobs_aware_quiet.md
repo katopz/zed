@@ -1,6 +1,7 @@
 # 081 · 4090: rebuild agent-mail for jobs-aware quiet (rig verdict → facts fix)
 
 - [ ] Rebuild `agent_mail` on the 4090 and replace the installed binary (unblocks nothing else)
+- [ ] Rides this rebuild (from removed issue 079): the 4090 also picks up the gpu-mem Metal-admission fix family (`066a1475872` + installs `d47e41da0a2` — amo/m3/bmo already carry it; the 4090 binary is the last install of that wave)
 
 **Status:** open · amo has the fix landing in `29921a0ba2` (2026-11-24); 4090 still runs the old binary, so its probe JSON keeps the old quiet semantics (`quiet=true` while a managed job runs) until this lands. amo's renderers already show the truth from the structured fields (`cpu 169% (load 50.6/30) · jobs 1 run (1 excl) · 5 qd`), but boss/watch routing reading 4090's probe directly still sees the stale `quiet` flag.
 
