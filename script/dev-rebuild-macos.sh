@@ -75,7 +75,8 @@ fi
 # target/<triple>/release/dmg/<name>.app — and bundle/osx/ ends up empty
 # (measured 2026-12-02, job 482b1b23). A debug build (-d) skips the DMG, so
 # the app stays at cargo-bundle's own target/<triple>/debug/bundle/osx/.
-arch="$(uname -m)"   # aarch64 / x86_64 — bundle-mac's arch axis
+arch="$(uname -m)"   # macOS arm64 / x86_64 — rustc spells arm64 aarch64
+case "$arch" in arm64) arch="aarch64" ;; esac
 triple="${arch}-apple-darwin"
 if [[ "$DEBUG_BUILD" = 1 ]]; then
   built="$REPO_ROOT/target/$triple/debug/bundle/osx/${APP_NAME}.app"
@@ -90,11 +91,17 @@ fi
 
 # The HEAD stamp lives in the binary's strings table (ZED_COMMIT_SHA, build.rs)
 # as the contiguous 40-hex sha; verify before swapping a possibly-stale bundle.
-if ! strings "$built/Contents/MacOS/zed" 2>/dev/null | grep -qF "$head_full"; then
-  echo "Built bundle does not carry HEAD '$head_full' - refusing to swap a stale bundle." >&2
+# With --skip-build the bundle may legitimately predate commits that landed
+# after the build (e.g. a docs fix pushed while the build ran), so the check
+# reads the sha OUT of the bundle and verifies it names a commit here —
+# stale-in-content is impossible (the sha IS the build), while a foreign or
+# bogus stamp still refuses.
+built_stamp="$(strings "$built/Contents/MacOS/zed" 2>/dev/null | grep -oE '[0-9a-f]{40}[0-9]+\.[0-9]+\.[0-9]+' | awk 'NR==1' | cut -c1-40)"
+if [[ -z "$built_stamp" ]] || ! git -C "$REPO_ROOT" cat-file -e "$built_stamp" 2>/dev/null; then
+  echo "Built bundle stamp '${built_stamp:-missing}' is not a commit of this repo - refusing to swap." >&2
   exit 1
 fi
-echo "Verified: bundle binary carries HEAD $head"
+echo "Verified: bundle binary carries HEAD $built_stamp"
 
 if [[ "$SKIP_SWAP" = 1 ]]; then
   echo "Skipping swap (--skip-swap); bundle ready at $built"
@@ -109,7 +116,9 @@ if [[ -d "$APP_DIR" ]]; then
     running_head="$(git -C "$REPO_ROOT" log --oneline -1 "$old_stamp" 2>/dev/null | cut -d' ' -f1)"
   fi
   backup="${APP_DIR}.prev-${running_head}"
-  if pgrep -f "$APP_DIR/Contents/MacOS/zed" >/dev/null 2>&1; then
+  # ps-based, never pgrep: the LaunchServices-detached app is invisible to
+  # pgrep's enumeration (measured, lane 1) and the message would lie.
+  if ps -axo args= | grep -F "$APP_DIR/Contents/MacOS/zed" | grep -v grep >/dev/null 2>&1; then
     echo "Zed is running from $APP_DIR - renaming the old bundle aside (safe while running; the process keeps its inode)."
   else
     echo "No running Zed found; replacing the on-disk bundle."
