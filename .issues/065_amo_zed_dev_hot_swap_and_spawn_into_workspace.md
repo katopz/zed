@@ -1,6 +1,7 @@
 # 065 — amo: one-command zed dev hot-swap (census → rebuild → snapshot → kill → swap → relaunch → resume native+claude+boss) + spawn threads into a chosen workspace
 
 Status: open (2026-11-14) — owner-directed ("currently we do this manually, i think we can automated this"); routed `boss@amo`; unclaimed; executing lanes fresh-context only (never a near-limit lane)
+**Claimed:** zed-amo-i065-hotswap, 1796156514, expires 2026-12-03T20:21:54+00:00
 
 **The relation to 063:** this is the unlock 063 is parked on. 063's fix is an owner-timed restart precisely because the manual restart "kills 14 live fleet threads" — with the automated census → snapshot → resume cycle below, that objection dissolves: restart becomes a routine command that carries every live thread across. **The relation to 064:** the census half extends the same live-registry view. **Context from the seal fleet (cross-repo, not a dependency):** the workspace-scope routing failure (three consecutive yields on seal-sprints sprint!047 — a zed-scoped lane spawned a carrier, the carrier inherited zed scope, riir-ai work needs riir-ai scope) is the concrete instance of what spawn-into-workspace fixes.
 
