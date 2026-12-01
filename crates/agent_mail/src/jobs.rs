@@ -2637,14 +2637,23 @@ fn raise_nofile() -> Option<(u64, u64)> {
     None
 }
 
+/// Whether a first argv element only means something to a shell: whitespace
+/// (sprint!058's pre-split compound) or an unexpanded `$VAR` / leading `~`.
+/// A direct spawn passes those bytes literally and ENOENTs (2026-12-01:
+/// `$HOME/i1243-chain.sh` and the watchdog's own `~/.cargo/bin/agent-mail rig
+/// sync` both died "could not start" on bmo with the files present).
+fn needs_shell(first: &str) -> bool {
+    first.contains(char::is_whitespace) || first.contains('$') || first.starts_with('~')
+}
+
 fn shell_command(argv: &[String]) -> Command {
     match argv {
         // sprint!058: a first element holding whitespace can never start a
         // process directly, but it IS the recorded workaround's shape (the
         // whole compound quoted as one argument) - shell it, exactly like
         // the single-element form, instead of failing with a bare ENOENT.
-        [single] if single.contains(char::is_whitespace) => shell(single),
-        [first, rest @ ..] if first.contains(char::is_whitespace) => {
+        [single] if needs_shell(single) => shell(single),
+        [first, rest @ ..] if needs_shell(first) => {
             let mut joined = first.clone();
             for part in rest {
                 joined.push(' ');
@@ -3699,6 +3708,27 @@ mod tests {
             "echo".to_string(),
         ]);
         assert_eq!(compound2.get_program().to_string_lossy(), shell);
+    }
+
+    #[test]
+    fn shell_command_shells_an_unexpanded_home_instead_of_enoent() {
+        // 2026-12-01 bmo: both died `could not start: No such file or directory`
+        // with the target present - the direct spawn never expands `$HOME`/`~`.
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        for argv in [
+            vec!["$HOME/i1243-chain.sh".to_string()],
+            vec![
+                "~/.cargo/bin/agent-mail".to_string(),
+                "rig".to_string(),
+                "sync".to_string(),
+            ],
+        ] {
+            let program = shell_command(&argv).get_program().to_string_lossy().into_owned();
+            assert_eq!(program, shell, "{argv:?}");
+        }
+        // A plain path still spawns directly (no shell in the middle).
+        let direct = shell_command(&["/usr/bin/true".to_string(), "x~y$".to_string()]);
+        assert_eq!(direct.get_program().to_string_lossy(), "/usr/bin/true");
     }
 
     #[test]
