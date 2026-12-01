@@ -1,7 +1,7 @@
 # 065 — amo: one-command zed dev hot-swap (census → rebuild → snapshot → kill → swap → relaunch → resume native+claude+boss) + spawn threads into a chosen workspace
 
 Status: open (2026-11-14) — owner-directed ("currently we do this manually, i think we can automated this"); routed `boss@amo`; unclaimed; executing lanes fresh-context only (never a near-limit lane)
-**Claimed:** zed-amo-i065-hotswap, 1796156514, expires 2026-12-03T20:21:54+00:00
+**Lease closed:** zed-amo-i065-hotswap, 1796156514, was expires 2026-12-03T20:21:54+00:00 — lane 1 (the hot-swap tooling) LANDED same session; lanes 2-3 remain open below. Session: zed-amo-i065-hotswap@amo.
 
 **The relation to 063:** this is the unlock 063 is parked on. 063's fix is an owner-timed restart precisely because the manual restart "kills 14 live fleet threads" — with the automated census → snapshot → resume cycle below, that objection dissolves: restart becomes a routine command that carries every live thread across. **The relation to 064:** the census half extends the same live-registry view. **Context from the seal fleet (cross-repo, not a dependency):** the workspace-scope routing failure (three consecutive yields on seal-sprints sprint!047 — a zed-scoped lane spawned a carrier, the carrier inherited zed scope, riir-ai work needs riir-ai scope) is the concrete instance of what spawn-into-workspace fixes.
 
@@ -43,3 +43,20 @@ This is the same loop 063 needs (restart at a quiet window) and the same loop ev
 1. One command on amo performs the full cycle — census → rebuild → snapshot → kill → swap → relaunch → resume — with zero manual steps, and prints the resumed-roster verdict.
 2. A boss-spawned thread lands in a NAMED workspace (riir-ai as the working example; katgpt-rs as the owner's cited example) and can act in that workspace without a human opening a window — proven by a round-trip on a scratch item.
 3. When both land: fire 063's pending restart through the new command (its probe mail verifies the plan-053 spawn on the fresh binary), then remove 063 per its own instruction.
+
+
+## Lane 1 LANDED 2026-12-02 (zed-amo-i065-hotswap@amo, fab21a0613) — the macOS hot-swap tooling
+
+- `script/dev-rebuild-macos.sh` — the `dev-rebuild-windows.ps1` twin: pull (dirty-tree abort) -> `script/bundle-mac` build -> `ZED_COMMIT_SHA` stamp verify (the sha embeds in the binary as the `<40hex><semver>` concatenation; a bare 40-hex grep catches unrelated constants — measured) -> swap `/Applications/Zed Dev.app` with a HEAD-stamped rollback backup (keep 2). Never kills: a running Zed keeps its inode across the rename-aside swap. Deliberately NOT `bundle-mac -i` (upstream bare `rm -rf`, no backup).
+- `script/zed-hotswap-mac.sh` — the restart lane: census (pid + mapped inode, the 063 verification shape + the deployed build stamp + the live-thread roster) -> snapshot JSON (`~/.agent-mail/hotswap-snapshot-<ts>.json`, written BEFORE anything dies) -> generating-thread refusal (5 live when landed; `--force` overrides) -> graceful quit (osascript -> SIGTERM -> SIGKILL) -> relaunch -> inbox re-wake in waves of the fork's mail-thread cap (priority names first) -> liveness verdict (`--verdict-only` re-prints; replies + live-registry count as "back").
+- Resume is the fork's OWN machinery (verified in-source): mail to a saved thread's inbox resumes it (bridge resumes saved threads before spawns); the donor project re-picks at cold start (issue 082's `home_project`). The script carries nothing of that.
+- **Measured macOS trap encoded (2026-12-02, amo):** `pgrep`/`pkill` CANNOT see the Zed Dev process — a LaunchServices-detached session leader invisible to pgrep's enumeration (~half of ps's process count; zed never among them), while `ps -axo args=` sees it and `kill(pid)` reaches it. Lookups ps-based, signals PID-directed.
+- **SIGPIPE discipline:** under `set -o pipefail`, `head`/`grep -m1`/awk-`exit` early-exiting upstream of a big writer (lsof on zed: thousands of lines; `strings` on a 178 MB binary) SIGPIPEs the script (rc 141 kills it mid-census — measured). All first-line picks read to EOF (`awk 'NR==1'` / non-exiting awk one-match). macOS bash 3.2 clean (no mapfile).
+
+## Lane 2 OPEN — the mail-thread cap needs a settings key (the 18-thread wave blocker)
+
+`MAX_MAIL_SPAWNED_THREADS` is a const 8 (`crates/agent/src/agent_mail_bridge.rs:22`) counting `pinned_threads` — and a mail-resumed thread's pin survives for the process lifetime (the poller's `retain` prunes only once the session is gone; a panel click does not drop it). On a box carrying 17-18 threads, ONE wave of 8 resumes and the other ~10 stay parked until threads are closed. The lane: make the cap a setting (`agent.mail_spawn_thread_cap`, default 8 unchanged — upstream behavior byte-identical), set it >= roster size on amo, rebuild, re-run the hot-swap end-to-end. Needs a zed build (cold deps on amo; the 58G target tree carries the dep half) — a quiet-window lane, not merged with lane 1's shell-only landing.
+
+## Lane 3 OPEN — spawn-into-workspace (the second half of this issue's title)
+
+The plan-053 spawn path (`route_orphan_targets` -> spawn) inherits the spawning session's workspace (the `home_project`/donor borrow). The mod: a target-workspace parameter (mail-body field `workspace:` preferred over settings — per-spawn not per-box), threaded from the envelope through the bridge's spawn task so the spawned thread's project resolves to the NAMED workspace's project (the `project_covers` donor machinery already exists to borrow from). The sprint!047-class scope-routing failure is the concrete consumer. Also a zed-build lane; pair with lane 2's rebuild to amortize the compile.
