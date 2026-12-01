@@ -70,11 +70,21 @@ if [[ "$SKIP_BUILD" != 1 ]]; then
   fi
 fi
 
-# cargo-bundle's output path is deterministic: target/<profile>/bundle/osx/<name>.app
-bundle_profile="release"; [[ "$DEBUG_BUILD" = 1 ]] && bundle_profile="debug"
-built="$REPO_ROOT/target/$bundle_profile/bundle/osx/${APP_NAME}.app"
+# Where bundle-mac leaves the app. NOT cargo-bundle's bundle/osx/ output:
+# a release build (no -i) MOVES the app into the DMG staging dir —
+# target/<triple>/release/dmg/<name>.app — and bundle/osx/ ends up empty
+# (measured 2026-12-02, job 482b1b23). A debug build (-d) skips the DMG, so
+# the app stays at cargo-bundle's own target/<triple>/debug/bundle/osx/.
+arch="$(uname -m)"   # aarch64 / x86_64 — bundle-mac's arch axis
+triple="${arch}-apple-darwin"
+if [[ "$DEBUG_BUILD" = 1 ]]; then
+  built="$REPO_ROOT/target/$triple/debug/bundle/osx/${APP_NAME}.app"
+else
+  built="$REPO_ROOT/target/$triple/release/dmg/${APP_NAME}.app"
+fi
 if [[ ! -d "$built" ]]; then
   echo "Build output missing: $built" >&2
+  echo "  (release expects bundle-mac's DMG staging dir; debug expects cargo-bundle's bundle/osx)" >&2
   exit 1
 fi
 
