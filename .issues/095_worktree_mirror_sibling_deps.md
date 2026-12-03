@@ -12,11 +12,14 @@ Fleet repos resolve siblings by relative path (`seal-render` → `../../../seal-
 
 ## Constraints
 
-- Std-only CLI; the sibling set must be resolved at SUBMIT on the target rig (like `ensure_worktree_resolvable` asks ON the target), not discovered at execute.
+- **Design correction (2026-12-03, zed-38fc5058@amo, pre-claim investigation):** the original submit-time-resolution constraint is NOT workable as written: resolving the sibling set at SUBMIT means reading the repo's manifest AT THE PINNED SHA on the target rig — the target's main clone sits at its own HEAD, so this needs `git show <sha>:Cargo.toml` + TOML parsing (agent_mail is std-only, no toml dep, and hand-parsing workspace/path dep tables is rot-prone) or a throwaway checkout per probe. Two workable shapes instead — pick one before coding:
+  - **(a) Execute-time resolution + submit-time declaration:** the job declares `--needs mirror` (a capability flag, rig-checkable like `cuda`) or an EXPLICIT sibling list `--mirror-siblings lib,render`; `prepare_worktree_under` resolves and worktree-adds exactly those siblings at execute time (after the repo worktree exists, `cargo metadata --no-deps` from it — cargo is already a job-side tool), refusing loudly on dirty/unresolvable siblings. Admission can't verify sibling resolvability, but it couldn't for worktrees either until `ensure_worktree_resolvable` — a lighter probe (does `git show <sha>:Cargo.toml` mention each named sibling as a path dep?) can run at submit ON the target.
+  - **(b) Upfront worktree-add probe:** keep it single-repo by default and make the MIRROR the exception the submitter fully declares (repo@sha pairs for every sibling: `--worktree app@sha --mirror lib@sha2,render@sha3`) — no manifest resolution at all; each sibling is validated like the primary (`ensure_worktree_resolvable` semantics, extended to a list). Deterministic, pin-friendly (gates pin every sibling sha), zero parsing. Probably the GOAT for gates; (a) is friendlier for ad-hoc lanes.
+- Std-only CLI; the sibling set must be validated at SUBMIT on the target rig (in shape (b), trivially — each name@sha is probed like the primary).
 - Cleanup contract as 087: everything removed on end incl. the failure path; clashing names refuse.
 - Cost discipline: a mirror job's sibling worktrees are checkout-sized; the submit-time estimate (--est) guidance should note the extra disk + a bounded sibling count (refuse absurd sets, e.g. > 8 siblings, unless `--allow-big-mirror`).
 - Never resolve a sibling to a dirty/off-lineage checkout silently — report and refuse, or the isolation promise is a lie again.
-- Cargo.lock semantics: sibling worktrees at their own tips may drift from the job repo's lock; document that `--worktree-mirror` jobs should pin sibling SHAs explicitly (`repo@sha` pairs) when the build is a gate.
+- Cargo.lock semantics: sibling worktrees at their own tips may drift from the job repo's lock; document that `--worktree-mirror` jobs should pin sibling SHAs explicitly (shape (b) forces this naturally — another reason it is the GOAT).
 
 ## Tests
 
