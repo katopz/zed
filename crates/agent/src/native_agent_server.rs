@@ -44,7 +44,7 @@ impl AgentServer for NativeAgentServer {
 
             log::debug!("Creating native agent entity");
             let agent = cx.update(|cx| NativeAgent::new(thread_store, templates, fs, cx));
-            agent.update(cx, |agent, _| agent.set_mail_home_project(&project));
+            agent.update(cx, |agent, cx| agent.set_mail_home_project(&project, cx));
 
             // Create the connection wrapper
             let connection = NativeAgentConnection(agent);

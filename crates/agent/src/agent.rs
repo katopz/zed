@@ -3306,6 +3306,10 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         "zed".into()
     }
 
+    fn shutdown(&self) {
+        agent_mail_bridge::request_mail_shutdown(self.0.entity_id());
+    }
+
     fn new_session(
         self: Rc<Self>,
         project: Entity<Project>,

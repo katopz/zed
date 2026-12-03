@@ -1542,6 +1542,7 @@ impl AgentPanel {
 
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
+            this.ensure_native_agent_connection(cx);
         });
 
         cx.on_release(|this, cx| {
@@ -2976,7 +2977,7 @@ impl AgentPanel {
     }
 
     fn ensure_native_agent_connection(&self, cx: &mut Context<Self>) {
-        if !self.has_open_project(cx) {
+        if !self.has_open_project(cx) || !AgentSettings::get_global(cx).enabled(cx) {
             return;
         }
 
@@ -9455,6 +9456,136 @@ mod tests {
                 "empty workspace actions should not start the native agent connection"
             );
         });
+    }
+
+    /// The native connection a panel's store holds, for identity checks.
+    fn native_connection_of(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Rc<dyn acp_thread::AgentConnection>> {
+        cx.update(|_, cx| {
+            let entry = panel
+                .read(cx)
+                .connection_store()
+                .read(cx)
+                .entry(&Agent::NativeAgent)?;
+            match entry.read(cx) {
+                crate::agent_connection_store::AgentConnectionEntry::Connected(state) => {
+                    Some(state.connection.clone())
+                }
+                crate::agent_connection_store::AgentConnectionEntry::Connecting { .. }
+                | crate::agent_connection_store::AgentConnectionEntry::Error { .. } => None,
+            }
+        })
+    }
+
+    /// Issue 094 row D, conditions 2 + 3: a workspace's panel brings the native
+    /// connection up by itself, before any thread exists — a restarted window
+    /// with zero native threads still gets a mail poller — and the threads it
+    /// goes on to create reuse that one connection. One poller per window, not
+    /// one per thread.
+    #[gpui::test]
+    async fn test_panel_connects_the_native_agent_before_any_thread_and_threads_reuse_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.run_until_parked();
+
+        let eager = native_connection_of(&panel, &mut cx)
+            .expect("the panel connects the native agent on its own");
+        panel.read_with(&cx, |panel, cx| {
+            assert!(
+                panel.active_conversation_view().is_none() && panel.draft_thread.is_none(),
+                "the eager connection must not need a thread or a draft"
+            );
+            assert_eq!(
+                panel
+                    .connection_store()
+                    .read(cx)
+                    .connection_status(&Agent::NativeAgent, cx),
+                crate::agent_connection_store::AgentConnectionStatus::Connected,
+            );
+        });
+
+        // Threads start afterwards, through the panel, as a user would.
+        for _ in 0..2 {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.external_thread(
+                    Some(Agent::NativeAgent),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        // A native thread is live: `active_session_id` unwraps internally, so
+        // simply reading it asserts the thread exists.
+        let _live = active_session_id(&panel, &cx);
+        let after = native_connection_of(&panel, &mut cx).expect("still connected");
+        assert!(
+            Rc::ptr_eq(&eager, &after),
+            "a thread must reuse the panel's connection, not open a second one"
+        );
+    }
+
+    /// Issue 094 row D, condition 5: the eager connection is gated on the
+    /// agent being enabled, and comes up by itself when the setting is turned
+    /// on later — no thread, no user action in the panel.
+    #[gpui::test]
+    async fn test_panel_skips_the_eager_connection_while_the_agent_is_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        // `init_test` installs a fresh settings store, so the override has to
+        // land after it and before the panel is constructed.
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.enabled = false;
+            AgentSettings::override_global(settings, cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            cx.new(|cx| AgentPanel::new(workspace, window, cx))
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel
+                    .connection_store()
+                    .read(cx)
+                    .connection_status(&Agent::NativeAgent, cx),
+                crate::agent_connection_store::AgentConnectionStatus::Disconnected,
+                "a disabled agent must not start a connection (and so no poller)"
+            );
+        });
+
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.enabled = true;
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            native_connection_of(&panel, &mut cx).is_some(),
+            "enabling the agent brings the connection up without a user action"
+        );
     }
 
     struct DelayedSelectionAgentServer {

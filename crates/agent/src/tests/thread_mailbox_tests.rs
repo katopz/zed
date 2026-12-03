@@ -1713,7 +1713,7 @@ async fn test_cold_start_mail_resumes_saved_thread_without_live_session(
     let agent =
         cx.update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
     let (_home, sender) = enable_agent_mail(&agent, cx);
-    agent.update(cx, |agent, _| agent.set_mail_home_project(&project));
+    agent.update(cx, |agent, cx| agent.set_mail_home_project(&project, cx));
 
     let departed_id = acp_v2::SessionId::new("11111111-2222-3333-4444-555555555555");
     let mail_name = agent_mail_bridge::native_thread_mail_name(&departed_id);
@@ -2234,7 +2234,7 @@ async fn test_a_session_live_in_another_agent_is_never_resumed_here(cx: &mut Tes
         let thread_store = cx.new(|cx| ThreadStore::new(cx));
         let other = NativeAgent::new(thread_store, Templates::new(), fs.clone(), cx);
         other.update(cx, |agent, cx| {
-            agent.set_mail_home_project(&project);
+            agent.set_mail_home_project(&project, cx);
             let mailroom = ::agent_mail::Mailroom::new(home.path().to_path_buf());
             agent.agent_mail = Some(agent_mail_bridge::AgentMailState::start(
                 mailroom,
@@ -2276,4 +2276,352 @@ async fn test_a_session_live_in_another_agent_is_never_resumed_here(cx: &mut Tes
         0,
         "the wake was claimed exactly once"
     );
+}
+
+/// Back-dates a wake parked in `later/` so it is due now, the way a wake armed
+/// before a restart reads after it: the file-name due prefix is what
+/// `promote_due` compares against the wall clock, so `1_` is due regardless of
+/// the test scheduler's clock.
+fn back_date_parked_wake(home: &tempfile::TempDir, inbox: &str) {
+    let later = home.path().join("inbox").join(inbox).join("later");
+    let parked = std::fs::read_dir(&later)
+        .expect("the inbox has a `later/` spool")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("the scheduled wake is parked in `later/`");
+    let file_name = parked
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("a parked wake has a UTF-8 file name")
+        .to_string();
+    let (_, rest) = file_name
+        .split_once('_')
+        .expect("a parked wake's file name is `<due-millis>_<uuid>.json`");
+    std::fs::rename(&parked, later.join(format!("1_{rest}")))
+        .expect("back-dating a parked wake is a rename");
+}
+
+/// Whether `inbox` still holds a parked row in `later/`.
+fn spool_holds_rows(home: &tempfile::TempDir, inbox: &str) -> bool {
+    std::fs::read_dir(home.path().join("inbox").join(inbox).join("later"))
+        .is_ok_and(|mut rows| rows.next().is_some())
+}
+
+/// The entity id of the project currently hosting `agent`'s mail, or `None`.
+fn mail_home_id(agent: &Entity<NativeAgent>, cx: &mut TestAppContext) -> Option<gpui::EntityId> {
+    agent.read_with(cx, |agent, _| {
+        agent
+            .agent_mail
+            .as_ref()
+            .and_then(|state| state.home_project.as_ref())
+            .and_then(|home| home.upgrade())
+            .map(|home| home.entity_id())
+    })
+}
+
+/// Issue 094 row D, condition 4: the cold-start host is first-writer-wins. N
+/// windows restore at once and each connection names its own project; the
+/// first live one must stand, or a later window silently takes over as the
+/// host of every due wake in the process. Only a dead home is replaced.
+#[gpui::test]
+async fn test_first_live_home_project_wins_and_only_a_dead_home_is_replaced(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/",
+        json!({ "a": { "b.md": "Lorem" }, "c": { "d.md": "Ipsum" } }),
+    )
+    .await;
+    let first_project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    let second_project = Project::test(fs.clone(), [path!("/c").as_ref()], cx).await;
+    let thread_store = cx.new(|cx| ThreadStore::new(cx));
+    let agent =
+        cx.update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
+    let (_home, _sender) = enable_agent_mail(&agent, cx);
+    let first_project_id = first_project.entity_id();
+    let second_project_id = second_project.entity_id();
+
+    // Two connections from two projects: the first live one stands.
+    agent.update(cx, |agent, cx| {
+        agent.set_mail_home_project(&first_project, cx)
+    });
+    agent.update(cx, |agent, cx| {
+        agent.set_mail_home_project(&second_project, cx)
+    });
+    assert_eq!(
+        mail_home_id(&agent, cx),
+        Some(first_project_id),
+        "a second live project must not displace the first"
+    );
+
+    // The first window closes. Releases fire inside an update scope's effect
+    // flush, so a bare `run_until_parked` does not get there.
+    let first_project_released = Rc::new(std::cell::Cell::new(false));
+    let _first_project_release = cx.update(|cx| {
+        let first_project_released = first_project_released.clone();
+        cx.observe_release(&first_project, move |_, _| {
+            first_project_released.set(true);
+        })
+    });
+    drop(first_project);
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert!(
+        first_project_released.get(),
+        "the closed window's project must actually be released for this to be the \n         dead-home case"
+    );
+    assert_eq!(mail_home_id(&agent, cx), None, "a dead home is not a host");
+
+    agent.update(cx, |agent, cx| {
+        agent.set_mail_home_project(&second_project, cx)
+    });
+    assert_eq!(
+        mail_home_id(&agent, cx),
+        Some(second_project_id),
+        "a dead home is the one case a later connection replaces"
+    );
+}
+
+/// Issue 094 row D, condition 5: the mail spool is this machine's, so a
+/// remote or collab project never becomes the cold-start host — a due wake
+/// naming a local inbox must not resume its thread against files that are
+/// elsewhere. The connection itself is still made (the native agent is the one
+/// agent a shared project supports), so the host slot must also stay open for
+/// a local window that comes up after a shared one.
+#[gpui::test]
+async fn test_a_remote_or_collab_project_is_never_the_mail_home(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({ "a": { "b.md": "Lorem" } }))
+        .await;
+    let local_project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    let collab_project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    collab_project.update(cx, |project, _| project.mark_as_collab_for_testing());
+    let thread_store = cx.new(|cx| ThreadStore::new(cx));
+    let agent =
+        cx.update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
+    let (_home, _sender) = enable_agent_mail(&agent, cx);
+
+    agent.update(cx, |agent, cx| {
+        agent.set_mail_home_project(&collab_project, cx)
+    });
+    assert_eq!(
+        mail_home_id(&agent, cx),
+        None,
+        "a collab project is not a mail host"
+    );
+    agent.update(cx, |agent, cx| {
+        agent.set_mail_home_project(&local_project, cx)
+    });
+    assert_eq!(
+        mail_home_id(&agent, cx),
+        Some(local_project.entity_id()),
+        "a local project takes the host slot the collab one left open"
+    );
+}
+
+/// Issue 094 row D, condition 8: the restart case. The eager connection comes
+/// up with the workspace and zero threads, a wake armed before the restart is
+/// now due for a thread that is saved but not live, and nothing was started in
+/// the panel. The next poller ticks must resume the thread and deliver the
+/// wake — progress, not one tick's state: the mail is consumed and the resumed
+/// thread's turn is running.
+#[gpui::test]
+async fn test_due_wake_resumes_a_saved_thread_with_zero_live_sessions_after_the_eager_connect(
+    cx: &mut TestAppContext,
+) {
+    let fake = init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({ "a": { "b.md": "Lorem" } }))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+    let thread_store = cx.new(|cx| ThreadStore::new(cx));
+
+    // The panel's connection comes up the way the connection store brings it
+    // up: through the server, with the workspace project, before any thread.
+    let connection = cx
+        .update(|cx| {
+            let delegate = agent_servers::AgentServerDelegate::new(
+                project.read(cx).agent_server_store().clone(),
+                None,
+                None,
+            );
+            let server = NativeAgentServer::new(fs.clone(), thread_store.clone());
+            agent_servers::AgentServer::connect(&server, delegate, project.clone(), cx)
+        })
+        .await
+        .expect("the eager connection is established");
+    let connection = connection
+        .downcast::<NativeAgentConnection>()
+        .expect("the native server hands out a native connection");
+    let agent = connection.0.clone();
+    assert!(
+        agent.read_with(cx, |agent, _| agent.sessions.is_empty()),
+        "the eager connection starts no thread"
+    );
+
+    let (home, sender) = enable_agent_mail(&agent, cx);
+    // `connect` seeded the home before a poller existed. The test seam that
+    // starts the poller rebuilds the whole mail state (production starts it in
+    // `NativeAgent::new`), so seed it again exactly as `connect` did.
+    agent.update(cx, |agent, cx| agent.set_mail_home_project(&project, cx));
+    assert_eq!(
+        mail_home_id(&agent, cx),
+        Some(project.entity_id()),
+        "the eager connection must seed the cold-start host"
+    );
+
+    // A thread that is not live — only a row in the thread database — with a
+    // wake parked for it before the restart, now due.
+    let departed_id = acp_v2::SessionId::new("11111111-2222-3333-4444-555555555555");
+    let mail_name = agent_mail_bridge::native_thread_mail_name(&departed_id);
+    let database = cx
+        .update(|cx| crate::db::ThreadsDatabase::connect(cx))
+        .await
+        .expect("the thread database opens");
+    database
+        .save_thread(
+            departed_id.clone(),
+            make_saved_thread("Departed"),
+            PathList::new(&[Path::new(path!("/a"))]),
+        )
+        .await
+        .expect("the departed thread is saved");
+    schedule_mail(
+        &sender,
+        &departed_id,
+        "check the long job",
+        chrono::Duration::hours(1),
+        ::agent_mail::MailMode::Queued,
+    );
+    assert!(spool_holds_rows(&home, &mail_name), "the wake is parked");
+    back_date_parked_wake(&home, &mail_name);
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    let resumed_model = agent.read_with(cx, |agent, cx| {
+        assert!(
+            agent.sessions.contains_key(&departed_id),
+            "the due wake must resume the saved thread on the home project"
+        );
+        assert!(
+            agent
+                .agent_mail
+                .as_ref()
+                .is_some_and(|state| state.pinned_threads.contains_key(&departed_id)),
+            "the resumed thread must be pinned or it releases itself"
+        );
+        agent.sessions[&departed_id]
+            .thread
+            .read(cx)
+            .model()
+            .expect("a resumed thread has a model")
+            .clone()
+    });
+    let pending = fake.pending_completions_for(&resumed_model);
+    assert_eq!(pending.len(), 1, "the due wake must start the resumed turn");
+    let prompt = pending[0]
+        .messages
+        .last()
+        .expect("the turn has a prompt")
+        .string_contents();
+    assert!(prompt.contains("check the long job"), "{prompt}");
+    assert_eq!(
+        sender.peek(std::slice::from_ref(&mail_name)).len(),
+        0,
+        "the wake is consumed, not left for a second resume"
+    );
+    assert!(
+        !spool_holds_rows(&home, &mail_name),
+        "the spool no longer holds the wake"
+    );
+}
+
+/// Issue 094 row D, condition 7: the host connection is released with the
+/// panel. The mail pins are the strong half of a cycle — agent → pin →
+/// `AcpThread` → `Rc<dyn AgentConnection>` → agent — so without the connection's
+/// `shutdown` dropping them, a closed window's agent and its poller never die
+/// and its inbox stays registered as live, which makes every other poller read
+/// its due wake as another agent's.
+#[gpui::test]
+async fn test_releasing_the_host_connection_stops_its_poller_and_withdraws_its_inbox(
+    cx: &mut TestAppContext,
+) {
+    let setup = setup_threads(1, cx).await;
+    let fake = setup.fake.clone();
+    let model = setup.threads[0].model.clone();
+    let inbox = agent_mail_bridge::native_thread_mail_name(&setup.threads[0].session_id);
+    let (_home, sender) = enable_agent_mail(&setup.agent, cx);
+    let agent_id = setup.agent.entity_id();
+    let live_inboxes = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.try_global::<agent_mail_bridge::MailInboxes>()
+                .map(|inboxes| inboxes.sessions_of(agent_id).count())
+                .unwrap_or(0)
+        })
+    };
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        live_inboxes(cx),
+        1,
+        "the poller publishes the live thread's inbox"
+    );
+
+    // The owner releases, in the connection store's order: `shutdown` on the
+    // connection it owns, then its `Rc`; the panel's views then drop their
+    // thread handles. Releases fire inside an update scope's effect flush, so
+    // a bare `run_until_parked` does not get there.
+    let agent_released = Rc::new(std::cell::Cell::new(false));
+    let _agent_release = cx.update(|cx| {
+        let agent_released = agent_released.clone();
+        cx.observe_release(&setup.agent, move |_, _| agent_released.set(true))
+    });
+    let MailboxTestSetup {
+        agent,
+        connection,
+        fake: _,
+        threads,
+    } = setup;
+    use acp_thread::AgentConnection as _;
+    connection.shutdown();
+    let acp_threads: Vec<_> = threads
+        .into_iter()
+        .map(|thread| thread.acp_thread)
+        .collect();
+    drop(acp_threads);
+    drop(connection);
+    drop(agent);
+    cx.update(|_| {});
+    cx.run_until_parked();
+    // The poller drops the pins on its next tick; the threads then release,
+    // which breaks the cycle.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.update(|_| {});
+    cx.run_until_parked();
+    assert!(
+        agent_released.get(),
+        "the agent must actually be released for this to be the teardown case"
+    );
+    assert_eq!(
+        live_inboxes(cx),
+        0,
+        "a released agent must not leave its inbox registered as live"
+    );
+
+    // The poller is gone, so mail that arrives now waits for the next window
+    // that hosts this workspace instead of being claimed by nobody.
+    mail_to_name(&sender, &inbox, "arrives after the close");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        sender.peek(std::slice::from_ref(&inbox)).len(),
+        1,
+        "a released host must not claim mail"
+    );
+    assert_eq!(fake.pending_completions_for(&model).len(), 0);
 }

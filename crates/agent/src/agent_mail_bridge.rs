@@ -38,6 +38,25 @@ const SCHEDULED_RECONCILE_TICKS: u32 = 10;
 /// unrouted after this is stuck at one of the logged hops (issue 090).
 pub const WAKE_OVERDUE_GRACE: Duration = Duration::from_secs(60);
 
+thread_local! {
+    /// Per agent, whether its connection's owner released; a thread-local
+    /// because `AgentConnection::shutdown` has no `cx` to reach a global with.
+    static SHUTDOWN_REQUESTED: std::cell::RefCell<HashMap<EntityId, Rc<std::cell::Cell<bool>>>> =
+        std::cell::RefCell::new(HashMap::default());
+}
+
+/// `NativeAgentConnection::shutdown`. The mail pins are the strong half of a
+/// cycle — agent → pin → `AcpThread` → `Rc<dyn AgentConnection>` → agent — so
+/// without this a closed window's agent and its poller never die, and its inbox
+/// stays registered as live (issue 094).
+pub(crate) fn request_mail_shutdown(agent: EntityId) {
+    SHUTDOWN_REQUESTED.with(|requests| {
+        if let Some(requested) = requests.borrow().get(&agent) {
+            requested.set(true);
+        }
+    });
+}
+
 /// A wake armed for a thread's inbox, as the sidebar renders it (issue 089).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScheduledWake {
@@ -225,6 +244,9 @@ pub(crate) struct AgentMailState {
     pub(crate) scheduled: HashMap<String, chrono::DateTime<chrono::Utc>>,
     /// Issue 090: due, waking mail no thread delivered, inbox → first seen.
     pub(crate) undelivered: HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Set through [`request_mail_shutdown`]; the poller drops and stops
+    /// re-arming pins when it is.
+    shutdown_requested: Rc<std::cell::Cell<bool>>,
     _poller: Task<()>,
     _settings: Subscription,
 }
@@ -354,6 +376,12 @@ impl AgentMailState {
     ) -> Self {
         let mailroom = Arc::new(mailroom);
         let agent_id = cx.entity_id();
+        let shutdown_requested = Rc::new(std::cell::Cell::new(false));
+        SHUTDOWN_REQUESTED.with(|requests| {
+            requests
+                .borrow_mut()
+                .insert(agent_id, shutdown_requested.clone());
+        });
         if !cx.has_global::<MailInboxes>() {
             cx.set_global(MailInboxes::default());
         }
@@ -361,6 +389,9 @@ impl AgentMailState {
         // every other poller in this process reads them as another agent's
         // live sessions and never delivers their wakes.
         cx.on_release(move |_agent, cx| {
+            SHUTDOWN_REQUESTED.with(|requests| {
+                requests.borrow_mut().remove(&agent_id);
+            });
             if cx.has_global::<MailInboxes>() {
                 cx.update_global::<MailInboxes, ()>(|inboxes, _| inboxes.withdraw(agent_id));
             }
@@ -421,6 +452,12 @@ impl AgentMailState {
                         let Some(state) = agent.agent_mail.as_mut() else {
                             return None;
                         };
+                        let shutting_down = state.shutdown_requested.get();
+                        if shutting_down {
+                            state.donor_pin = None;
+                            state.pinned_threads.clear();
+                            state.waiting_pins.clear();
+                        }
                         let now = chrono::Utc::now();
                         state
                             .live_since
@@ -464,12 +501,13 @@ impl AgentMailState {
                             // pin lives; the session can only vanish through
                             // this prune, after which the next tick re-pins
                             // while any session remains.
-                            if state
-                                .donor_pin
-                                .as_ref()
-                                .is_none_or(|(session_id, _)| {
-                                    !agent.sessions.contains_key(session_id)
-                                })
+                            if !shutting_down
+                                && state
+                                    .donor_pin
+                                    .as_ref()
+                                    .is_none_or(|(session_id, _)| {
+                                        !agent.sessions.contains_key(session_id)
+                                    })
                             {
                                 state.donor_pin = agent.sessions.keys().next().cloned().and_then(
                                     |session_id| {
@@ -505,7 +543,9 @@ impl AgentMailState {
                                     .is_some_and(|project| project.upgrade().is_some());
                             let fork_settings = AgentSettings::get_global(cx).fork.clone();
                             let spawn_enabled = fork_settings.agent_mail_spawn_threads;
-                            let budget_closed = if !has_host {
+                            let budget_closed = if shutting_down {
+                                Some("the connection's owner released")
+                            } else if !has_host {
                                 Some("no open project to host a thread")
                             } else if state.pinned_threads.len() >= fork_settings.mail_spawn_thread_cap
                             {
@@ -869,6 +909,7 @@ impl AgentMailState {
             home_project: None,
             scheduled: HashMap::default(),
             undelivered: HashMap::default(),
+            shutdown_requested,
             _poller: poller,
             _settings: settings,
         };
@@ -1365,7 +1406,16 @@ impl NativeAgent {
     /// Records the workspace project whose connection created this agent as
     /// the cold-start host for mail-driven threads (issue 082). The first
     /// live project wins; a later connection only replaces a dead one.
-    pub fn set_mail_home_project(&mut self, project: &Entity<Project>) {
+    ///
+    /// Only a local project can be the host: the mail spool is this machine's,
+    /// so a due wake naming a local inbox must not resume its thread against a
+    /// remote or collab project, whose files are elsewhere (issue 094 row D).
+    /// Such a window still gets its connection — the native agent is the one
+    /// agent a shared project supports — it just never hosts mail.
+    pub fn set_mail_home_project(&mut self, project: &Entity<Project>, cx: &App) {
+        if !project.read(cx).is_local() {
+            return;
+        }
         if let Some(state) = self.agent_mail.as_mut()
             && state
                 .home_project
@@ -1540,13 +1590,16 @@ impl NativeAgent {
 
     /// Pins a mail-driven thread's `AcpThread` (plan 053): spawned and
     /// resumed threads have no panel view to own them, so the bridge keeps
-    /// them alive itself.
+    /// them alive itself. Never once the owner released: a pin then only
+    /// closes the cycle that keeps a dead window's agent alive.
     pub(crate) fn pin_mail_thread(
         &mut self,
         session_id: &acp_v2::SessionId,
         acp_thread: Entity<acp_thread::AcpThread>,
     ) {
-        if let Some(state) = self.agent_mail.as_mut() {
+        if let Some(state) = self.agent_mail.as_mut()
+            && !state.shutdown_requested.get()
+        {
             state.pinned_threads.insert(session_id.clone(), acp_thread);
         }
     }
@@ -1560,7 +1613,9 @@ impl NativeAgent {
         session_id: &acp_v2::SessionId,
         acp_thread: Entity<acp_thread::AcpThread>,
     ) {
-        if let Some(state) = self.agent_mail.as_mut() {
+        if let Some(state) = self.agent_mail.as_mut()
+            && !state.shutdown_requested.get()
+        {
             state.waiting_pins.insert(session_id.clone(), acp_thread);
         }
     }
