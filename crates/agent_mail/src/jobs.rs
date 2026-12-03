@@ -1421,6 +1421,12 @@ impl Mailroom {
         if let Some(worktree) = &worktree {
             command.env("CARGO_TARGET_DIR", worktree.target_dir());
         }
+        if let Some(path) = job_path(
+            std::env::var_os("PATH").as_deref(),
+            cfg!(target_os = "macos"),
+        ) {
+            command.env("PATH", path);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -2907,6 +2913,37 @@ fn effective_cwd(job_cwd: Option<&std::path::Path>) -> String {
     }
 }
 
+/// The tool prefixes a macOS rig installs into that a non-login ssh session
+/// (the path `rig kick` starts the executor through) leaves off PATH.
+/// Measured 2026-12-02 on amo: the executor PATH was
+/// `~/.local/bin:~/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin`, so every job's
+/// `just` (Homebrew, `/opt/homebrew/bin`) died `command not found` — four
+/// seal-sprints s281 re-gates read red on the excluded-tool legs for it.
+/// The launchd plists already carry these prefixes; this matches them.
+const MACOS_TOOL_PREFIXES: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// The PATH a job is spawned with: the executor's own, plus each standard
+/// macOS tool prefix that is missing, appended (never prepended — the
+/// executor's own order keeps precedence). `None` = leave PATH untouched.
+fn job_path(current: Option<&std::ffi::OsStr>, macos: bool) -> Option<std::ffi::OsString> {
+    if !macos {
+        return None;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = current
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    let before = dirs.len();
+    for prefix in MACOS_TOOL_PREFIXES {
+        if !dirs.iter().any(|dir| dir == std::path::Path::new(prefix)) {
+            dirs.push(prefix.into());
+        }
+    }
+    if dirs.len() == before {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 /// Whether a first argv element only means something to a shell: whitespace
 /// (sprint!058's pre-split compound) or an unexpanded `$VAR` / leading `~`.
 /// A direct spawn passes those bytes literally and ENOENTs (2026-12-01:
@@ -3159,6 +3196,28 @@ fn notice_mode(kind: NoticeKind, configured: MailMode) -> MailMode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_path_appends_missing_macos_tool_prefixes_only() {
+        use super::job_path;
+        use std::ffi::OsStr;
+        // The measured amo executor PATH: both prefixes missing → appended, own order first.
+        let amo = "/Users/k/.local/bin:/Users/k/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        assert_eq!(
+            job_path(Some(OsStr::new(amo)), true).unwrap(),
+            OsStr::new(&format!("{amo}:/opt/homebrew/bin:/usr/local/bin")),
+        );
+        // Already present (any position) → untouched.
+        let full = "/opt/homebrew/bin:/usr/bin:/usr/local/bin";
+        assert_eq!(job_path(Some(OsStr::new(full)), true), None);
+        // No PATH at all → the prefixes alone.
+        assert_eq!(
+            job_path(None, true).unwrap(),
+            OsStr::new("/opt/homebrew/bin:/usr/local/bin"),
+        );
+        // Not macOS → never touched.
+        assert_eq!(job_path(Some(OsStr::new(amo)), false), None);
+    }
+
     #[test]
     fn progress_notices_never_wake_terminal_keeps_configured_mode() {
         use super::{NoticeKind, notice_mode};
