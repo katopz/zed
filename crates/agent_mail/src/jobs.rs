@@ -82,6 +82,10 @@ const LOG_TAIL_CHARS: usize = 1500;
 const SCHEDULE_LOCK_STALE: Duration = Duration::from_secs(60);
 /// A duplicate key whose job has not reported back in this long is free again.
 const KEY_STALE: chrono::Duration = chrono::Duration::days(2);
+/// Marker under `jobs/`, written the first time a tenant job is enqueued on
+/// this rig (issue 088). Its presence is what lets `job_summary` skip the
+/// week-deep `done/` scan on every rig no tenant ever touched.
+const TENANTS_SEEN: &str = "tenants.seen";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,6 +198,12 @@ pub struct JobSpec {
     /// notify address sees the re-home without reading the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
+    /// Who the job runs for (issue 088, `rig run --tenant`): `None` is the
+    /// owner's first-party traffic — no quota, no fairness rank, no join
+    /// restriction. Skipped on the wire when unset, so a first-party spec is
+    /// byte-identical to one written before tenancy existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     pub submitted_at: String,
 }
 
@@ -264,6 +274,20 @@ struct Worktree {
     path: PathBuf,
 }
 
+/// The one field the tenant census reads from a finished job's record. A
+/// projection, not [`JobRecord`]: deserializing the whole record costs ~7x
+/// more, and the census only needs who the job ran for.
+#[derive(Deserialize)]
+struct DoneTenant {
+    spec: DoneTenantSpec,
+}
+
+#[derive(Deserialize)]
+struct DoneTenantSpec {
+    #[serde(default)]
+    tenant: Option<String>,
+}
+
 impl Worktree {
     // An explicit suffix, not `Path::with_extension`: repo names may carry
     // dots (`validate_name` allows them) and with_extension would rewrite
@@ -327,6 +351,11 @@ pub struct JobLine {
     /// older probes — decodes `false`, mail-only.
     #[serde(default)]
     pub movable: bool,
+    /// Who the job runs for (issue 088). Absent on first-party jobs and on
+    /// probes from older builds — the `text` line carries it too, so a viewer
+    /// that only reads `text` still sees who holds the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 pub struct JobSummary {
@@ -340,6 +369,9 @@ pub struct JobSummary {
     /// The running jobs' declared payload tokens (`--payload`, i240 T2):
     /// joined into the same marker set beside `payload_argv`.
     pub payload_declared: Vec<String>,
+    /// The standing per-tenant waited-vs-ran census (issue 088); empty on a
+    /// rig no tenant has ever touched.
+    pub tenants: Vec<crate::tenant::TenantCensus>,
 }
 
 /// Picks the rig for `rig run auto`: takes jobs, online, has the required
@@ -784,9 +816,17 @@ pub fn format_secs(secs: u64) -> String {
 /// The effective queue order, applied everywhere the queue is read (the
 /// scheduler, `rig status`, the panel): urgent jobs first — FIFO among
 /// themselves, estimate ignored, since the human approval already ranked
-/// them — then by tier, then shortest estimate first, then submission
-/// order. Pure, so it is testable.
+/// them — then by tier, then by the per-tenant waiting-age rank (issue 088),
+/// then shortest estimate first, then submission order. Pure, so it is
+/// testable.
+///
+/// The rank sits UNDER the tier and ABOVE the estimate: inside a tier the
+/// tenant whose oldest queued job has waited longest goes first, so a steady
+/// stream from one submitter cannot starve another. It collapses to 0 for
+/// every job when no tenant is set, which leaves the order byte-identical to
+/// the pre-tenancy sort.
 pub fn sort_queue(queue: &mut [JobSpec]) {
+    let ranks = crate::tenant::fairness_ranks(queue);
     queue.sort_by(|left, right| {
         let key = |job: &JobSpec| {
             let rank = match job.urgent {
@@ -797,7 +837,12 @@ pub fn sort_queue(queue: &mut [JobSpec]) {
                 true => 0,
                 false => job.est_secs.unwrap_or(EST_PLACEHOLDER_SECS),
             };
-            (rank, est, job.submitted_at.clone())
+            (
+                rank,
+                crate::tenant::rank_of(&ranks, job),
+                est,
+                job.submitted_at.clone(),
+            )
         };
         key(left)
             .cmp(&key(right))
@@ -808,12 +853,18 @@ pub fn sort_queue(queue: &mut [JobSpec]) {
 /// Which queued jobs to start, in queue order. Pure, so it is testable. The
 /// queue is expected pre-sorted by [`sort_queue`] — both the scheduler and
 /// the callers that only display it read the same effective order.
+///
+/// `quotas` are this rig's per-tenant rows (issue 088): a `Shared` job of a
+/// tenant at a cap WAITS — it is skipped, not a `break`, so the jobs behind it
+/// still backfill — even when it fits. Exclusive jobs are quota-agnostic (they
+/// take the whole box) and a job with no tenant is never limited.
 pub fn admit(
     queue: &[JobSpec],
     running: &[JobSpec],
     capacity: &Capacity,
     quiet: bool,
     cooled: bool,
+    quotas: &crate::tenant::TenantQuotas,
 ) -> Vec<String> {
     let mut start = Vec::new();
     if running.iter().any(|job| job.lane == Lane::Exclusive) {
@@ -825,6 +876,17 @@ pub fn admit(
         reserved.mem_gb += job.needs.mem_gb;
         reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
     }
+    // Running counts include what this pass has already admitted, so a tenant
+    // at 0 running cannot start its whole queue in one sweep.
+    let mut running_per_tenant: BTreeMap<&str, usize> = BTreeMap::new();
+    for job in running {
+        if job.lane == Lane::Shared
+            && let Some(tenant) = job.tenant.as_deref()
+        {
+            *running_per_tenant.entry(tenant).or_default() += 1;
+        }
+    }
+    let mut queued_per_tenant: BTreeMap<&str, usize> = BTreeMap::new();
     for job in queue {
         match job.lane {
             Lane::Exclusive => {
@@ -835,10 +897,33 @@ pub fn admit(
                 break;
             }
             Lane::Shared => {
+                let running_of = job
+                    .tenant
+                    .as_deref()
+                    .and_then(|tenant| running_per_tenant.get(tenant).copied())
+                    .unwrap_or(0);
+                let ahead_of = job
+                    .tenant
+                    .as_deref()
+                    .and_then(|tenant| queued_per_tenant.get(tenant).copied())
+                    .unwrap_or(0);
+                // Every Shared job of a tenant occupies a slot of its queued
+                // share, started or not: the share bounds how far the
+                // tenant's stream reaches ahead of everyone else's.
+                if let Some(tenant) = job.tenant.as_deref() {
+                    *queued_per_tenant.entry(tenant).or_default() += 1;
+                }
+                if !crate::tenant::within_quota(quotas, job.tenant.as_deref(), running_of, ahead_of)
+                {
+                    continue;
+                }
                 if fits(&job.needs, capacity, &reserved) {
                     reserved.cores += job.needs.cores;
                     reserved.mem_gb += job.needs.mem_gb;
                     reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
+                    if let Some(tenant) = job.tenant.as_deref() {
+                        *running_per_tenant.entry(tenant).or_default() += 1;
+                    }
                     start.push(job.id.clone());
                 }
             }
@@ -886,6 +971,17 @@ impl Mailroom {
     /// starts whatever can run now.
     pub fn enqueue_job(&self, spec: &JobSpec) -> Result<()> {
         validate_name(&spec.id)?;
+        // A spec can arrive over SSH (`rig enqueue`) from any build: the
+        // tenant is validated here too, so a malformed one is refused at the
+        // queue door instead of entering admission.
+        if let Some(tenant) = &spec.tenant {
+            crate::tenant::validate(tenant)?;
+            // Arms the per-tenant census's `done/` scan (see `job_summary`):
+            // a rig no tenant ever touched never pays for it.
+            if !self.jobs_dir(TENANTS_SEEN).exists() {
+                fs::write(self.jobs_dir(TENANTS_SEEN), b"\n").ok();
+            }
+        }
         let rigs = self.rigs()?;
         if rigs
             .rigs
@@ -1038,11 +1134,20 @@ impl Mailroom {
             .filter_map(|path| read_json(path))
             .collect();
         // Submission order (UUIDv7 names) is only the tiebreak: admission
-        // follows the tiered order (urgent, tier, shortest estimate).
+        // follows the tiered order (urgent, tier, shortest estimate), with the
+        // per-tenant waiting-age rank inside each tier (issue 088).
         sort_queue(&mut queue);
         if queue.is_empty() {
             return Ok(Vec::new());
         }
+        // A rig without a readable rigs.json has no quota rows: today's
+        // behavior, not a scheduler that refuses to run.
+        let quotas: crate::tenant::TenantQuotas = self
+            .rigs()
+            .ok()
+            .and_then(|rigs| rigs.rigs.get(&rigs.self_rig).cloned())
+            .map(|rig| rig.tenant_quotas)
+            .unwrap_or_default();
         let needs_quiet = queue
             .iter()
             .find(|job| job.lane == Lane::Exclusive)
@@ -1061,7 +1166,7 @@ impl Mailroom {
             // `--gpu-mem` ask must not queue forever against `None`.
             gpu_free_gb: rig::gpu_free_gb(),
         };
-        let start = admit(&queue, &running, &capacity, quiet, cooled);
+        let start = admit(&queue, &running, &capacity, quiet, cooled, &quotas);
         for id in &start {
             self.spawn_executor(id)?;
         }
@@ -1246,9 +1351,10 @@ impl Mailroom {
             NoticeKind::Progress,
             &record.spec,
             format!(
-                "job {} STARTED on {rig_name} ({:?} lane){}: {}",
+                "job {} STARTED on {rig_name} ({:?} lane){}{}: {}",
                 short(id),
                 record.spec.lane,
+                crate::tenant::note(record.spec.tenant.as_deref()),
                 record
                     .spec
                     .moved_from
@@ -1630,10 +1736,11 @@ impl Mailroom {
             }
         };
         let summary = format!(
-            "job {} {} on {rig_name} (exit {}): {}{poison}{vm_shared}{verify}\nlog: {}\n--- log tail ---\n{}",
+            "job {} {} on {rig_name} (exit {}){}: {}{poison}{vm_shared}{verify}\nlog: {}\n--- log tail ---\n{}",
             short(&id),
             outcome.to_uppercase(),
             exit_code.map_or("-".into(), |code| code.to_string()),
+            crate::tenant::note(record.spec.tenant.as_deref()),
             record.spec.title,
             log_path.display(),
             log_tail(&log_path)
@@ -1851,10 +1958,7 @@ impl Mailroom {
             .context("no home directory")?;
         self.prepare_worktree_under(
             spec,
-            &[
-                PathBuf::from(&home).join("git"),
-                PathBuf::from("E:/git"),
-            ],
+            &[PathBuf::from(&home).join("git"), PathBuf::from("E:/git")],
         )
     }
 
@@ -1891,17 +1995,14 @@ impl Mailroom {
         // worktree's location — under the temp dir there are no siblings.
         // Beside the source repo, `../<sibling>` reaches the real checkouts.
         let id8: String = spec.id.chars().take(8).collect();
-        let worktree = repo_path
-            .parent()
-            .context("repo parent")?
-            .join(format!(
-                "{}-job-{}",
-                repo_path
-                    .file_name()
-                    .context("repo name")?
-                    .to_string_lossy(),
-                id8
-            ));
+        let worktree = repo_path.parent().context("repo parent")?.join(format!(
+            "{}-job-{}",
+            repo_path
+                .file_name()
+                .context("repo name")?
+                .to_string_lossy(),
+            id8
+        ));
         anyhow::ensure!(
             !worktree.exists(),
             "worktree path {} already exists; remove it (or a crashed job's debris) and retry",
@@ -2178,7 +2279,9 @@ impl Mailroom {
         };
         fs::remove_file(&moving).ok();
         Ok(format!(
-            "moved queued job {id}: {source} -> {resolved} (id, key, notify, est, title kept){key_note}"
+            "moved queued job {id}: {source} -> {resolved} (id, key, notify, est, title kept){}{}",
+            crate::tenant::note(spec.tenant.as_deref()),
+            key_note
         ))
     }
 
@@ -2386,18 +2489,23 @@ impl Mailroom {
             managed_pids: Vec::new(),
             payload_argv: Vec::new(),
             payload_declared: Vec::new(),
+            tenants: Vec::new(),
         };
         let mut reserved = Needs::default();
+        let mut running_specs = Vec::new();
         for path in json_files(&self.jobs_dir("running")) {
             let Some(record) = read_json::<JobRecord>(&path) else {
                 continue;
             };
+            running_specs.push(record.spec.clone());
             reserved.cores += record.spec.needs.cores;
             reserved.mem_gb += record.spec.needs.mem_gb;
             reserved.gpu_mem_gb += record.spec.needs.gpu_mem_gb;
             summary.managed_pids.push(record.executor_pid);
             summary.managed_pids.extend(record.child_pid);
-            summary.payload_argv.extend(record.spec.argv.iter().cloned());
+            summary
+                .payload_argv
+                .extend(record.spec.argv.iter().cloned());
             summary
                 .payload_declared
                 .extend(record.spec.payload_declared.iter().cloned());
@@ -2407,17 +2515,21 @@ impl Mailroom {
             summary.running.push(JobLine {
                 id: record.spec.id.clone(),
                 text: format!(
-                    "{} {:?} {} min · {} · for {}{}",
+                    "{} {:?} {} min{} · {} · for {}{}",
                     short(&record.spec.id),
                     record.spec.lane,
                     elapsed,
+                    crate::tenant::column(record.spec.tenant.as_deref()),
                     record.spec.title,
                     record.spec.notify.as_deref().unwrap_or("-"),
                     poison_tag(
                         record.poisoned.len(),
                         poison_last_seen(&record.poisoned, record.poison_last_seen.as_deref()),
                         &now(),
-                        record.poisoned.last().and_then(|poison| poison.source.as_deref()),
+                        record
+                            .poisoned
+                            .last()
+                            .and_then(|poison| poison.source.as_deref()),
                     )
                 ),
                 title: Some(record.spec.title.clone()),
@@ -2436,6 +2548,7 @@ impl Mailroom {
                 needs_cores: Some(record.spec.needs.cores),
                 needs_caps: record.spec.needs.caps.clone(),
                 movable: record.spec.movable,
+                tenant: record.spec.tenant.clone(),
             });
         }
         let mut queued: Vec<JobSpec> = json_files(&self.jobs_dir("queue"))
@@ -2467,10 +2580,11 @@ impl Mailroom {
             summary.queued.push(JobLine {
                 id: spec.id.clone(),
                 text: format!(
-                    "#{} {} {:?} · {}{} · est {} · {} · for {}{}",
+                    "#{} {} {:?}{} · {}{} · est {} · {} · for {}{}",
                     position + 1,
                     short(&spec.id),
                     spec.lane,
+                    crate::tenant::column(spec.tenant.as_deref()),
                     urgent_tag,
                     tier.as_str(),
                     est,
@@ -2490,8 +2604,31 @@ impl Mailroom {
                 needs_cores: Some(spec.needs.cores),
                 needs_caps: spec.needs.caps.clone(),
                 movable: spec.movable,
+                tenant: spec.tenant.clone(),
             });
         }
+        // The standing per-tenant census (issue 088): finished jobs still in
+        // `done/` are the "ran" half, so the fairness claim stays observable
+        // after the queue has drained. `done/` holds a week of full records
+        // (600+ on a busy rig, ~76 ms parsed whole) — scanned only once a
+        // tenant has ever been enqueued here, and only for the one field the
+        // census needs.
+        let mut done_tenants: Vec<String> = Vec::new();
+        if self.jobs_dir(TENANTS_SEEN).exists() {
+            for path in json_files(&self.jobs_dir("done")) {
+                if let Some(tenant) = read_json::<DoneTenant>(&path)
+                    .and_then(|done| done.spec.tenant)
+                {
+                    done_tenants.push(tenant);
+                }
+            }
+        }
+        summary.tenants = crate::tenant::census(
+            &running_specs,
+            &queued,
+            done_tenants.iter().map(String::as_str),
+            chrono::Utc::now(),
+        );
         summary
     }
 
@@ -2509,6 +2646,7 @@ impl Mailroom {
             id: claim.id.clone(),
             at: now(),
             subscribers: Vec::new(),
+            tenant: claim.tenant.clone(),
         };
         let created = fs::OpenOptions::new()
             .write(true)
@@ -2527,6 +2665,18 @@ impl Mailroom {
         if stale {
             write_json(&path, &record)?;
             return Ok(KeyOutcome::Claimed);
+        }
+        // Issue 088: a key belongs to its owner's tenant. A first-party claim
+        // (no tenant) joins any key, exactly as before; a tenant joins only a
+        // key its own tenant owns. Anything else refuses as a typed verdict
+        // naming both sides — never a silent fork into a second run.
+        if let Some(claimant) = &claim.tenant
+            && existing.tenant.as_deref() != Some(claimant)
+        {
+            return Ok(KeyOutcome::CrossTenant {
+                owner: existing.tenant.clone(),
+                claimant: claimant.clone(),
+            });
         }
         if let Some(notify) = &claim.notify
             && !existing.subscribers.contains(notify)
@@ -2655,13 +2805,30 @@ pub struct KeyClaim {
     pub id: String,
     #[serde(default)]
     pub notify: Option<String>,
+    /// The claimant's tenant (issue 088). Absent on first-party claims and on
+    /// claims from pre-tenancy builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum KeyOutcome {
     Claimed,
-    Duplicate { rig: String, id: String },
+    Duplicate {
+        rig: String,
+        id: String,
+    },
+    /// A tenant tried to join a key another tenant owns (issue 088). A typed
+    /// verdict, not an error: it has to survive the SSH hop as JSON, because
+    /// the submitting side treats a lost verdict as "orchestrator unreachable"
+    /// and would queue the job regardless — the silent fork this refuses.
+    CrossTenant {
+        /// The key owner's tenant; `None` when the key is first-party.
+        owner: Option<String>,
+        /// The claimant's tenant.
+        claimant: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2672,6 +2839,10 @@ struct KeyRecord {
     at: String,
     #[serde(default)]
     subscribers: Vec<String>,
+    /// The tenant that owns the key (issue 088): whoever claimed it first.
+    /// Absent on first-party keys and on records written before tenancy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant: Option<String>,
 }
 
 /// Keys are free text; file names are not. Collisions need two keys that
@@ -3000,6 +3171,10 @@ mod tests {
     use super::*;
     use crate::verify::{Baseline, BaselineNumber};
 
+    /// The no-tenant-configureation baseline for `admit` (issue 088): what
+    /// every call passed before quotas existed.
+    const NO_QUOTAS: crate::tenant::TenantQuotas = BTreeMap::new();
+
     fn job(id: &str, lane: Lane, cores: f64) -> JobSpec {
         JobSpec {
             id: id.into(),
@@ -3024,6 +3199,7 @@ mod tests {
             urgent: false,
             movable: false,
             moved_from: None,
+            tenant: None,
             submitted_at: now(),
         }
     }
@@ -3046,13 +3222,20 @@ mod tests {
         ];
         // 16 cores, load 2: a (8) fits, b (20) cannot, c (4) backfills.
         assert_eq!(
-            admit(&queue, &[], &capacity(16.0, 2.0), false, true),
+            admit(&queue, &[], &capacity(16.0, 2.0), false, true, &NO_QUOTAS),
             vec!["a", "c"]
         );
         // Declared reservations count even before the load shows them.
         let running = [job("r", Lane::Shared, 12.0)];
         assert_eq!(
-            admit(&queue, &running, &capacity(16.0, 0.0), false, true),
+            admit(
+                &queue,
+                &running,
+                &capacity(16.0, 0.0),
+                false,
+                true,
+                &NO_QUOTAS
+            ),
             vec!["c"]
         );
     }
@@ -3061,26 +3244,36 @@ mod tests {
     fn exclusive_waits_for_an_empty_quiet_cooled_rig_and_blocks_the_line() {
         let queue = [job("x", Lane::Exclusive, 1.0), job("s", Lane::Shared, 1.0)];
         let idle = capacity(16.0, 0.0);
-        assert_eq!(admit(&queue, &[], &idle, true, true), vec!["x"]);
+        assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["x"]);
         assert!(
-            admit(&queue, &[], &idle, false, true).is_empty(),
+            admit(&queue, &[], &idle, false, true, &NO_QUOTAS).is_empty(),
             "not quiet: nothing starts, not even the shared job behind it"
         );
         assert!(
-            admit(&queue, &[], &idle, true, false).is_empty(),
+            admit(&queue, &[], &idle, true, false, &NO_QUOTAS).is_empty(),
             "still cooling down"
         );
         let running = [job("r", Lane::Shared, 1.0)];
         assert!(
-            admit(&queue, &running, &idle, true, true).is_empty(),
+            admit(&queue, &running, &idle, true, true, &NO_QUOTAS).is_empty(),
             "waits for running jobs to drain"
         );
         // A shared job AHEAD of the exclusive one may still start.
         let queue = [job("s", Lane::Shared, 1.0), job("x", Lane::Exclusive, 1.0)];
-        assert_eq!(admit(&queue, &[], &idle, true, true), vec!["s"]);
+        assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["s"]);
         // While an exclusive job runs, nothing else does.
         let running = [job("x0", Lane::Exclusive, 1.0)];
-        assert!(admit(&[job("s", Lane::Shared, 1.0)], &running, &idle, true, true).is_empty());
+        assert!(
+            admit(
+                &[job("s", Lane::Shared, 1.0)],
+                &running,
+                &idle,
+                true,
+                true,
+                &NO_QUOTAS
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -3336,6 +3529,7 @@ mod tests {
             rig: "bmo".into(),
             id: "j1".into(),
             notify: Some("a@m3".into()),
+            tenant: None,
         };
         assert_eq!(room.claim_key(&first).unwrap(), KeyOutcome::Claimed);
         let second = KeyClaim {
@@ -3413,8 +3607,9 @@ mod tests {
 
     // ── Issue 087: the job worktree lives beside its repo ───────
 
+    #[allow(clippy::disallowed_methods)]
     fn git(repo: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
+        let output = crate::command("git")
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -3455,7 +3650,9 @@ mod tests {
         let mut spec = job("01wtr000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{sha}"));
 
-        let (cwd, worktree) = room.prepare_worktree_under(&spec, &[git_root.clone()]).unwrap();
+        let (cwd, worktree) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
         let worktree = worktree.expect("worktree prepared");
         assert_eq!(worktree.path.parent().unwrap(), git_root);
         assert_eq!(
@@ -3495,7 +3692,7 @@ mod tests {
         // Debris from a crashed run occupies the spot this job would take.
         fs::create_dir_all(git_root.join("app-job-01clh000")).unwrap();
         let error = room
-            .prepare_worktree_under(&spec, &[git_root.clone()])
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
             .expect_err("a clash must refuse");
         assert!(
             error.to_string().contains("already exists"),
@@ -3934,7 +4131,10 @@ mod tests {
                 "sync".to_string(),
             ],
         ] {
-            let program = shell_command(&argv).get_program().to_string_lossy().into_owned();
+            let program = shell_command(&argv)
+                .get_program()
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(program, shell, "{argv:?}");
         }
         // A plain path still spawns directly (no shell in the middle).
@@ -4132,7 +4332,8 @@ mod tests {
                 &claims,
                 &capacity(16.0, 0.0),
                 true,
-                true
+                true,
+                &NO_QUOTAS
             )
             .is_empty()
         );
@@ -4333,11 +4534,21 @@ mod tests {
     fn poison_label_carries_last_sighting_and_clean_tail() {
         assert_eq!(poison_tag(0, None, "2026-11-20T14:00:00Z", None), "");
         assert_eq!(
-            poison_tag(6, Some("2026-11-20T13:40:00Z"), "2026-11-20T14:27:30Z", None),
+            poison_tag(
+                6,
+                Some("2026-11-20T13:40:00Z"),
+                "2026-11-20T14:27:30Z",
+                None
+            ),
             " · POISONED ×6, last 13:40Z, clean 47 min since"
         );
         assert_eq!(
-            poison_tag(2, Some("2026-11-20T13:40:00Z"), "2026-11-20T13:40:20Z", None),
+            poison_tag(
+                2,
+                Some("2026-11-20T13:40:00Z"),
+                "2026-11-20T13:40:20Z",
+                None
+            ),
             " · POISONED ×2, last 13:40Z (live)"
         );
         let poisoned = [
@@ -4484,6 +4695,7 @@ mod tests {
             rig: "amo".into(),
             id: spec.id.clone(),
             notify: None,
+            tenant: None,
         };
         room.claim_key(&claim).unwrap();
         let verdict = room.cancel_job(&spec.id).unwrap();
@@ -4495,6 +4707,7 @@ mod tests {
             rig: "amo".into(),
             id: "other".into(),
             notify: None,
+            tenant: None,
         };
         assert_eq!(room.claim_key(&reclaim).unwrap(), KeyOutcome::Claimed);
     }
@@ -4565,6 +4778,7 @@ mod tests {
             rig: "bmo".into(),
             id: "rehome-me".into(),
             notify: spec.notify.clone(),
+            tenant: None,
         })
         .unwrap();
         // The target side "enqueue": write the spec into the second home's
@@ -4657,6 +4871,7 @@ mod tests {
             rig: "bmo".into(),
             id: "job-1".into(),
             notify: None,
+            tenant: None,
         })
         .unwrap();
         room.move_key("k1", "job-1", "amo").unwrap();
@@ -4730,5 +4945,742 @@ mod tests {
             None,
             true
         ));
+    }
+
+    // ── Issue 088: tenancy ──────────────────────────────────────
+
+    fn tenant_job(id: &str, tenant: &str, submitted_at: &str, est_secs: u64) -> JobSpec {
+        let mut spec = job(id, Lane::Shared, 1.0);
+        spec.tenant = Some(tenant.into());
+        spec.submitted_at = submitted_at.into();
+        spec.est_secs = Some(est_secs);
+        spec
+    }
+
+    fn estimated_job(id: &str, lane: Lane, est_secs: u64, submitted_at: &str) -> JobSpec {
+        let mut spec = job(id, lane, 1.0);
+        spec.est_secs = Some(est_secs);
+        spec.submitted_at = submitted_at.into();
+        spec
+    }
+
+    fn quotas(rows: &[(&str, Option<usize>, Option<usize>)]) -> crate::tenant::TenantQuotas {
+        rows.iter()
+            .map(|(tenant, max_running, max_queued)| {
+                (
+                    (*tenant).to_string(),
+                    crate::tenant::TenantQuota {
+                        max_running: *max_running,
+                        max_queued: *max_queued,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn ids(jobs: &[JobSpec]) -> Vec<&str> {
+        jobs.iter().map(|job| job.id.as_str()).collect()
+    }
+
+    /// The pre-088 `sort_queue`, verbatim: what a build without tenancy
+    /// produces. A tenant-less queue must match it exactly.
+    fn incumbent_order(queue: &mut [JobSpec]) {
+        queue.sort_by(|left, right| {
+            let key = |job: &JobSpec| {
+                let rank = match job.urgent {
+                    true => 0,
+                    false => 1 + job_tier(job.est_secs) as u8,
+                };
+                let est = match job.urgent {
+                    true => 0,
+                    false => job.est_secs.unwrap_or(EST_PLACEHOLDER_SECS),
+                };
+                (rank, est, job.submitted_at.clone())
+            };
+            key(left)
+                .cmp(&key(right))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
+
+    fn key_claim(key: &str, id: &str, tenant: Option<&str>) -> KeyClaim {
+        KeyClaim {
+            key: key.into(),
+            rig: "bmo".into(),
+            id: id.into(),
+            notify: Some(format!("{id}@m3")),
+            tenant: tenant.map(str::to_string),
+        }
+    }
+
+    // ── quotas ──
+
+    #[test]
+    fn a_tenant_at_its_running_cap_waits_even_when_it_fits() {
+        // 16 cores, each job asks 1: everything fits on resources alone.
+        let room = capacity(16.0, 0.0);
+        let quota = quotas(&[("partner-a", Some(1), None)]);
+        let queue = [
+            tenant_job("a1", "partner-a", "t1", 3600),
+            tenant_job("a2", "partner-a", "t2", 3600),
+            tenant_job("b1", "partner-b", "t3", 3600),
+        ];
+        // a1 takes the single slot; a2 WAITS though it fits; b1 backfills.
+        assert_eq!(
+            admit(&queue, &[], &room, false, true, &quota),
+            vec!["a1", "b1"]
+        );
+        // With a1 already running, the next partner-a job still waits.
+        let running = [tenant_job("a0", "partner-a", "t0", 3600)];
+        assert_eq!(
+            admit(&queue, &running, &room, false, true, &quota),
+            vec!["b1"]
+        );
+    }
+
+    #[test]
+    fn a_running_cap_is_released_when_the_tenants_job_ends() {
+        let room = capacity(16.0, 0.0);
+        let quota = quotas(&[("partner-a", Some(1), None)]);
+        let queue = [
+            tenant_job("a2", "partner-a", "t2", 3600),
+            tenant_job("b1", "partner-b", "t3", 3600),
+        ];
+        let running = [tenant_job("a1", "partner-a", "t1", 3600)];
+        // a1 runs: a2 is at the cap and waits.
+        assert_eq!(
+            admit(&queue, &running, &room, false, true, &quota),
+            vec!["b1"]
+        );
+        // a1 ended (running is empty): the cap is free and a2 starts.
+        assert_eq!(
+            admit(&queue, &[], &room, false, true, &quota),
+            vec!["a2", "b1"]
+        );
+    }
+
+    #[test]
+    fn jobs_admitted_in_the_same_pass_count_against_the_running_cap() {
+        let room = capacity(16.0, 0.0);
+        let quota = quotas(&[("partner-a", Some(2), None)]);
+        let queue = [
+            tenant_job("a1", "partner-a", "t1", 3600),
+            tenant_job("a2", "partner-a", "t2", 3600),
+            tenant_job("a3", "partner-a", "t3", 3600),
+            tenant_job("a4", "partner-a", "t4", 3600),
+        ];
+        assert_eq!(
+            admit(&queue, &[], &room, false, true, &quota),
+            vec!["a1", "a2"],
+            "a tenant at 0 running cannot start its whole queue in one sweep"
+        );
+    }
+
+    #[test]
+    fn a_tenant_cannot_park_more_than_its_queued_share_ahead_of_others() {
+        let room = capacity(16.0, 0.0);
+        let quota = quotas(&[("partner-a", None, Some(2))]);
+        let queue = [
+            tenant_job("a1", "partner-a", "t1", 3600),
+            tenant_job("a2", "partner-a", "t2", 3600),
+            tenant_job("a3", "partner-a", "t3", 3600),
+            tenant_job("a4", "partner-a", "t4", 3600),
+            tenant_job("b1", "partner-b", "t5", 3600),
+        ];
+        // a1 and a2 hold the share; a3/a4 wait beyond it; b1 still runs.
+        assert_eq!(
+            admit(&queue, &[], &room, false, true, &quota),
+            vec!["a1", "a2", "b1"]
+        );
+        // A waiting job occupies its share slot too: with a0 running under a
+        // running cap of 1, a1 fills share slot 0, a2 slot 1, and a3 is past
+        // the share — only partner-b's job starts.
+        let both = quotas(&[("partner-a", Some(1), Some(2))]);
+        let running = [tenant_job("a0", "partner-a", "t0", 3600)];
+        let queue = [
+            tenant_job("a1", "partner-a", "t1", 3600),
+            tenant_job("a2", "partner-a", "t2", 3600),
+            tenant_job("a3", "partner-a", "t3", 3600),
+            tenant_job("b1", "partner-b", "t4", 3600),
+        ];
+        assert_eq!(
+            admit(&queue, &running, &room, false, true, &both),
+            vec!["b1"]
+        );
+    }
+
+    #[test]
+    fn unset_tenant_jobs_are_never_quota_limited_and_exclusive_stays_agnostic() {
+        let room = capacity(16.0, 0.0);
+        // Rows that would lock the tenant out entirely if they applied.
+        let quota = quotas(&[("partner-a", Some(0), Some(0))]);
+        let queue = [job("p1", Lane::Shared, 1.0), job("p2", Lane::Shared, 1.0)];
+        assert_eq!(
+            admit(&queue, &[], &room, false, true, &quota),
+            vec!["p1", "p2"],
+            "first-party traffic ignores every quota row"
+        );
+        // A tenant with no row is unlimited.
+        let queue = [
+            tenant_job("c1", "partner-c", "t1", 3600),
+            tenant_job("c2", "partner-c", "t2", 3600),
+        ];
+        assert_eq!(
+            admit(&queue, &[], &room, false, true, &quota),
+            vec!["c1", "c2"]
+        );
+        // An Exclusive job takes the whole box: quotas never gate it, and it
+        // still blocks the line behind it.
+        let mut exclusive = tenant_job("ax", "partner-a", "t1", 3600);
+        exclusive.lane = Lane::Exclusive;
+        let queue = [exclusive, tenant_job("b1", "partner-b", "t2", 3600)];
+        assert_eq!(admit(&queue, &[], &room, true, true, &quota), vec!["ax"]);
+    }
+
+    // ── fairness ──
+
+    #[test]
+    fn fairness_boosts_the_longest_waiting_tenant_inside_a_tier_and_stays_deterministic() {
+        // Hours tier for all three. partner-a floods with SHORT estimates
+        // after partner-b's long job was already waiting.
+        let mut queue = vec![
+            tenant_job("a4", "partner-a", "t6", 600),
+            tenant_job("a5", "partner-a", "t7", 600),
+            tenant_job("b1", "partner-b", "t4", 7200),
+        ];
+        sort_queue(&mut queue);
+        // PRE-REGISTERED CELL 1 — the boost: b1 (waiting since t4) outranks the
+        // whole partner-a stream even though a4/a5 estimate shorter.
+        assert_eq!(ids(&queue), ["b1", "a4", "a5"]);
+        // The incumbent order would put the shorter estimates first and starve
+        // b1 behind the stream — the monotony issue 088 names.
+        let mut incumbent = queue.clone();
+        incumbent_order(&mut incumbent);
+        assert_eq!(ids(&incumbent), ["a4", "a5", "b1"]);
+        // PRE-REGISTERED CELL 2 — determinism: any input permutation of the
+        // same queue state yields the same order.
+        for permutation in [[2usize, 0, 1], [1, 2, 0], [2, 1, 0]] {
+            let mut shuffled: Vec<JobSpec> = permutation
+                .iter()
+                .map(|index| queue[*index].clone())
+                .collect();
+            sort_queue(&mut shuffled);
+            assert_eq!(ids(&shuffled), ["b1", "a4", "a5"], "{permutation:?}");
+        }
+    }
+
+    #[test]
+    fn two_tenants_interleave_under_one_tier_as_each_slot_frees() {
+        // Two slots on the rig, each job takes one. a submitted everything
+        // first; b's job must not wait for a's whole stream to drain once b
+        // has become the longest waiter.
+        let room = capacity(2.0, 0.0);
+        let a = |id: &str, at: &str| tenant_job(id, "partner-a", at, 7200);
+        let b = |id: &str, at: &str| tenant_job(id, "partner-b", at, 7200);
+        let mut state = vec![
+            a("a1", "t1"),
+            a("a2", "t2"),
+            a("a3", "t3"),
+            b("b1", "t4"),
+            a("a4", "t5"),
+        ];
+        sort_queue(&mut state);
+        assert_eq!(
+            ids(&state),
+            ["a1", "a2", "a3", "a4", "b1"],
+            "a's stream ranks first while it holds the oldest waiting job"
+        );
+        let started = admit(&state, &[], &room, false, true, &NO_QUOTAS);
+        assert_eq!(
+            started,
+            ["a1", "a2"],
+            "two slots, both to the longest waiter"
+        );
+        // a1 ends: a still holds the oldest queued job (t2 is running, t3 is
+        // queued), so a3 takes the free slot.
+        let mut running = vec![a("a2", "t2")];
+        state.retain(|job| !["a1", "a2"].contains(&job.id.as_str()));
+        sort_queue(&mut state);
+        assert_eq!(
+            admit(&state, &running, &room, false, true, &NO_QUOTAS),
+            vec!["a3"]
+        );
+        // a2 and a3 ended: a's oldest queued is now t5 and b's is t4 — b has
+        // waited longest, so b1 takes the free slot ahead of a4.
+        running.clear();
+        state.retain(|job| job.id != "a3");
+        sort_queue(&mut state);
+        assert_eq!(
+            ids(&state),
+            ["b1", "a4"],
+            "the boost follows the live queue state"
+        );
+        assert_eq!(
+            admit(&state, &running, &room, false, true, &NO_QUOTAS),
+            vec!["b1", "a4"]
+        );
+    }
+
+    #[test]
+    fn urgent_jobs_stay_fifo_whatever_the_tenant_and_ties_pin_on_the_tenant_name() {
+        let mut u1 = tenant_job("u1", "partner-zeta", "t3", 999);
+        u1.urgent = true;
+        let mut u2 = tenant_job("u2", "partner-alpha", "t4", 1);
+        u2.urgent = true;
+        let mut queue = vec![
+            tenant_job("b-old", "partner-b", "t1", 7200),
+            u2,
+            tenant_job("a-old", "partner-a", "t2", 7200),
+            u1,
+            tenant_job("plain", "partner-c", "t0", 7200),
+        ];
+        sort_queue(&mut queue);
+        // Urgents first, FIFO among themselves (human-ranked, no fairness
+        // rank): u1 (t3) before u2 (t4) although alpha < zeta by name and u2's
+        // estimate is tiny. Behind them the tier ranks by waiting age.
+        assert_eq!(ids(&queue), ["u1", "u2", "plain", "b-old", "a-old"]);
+        // Equal oldest timestamps pin the rank on the tenant name.
+        let mut tied = vec![
+            tenant_job("z1", "partner-zeta", "t1", 7200),
+            tenant_job("a1", "partner-alpha", "t1", 7200),
+        ];
+        sort_queue(&mut tied);
+        assert_eq!(ids(&tied), ["a1", "z1"]);
+    }
+
+    #[test]
+    fn fairness_stays_inside_its_tier() {
+        // partner-b waited longest, but its job is in the days tier: the
+        // minutes-tier job of the flooding tenant still runs first.
+        let mut queue = vec![
+            tenant_job("b-days", "partner-b", "t1", 3 * TIER_DAYS_SECS),
+            tenant_job("a-min", "partner-a", "t9", 45),
+        ];
+        sort_queue(&mut queue);
+        assert_eq!(ids(&queue), ["a-min", "b-days"]);
+    }
+
+    // ── byte identity ──
+
+    #[test]
+    fn unset_tenant_sort_and_admit_are_byte_identical() {
+        // A mixed first-party queue: the fairness rank must tie everywhere.
+        let mut queue = vec![
+            job("unknown", Lane::Shared, 1.0),
+            estimated_job("days", Lane::Exclusive, 3 * TIER_DAYS_SECS, "t1"),
+            estimated_job("probe", Lane::Exclusive, 45, "t2"),
+            estimated_job("sweep", Lane::Shared, 900, "t5"),
+            estimated_job("canary", Lane::Exclusive, 1800, "t3"),
+        ];
+        queue[0].submitted_at = "t4".into();
+        let mut expected = queue.clone();
+        incumbent_order(&mut expected);
+        let mut actual = queue.clone();
+        sort_queue(&mut actual);
+        assert_eq!(ids(&actual), ids(&expected));
+        assert_eq!(
+            ids(&actual),
+            ["probe", "sweep", "canary", "unknown", "days"]
+        );
+        // Rotation-invariant: the order is a pure function of queue state.
+        let mut rotated = queue.clone();
+        rotated.rotate_left(2);
+        sort_queue(&mut rotated);
+        assert_eq!(ids(&rotated), ids(&actual));
+        // Admit: quota rows exist for other tenants, first-party jobs ignore
+        // them — the decision equals the no-quota decision.
+        let quota = quotas(&[("partner-a", Some(0), Some(0))]);
+        let capacity = capacity(16.0, 0.0);
+        let running = [estimated_job("r", Lane::Shared, 4, "t0")];
+        assert_eq!(
+            admit(&queue, &running, &capacity, false, true, &quota),
+            admit(&queue, &running, &capacity, false, true, &NO_QUOTAS)
+        );
+        assert_eq!(
+            admit(&queue, &[], &capacity, true, true, &quota),
+            admit(&queue, &[], &capacity, true, true, &NO_QUOTAS),
+            "an exclusive head still blocks the line under quotas"
+        );
+    }
+
+    #[test]
+    fn unset_tenant_records_serialize_byte_identically() {
+        let spec = job("spec-1", Lane::Shared, 1.0);
+        let bytes = String::from_utf8(serde_json::to_vec(&spec).unwrap()).unwrap();
+        assert!(!bytes.contains("tenant"), "{bytes}");
+        let line = JobLine {
+            id: "line-1".into(),
+            text: "t".into(),
+            ..JobLine::default()
+        };
+        let bytes = String::from_utf8(serde_json::to_vec(&line).unwrap()).unwrap();
+        assert!(!bytes.contains("tenant"), "{bytes}");
+        let bytes = serde_json::to_string(&key_claim("k", "j", None)).unwrap();
+        assert_eq!(bytes, r#"{"key":"k","rig":"bmo","id":"j","notify":"j@m3"}"#);
+        assert_eq!(
+            serde_json::to_string(&KeyOutcome::Claimed).unwrap(),
+            r#"{"verdict":"claimed"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&KeyOutcome::Duplicate {
+                rig: "bmo".into(),
+                id: "j".into()
+            })
+            .unwrap(),
+            r#"{"verdict":"duplicate","rig":"bmo","id":"j"}"#
+        );
+    }
+
+    // ── the referee ──
+
+    #[test]
+    fn referee_same_tenant_joins_and_cross_tenant_joins_refuse_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        assert_eq!(
+            room.claim_key(&key_claim("bench", "j1", Some("partner-a")))
+                .unwrap(),
+            KeyOutcome::Claimed
+        );
+        // Same tenant: joins exactly as before — a Duplicate that subscribes.
+        assert_eq!(
+            room.claim_key(&key_claim("bench", "j2", Some("partner-a")))
+                .unwrap(),
+            KeyOutcome::Duplicate {
+                rig: "bmo".into(),
+                id: "j1".into()
+            }
+        );
+        // Cross-tenant: a typed refusal naming both tenants, and the record
+        // is untouched — no subscriber added, owner unchanged, no fork.
+        let refusal = room
+            .claim_key(&key_claim("bench", "j3", Some("partner-b")))
+            .unwrap();
+        assert_eq!(
+            refusal,
+            KeyOutcome::CrossTenant {
+                owner: Some("partner-a".into()),
+                claimant: "partner-b".into()
+            }
+        );
+        let record: KeyRecord = read_json(
+            &dir.path()
+                .join("jobs/keys")
+                .join(format!("{}.json", key_file_name("bench"))),
+        )
+        .unwrap();
+        assert_eq!(record.tenant.as_deref(), Some("partner-a"));
+        assert_eq!(
+            record.subscribers,
+            vec!["j2@m3".to_string()],
+            "the foreign claimant was never subscribed"
+        );
+        // The refusal survives the SSH hop as JSON (a lost verdict would read
+        // as "orchestrator unreachable" and the job would queue anyway).
+        assert_eq!(
+            serde_json::to_string(&refusal).unwrap(),
+            r#"{"verdict":"cross_tenant","owner":"partner-a","claimant":"partner-b"}"#
+        );
+        let wire = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&refusal).unwrap());
+        assert_eq!(decode::<KeyOutcome>(&wire).unwrap(), refusal);
+    }
+
+    #[test]
+    fn unset_tenant_joins_keep_todays_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        // (None, None): today's behavior — a Duplicate that subscribes.
+        assert_eq!(
+            room.claim_key(&key_claim("plain", "j1", None)).unwrap(),
+            KeyOutcome::Claimed
+        );
+        assert_eq!(
+            room.claim_key(&key_claim("plain", "j2", None)).unwrap(),
+            KeyOutcome::Duplicate {
+                rig: "bmo".into(),
+                id: "j1".into()
+            }
+        );
+        // The record is byte-identical to a pre-tenancy one: no tenant key.
+        let bytes = fs::read(
+            dir.path()
+                .join("jobs/keys")
+                .join(format!("{}.json", key_file_name("plain"))),
+        )
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("tenant"));
+        // (Some owner, None claimant): first-party joins any key, as before.
+        assert_eq!(
+            room.claim_key(&key_claim("owned", "k1", Some("partner-a")))
+                .unwrap(),
+            KeyOutcome::Claimed
+        );
+        assert_eq!(
+            room.claim_key(&key_claim("owned", "k9", None)).unwrap(),
+            KeyOutcome::Duplicate {
+                rig: "bmo".into(),
+                id: "k1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_tenant_cannot_join_a_first_party_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        room.claim_key(&key_claim("first-party", "j1", None))
+            .unwrap();
+        // The owner side is None: the refusal still names both sides.
+        assert_eq!(
+            room.claim_key(&key_claim("first-party", "j2", Some("partner-b")))
+                .unwrap(),
+            KeyOutcome::CrossTenant {
+                owner: None,
+                claimant: "partner-b".into()
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&KeyOutcome::CrossTenant {
+                owner: None,
+                claimant: "partner-b".into()
+            })
+            .unwrap(),
+            r#"{"verdict":"cross_tenant","owner":null,"claimant":"partner-b"}"#
+        );
+    }
+
+    // ── surfaces ──
+
+    #[test]
+    fn rig_status_lines_and_the_census_carry_the_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let running_dir = dir.path().join("jobs/running");
+        let queued_dir = dir.path().join("jobs/queue");
+        let done_dir = dir.path().join("jobs/done");
+        for dir in [&running_dir, &queued_dir, &done_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut running = tenant_job(
+            "01run00000000000000000000000000001",
+            "partner-a",
+            "t0",
+            3600,
+        );
+        running.title = "zedia build".into();
+        write_json(
+            &running_dir.join(format!("{}.json", running.id)),
+            &JobRecord {
+                spec: running,
+                executor_pid: std::process::id(),
+                child_pid: None,
+                started_at: now(),
+                ended_at: None,
+                outcome: None,
+                exit_code: None,
+                poisoned: Vec::new(),
+                poison_last_seen: None,
+                vm_exempt: Vec::new(),
+                vm_shared: Vec::new(),
+                environment: None,
+                measured: None,
+                verify_outcome: None,
+            },
+        )
+        .unwrap();
+        let mut queued = tenant_job(
+            "01qud00000000000000000000000000001",
+            "partner-b",
+            &backdated_rfc3339(7_200),
+            600,
+        );
+        queued.title = "partner probe".into();
+        write_json(&queued_dir.join(format!("{}.json", queued.id)), &queued).unwrap();
+        let plain = job("01pln00000000000000000000000000001", Lane::Shared, 1.0);
+        write_json(&queued_dir.join(format!("{}.json", plain.id)), &plain).unwrap();
+
+        let summary = room.job_summary();
+        let run = &summary.running[0];
+        assert_eq!(run.tenant.as_deref(), Some("partner-a"));
+        assert!(
+            run.text.contains(" · tenant partner-a · zedia build"),
+            "{}",
+            run.text
+        );
+        // The first-party queued line is byte-identical to the old format.
+        let first_party = summary
+            .queued
+            .iter()
+            .find(|line| line.id == plain.id)
+            .unwrap();
+        assert_eq!(first_party.tenant, None);
+        assert_eq!(
+            first_party.text,
+            format!(
+                "#2 {} Shared · hours · est - · {} · for -",
+                short(&plain.id),
+                plain.title
+            )
+        );
+        let partner = summary
+            .queued
+            .iter()
+            .find(|line| line.id == queued.id)
+            .unwrap();
+        assert_eq!(partner.tenant.as_deref(), Some("partner-b"));
+        assert!(
+            partner.text.starts_with(&format!(
+                "#1 {} Shared · tenant partner-b · hours · est 10m · partner probe",
+                short(&queued.id)
+            )),
+            "{}",
+            partner.text
+        );
+        // The census: one row per tenant, waited-vs-ran.
+        let rows = &summary.tenants;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].tenant.as_str(), rows[0].running, rows[0].queued),
+            ("partner-a", 1, 0)
+        );
+        assert_eq!(rows[0].oldest_waited_secs, None);
+        assert_eq!(
+            (rows[1].tenant.as_str(), rows[1].running, rows[1].queued),
+            ("partner-b", 0, 1)
+        );
+        let waited = rows[1].oldest_waited_secs.unwrap();
+        assert!((7_190..=7_210).contains(&waited), "oldest wait {waited}");
+    }
+
+    fn backdated_rfc3339(secs_ago: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::seconds(secs_ago))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    #[test]
+    fn a_moved_job_carries_its_tenant_and_the_referee_record_follows() {
+        let (_dir, room) = rehome_room();
+        let (_target_dir, target_room) = rehome_room();
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        let mut spec = job("rehome-tenant", Lane::Shared, 1.0);
+        spec.tenant = Some("partner-a".into());
+        spec.movable = true;
+        spec.key = Some("bench-88".into());
+        write_json(&room.jobs_dir("queue").join("rehome-tenant.json"), &spec).unwrap();
+        room.claim_key(&KeyClaim {
+            key: "bench-88".into(),
+            rig: "bmo".into(),
+            id: "rehome-tenant".into(),
+            notify: None,
+            tenant: spec.tenant.clone(),
+        })
+        .unwrap();
+        fs::create_dir_all(target_room.jobs_dir("queue")).unwrap();
+        let verdict = room
+            .rehome("rehome-tenant", &spec, "bmo", "amo", |spec| {
+                write_json(
+                    &target_room
+                        .jobs_dir("queue")
+                        .join(format!("{}.json", spec.id)),
+                    spec,
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(verdict.contains("tenant partner-a"), "{verdict}");
+        let moved: JobSpec =
+            read_json(&target_room.jobs_dir("queue").join("rehome-tenant.json")).unwrap();
+        assert_eq!(moved.tenant.as_deref(), Some("partner-a"));
+        // The referee record kept the owner tenant through the re-point.
+        let record: KeyRecord = read_json(
+            &room
+                .jobs_dir("keys")
+                .join(format!("{}.json", key_file_name("bench-88"))),
+        )
+        .unwrap();
+        assert_eq!(
+            (record.rig.as_str(), record.tenant.as_deref()),
+            ("amo", Some("partner-a"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_mail_carries_the_tenant_and_first_party_mail_is_unchanged() {
+        for (tenant, id) in [
+            (Some("partner-a"), "01tnr000000000000000000000000001"),
+            (None, "01pln000000000000000000000000002"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let room = Mailroom::new(dir.path().to_path_buf());
+            room.init("bmo").unwrap();
+            let mut spec = job(id, Lane::Shared, 0.0);
+            spec.tenant = tenant.map(str::to_string);
+            spec.notify = Some("sub".into());
+            spec.argv = vec!["true".into()];
+            let running = dir.path().join("jobs/running");
+            fs::create_dir_all(&running).unwrap();
+            write_json(&running.join(format!("{id}.starting")), &spec).unwrap();
+            fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+            // A real addressee's inbox exists before its first job mail (issue
+            // 061 reroutes a never-seen inbox to jobs-archive).
+            let inbox = dir.path().join("inbox/sub");
+            for sub in ["tmp", "new", "cur", "later"] {
+                fs::create_dir_all(inbox.join(sub)).unwrap();
+            }
+            room.execute_job(id).unwrap();
+            let bodies = fs::read_dir(inbox.join("new"))
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| read_json::<crate::Envelope>(&entry.path()))
+                .map(|envelope: crate::Envelope| envelope.body)
+                .collect::<Vec<_>>();
+            let joined = bodies.join("\n");
+            match tenant {
+                Some(tenant) => {
+                    assert!(
+                        joined.contains(&format!("STARTED on bmo (Shared lane), tenant {tenant}:")),
+                        "{joined}"
+                    );
+                    assert!(
+                        joined.contains(&format!("DONE on bmo (exit 0), tenant {tenant}:")),
+                        "{joined}"
+                    );
+                }
+                None => {
+                    assert!(
+                        joined.contains("STARTED on bmo (Shared lane): "),
+                        "{joined}"
+                    );
+                    assert!(joined.contains("DONE on bmo (exit 0): "), "{joined}");
+                    assert!(!joined.contains("tenant"), "{joined}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_tenant_refuses_at_enqueue_and_never_queues() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        for junk in ["", "partner a", "partner/a", "-lead", ".dot"] {
+            let mut spec = job("bad-tenant", Lane::Shared, 1.0);
+            spec.tenant = Some(junk.into());
+            let error = room.enqueue_job(&spec).expect_err(junk);
+            assert!(
+                error.to_string().contains("--tenant"),
+                "{junk:?}: {error:#}"
+            );
+        }
+        let queue = room.jobs_dir("queue");
+        assert!(
+            !queue.exists() || json_files(&queue).is_empty(),
+            "a refused spec never reaches the queue"
+        );
     }
 }

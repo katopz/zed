@@ -43,7 +43,7 @@ USAGE:
                 [--mem GB] [--gpu-mem GB] [--needs cuda,metal] [--timeout 2h]
                 [--est 30m] [--urgent] [--worktree repo@sha] [--cwd DIR]
                 [--notify name@rig] [--notify-mode M] [--verify-manifest FILE]
-                [--movable|--pin] -- <command>
+                [--movable|--pin] [--tenant NAME] -- <command>
                                    queue a job: shared jobs run when resources fit, an
                                    exclusive one waits for a quiet empty rig; mail on
                                    start/poison/end (pass --notify — without it nobody
@@ -70,6 +70,13 @@ USAGE:
                                    source repo so `../<sibling>` path deps resolve to the real
                                    sibling checkouts; single-repo scope — only the named repo
                                    is worktree-added (issues 087/093)
+                                   --tenant NAME (issue 088): who the job runs for. Unset = your
+                                   own first-party traffic (no quota, no fairness rank, no join
+                                   restriction). A tenant job is accounted per rig against that
+                                   rig's `tenant_quotas` rows in rigs.json (max_running Shared
+                                   jobs, max_queued share), ranks in the queue by how long its
+                                   tenant has waited, shows on `rig status`, and may join a
+                                   `--key` run its own tenant owns — never another tenant's.
   agent-mail rig cancel <RIG> <ID> | rig log <RIG> <ID> [LINES]
   agent-mail rig set <RIG> <ID> [--est 30m] [--urgent|--deurgent]
                                    re-tier a queued job in place: new order without a
@@ -452,8 +459,9 @@ fn run(args: Vec<String>) -> Result<i32> {
                 };
                 let state = agent_mail::branch_upkeep::state_dir(&room);
                 let cache = agent_mail::branch_upkeep::load_cache(&state);
-                let reports =
-                    agent_mail::branch_upkeep::check_workspace(&root, &state, idle, run_checks, &cache)?;
+                let reports = agent_mail::branch_upkeep::check_workspace(
+                    &root, &state, idle, run_checks, &cache,
+                )?;
                 agent_mail::branch_upkeep::save(&state, &reports)?;
                 let table = agent_mail::branch_upkeep::report(&reports);
                 println!("{table}");
@@ -484,7 +492,9 @@ fn run(args: Vec<String>) -> Result<i32> {
                     match arg.as_str() {
                         "--dry-run" => dry_run = true,
                         "--root" => root = Some(args.next().context("--root needs a path")?.into()),
-                        other => bail!("unexpected argument {other:?}; usage: rig sync [--dry-run] [--root PATH]"),
+                        other => bail!(
+                            "unexpected argument {other:?}; usage: rig sync [--dry-run] [--root PATH]"
+                        ),
                     }
                 }
                 let root = match root {
@@ -677,11 +687,15 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     // Issue 085: explicit --movable/--pin wins; None = the default_movable
     // heuristic decides after the target/lane/paths are known.
     let mut movable: Option<bool> = None;
+    let mut tenant: Option<String> = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().with_context(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--shared" => lane = Lane::Shared,
             "--exclusive" => lane = Lane::Exclusive,
+            "--tenant" => {
+                tenant = Some(agent_mail::tenant::validate(&value("--tenant")?)?.to_string())
+            }
             "--key" => key = Some(value("--key")?),
             "--title" => title = Some(value("--title")?),
             "--cwd" => cwd = Some(value("--cwd")?),
@@ -864,6 +878,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         urgent,
         movable,
         moved_from: None,
+        tenant: tenant.clone(),
         submitted_at: chrono::Utc::now().to_rfc3339(),
     };
     if notify.is_none() {
@@ -883,6 +898,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             rig: rig_name.clone(),
             id: spec.id.clone(),
             notify: notify.clone(),
+            tenant,
         };
         match room.claim_key_remote(&claim) {
             Ok(KeyOutcome::Duplicate { rig, id }) => {
@@ -893,6 +909,15 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                 );
                 return Ok(0);
             }
+            // Issue 088: the referee refused the join. Nothing is queued and
+            // the key is untouched — resubmit without --key to fork on
+            // purpose, never by accident.
+            Ok(KeyOutcome::CrossTenant { owner, claimant }) => bail!(
+                "REFUSED: key `{key}` belongs to tenant {}; tenant {claimant} may not join it \
+                 (issue 088: --key joins are same-tenant-only). Submit without --key to run \
+                 your own copy.",
+                owner.as_deref().unwrap_or("(first-party: no tenant)")
+            ),
             Ok(KeyOutcome::Claimed) => {}
             Err(error) => {
                 eprintln!("DEDUP-DEGRADED (orchestrator unreachable, key not checked): {error:#}")
@@ -1174,6 +1199,34 @@ mod tests {
         assert!(agent_mail::validate_name("-x").is_err());
         assert!(agent_mail::validate_name("zed-x").is_ok());
         assert!(agent_mail::validate_name("x_1.y").is_ok());
+    }
+
+    /// Issue 088: a malformed `--tenant` refuses at submit and never queues.
+    #[test]
+    fn a_malformed_tenant_flag_refuses_at_submit_and_never_queues() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        let run = |args: &[&str]| rig_run(&room, args.iter().map(|arg| arg.to_string()).collect());
+        for junk in ["", "partner a", "partner/a", "-lead", ".dot", "a;b"] {
+            let error = run(&["bmo", "--tenant", junk, "--", "true"]).expect_err(junk);
+            assert!(
+                format!("{error:#}").contains("--tenant"),
+                "{junk:?}: {error:#}"
+            );
+        }
+        // A missing value is a usage error, not an empty tenant.
+        assert!(run(&["bmo", "--tenant", "--", "true"]).is_err());
+        // Nothing reached the queue on any refusal.
+        let queue = room.home().join("jobs/queue");
+        assert!(
+            !queue.exists() || std::fs::read_dir(&queue).unwrap().next().is_none(),
+            "a refused submit never queues"
+        );
+        // Without --tenant the flag loop is untouched: parsing succeeds and
+        // the (unknown-rig) failure is downstream, exactly as before.
+        let error = run(&["no-such-rig", "--", "true"]).expect_err("unknown rig");
+        assert!(format!("{error:#}").contains("unknown rig"), "{error:#}");
     }
 
     fn dir_has_inbox(room: &Mailroom, name: &str) -> bool {

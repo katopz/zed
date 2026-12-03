@@ -1,6 +1,6 @@
 // Shared by SSR and the client island, so it must stay free of fastly imports.
-import type { FleetRig, FleetState, JobLine, RigAgent } from "../types.ts";
-import { clip, fixed, relativeTime } from "./format.ts";
+import type { FleetRig, FleetState, JobLine, RigAgent, TenantCensus } from "../types.ts";
+import { clip, duration, fixed, relativeTime } from "./format.ts";
 
 type RigState = "QUIET" | "BUSY" | "OFFLINE";
 
@@ -15,6 +15,7 @@ function JobRow({ job, kind }: { job: JobLine; kind: "running" | "queued" }) {
     <li class="job">
       <span class="mono dim">{job.id}</span>
       {job.lane && <span class="tag">{job.lane}</span>}
+      {job.tenant && <span class="tag accent">{job.tenant}</span>}
       <span class="mono job-cmd">{clip(job.cmd ?? job.text ?? "", 160)}</span>
       {timing && <span class="dim">{kind === "running" ? `started ${timing}` : `waited ${timing}`}</span>}
     </li>
@@ -31,6 +32,21 @@ function AgentRow({ agent }: { agent: RigAgent }) {
         {agent.auto_prompt && <span class="tag accent">auto_prompt</span>}
       </div>
       {agent.last_paragraph && <div class="agent-last">{clip(agent.last_paragraph, 240)}</div>}
+    </li>
+  );
+}
+
+/** One tenant's waited-vs-ran line, mirroring agent_mail's `TenantCensus::render`. */
+function TenantRow({ census }: { census: TenantCensus }) {
+  const oldest =
+    typeof census.oldest_waited_secs === "number" ? ` (oldest ${duration(Math.max(0, census.oldest_waited_secs))})` : "";
+  return (
+    <li class="tenant">
+      <span class="tag accent">{census.tenant}</span>{" "}
+      <span class="dim">
+        waiting {census.queued}
+        {oldest} · running {census.running} · finished {census.done}
+      </span>
     </li>
   );
 }
@@ -111,6 +127,16 @@ function RigCard({ rig }: { rig: FleetRig }) {
               <ul class="agents">
                 {(probe.agents ?? []).map((agent) => (
                   <AgentRow key={agent.name} agent={agent} />
+                ))}
+              </ul>
+            </section>
+          )}
+          {(probe.tenants ?? []).length > 0 && (
+            <section>
+              <h4>tenants</h4>
+              <ul class="reasons">
+                {(probe.tenants ?? []).map((census) => (
+                  <TenantRow key={census.tenant} census={census} />
                 ))}
               </ul>
             </section>

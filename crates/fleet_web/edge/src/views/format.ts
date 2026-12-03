@@ -40,6 +40,14 @@ export function compactNumber(value: number): string {
   return String(value);
 }
 
+/** A span of seconds as `45s` / `30m` / `2h` / `3d`, like agent_mail's `format_secs`. */
+export function duration(seconds: number): string {
+  if (seconds >= 86_400 && seconds % 86_400 === 0) return `${seconds / 86_400}d`;
+  if (seconds >= 3_600 && seconds % 3_600 === 0) return `${seconds / 3_600}h`;
+  if (seconds >= 60 && seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}
+
 export function fixed(value: number | null | undefined, digits = 1): string {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(digits) : "?";
 }

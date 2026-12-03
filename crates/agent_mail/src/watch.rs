@@ -709,9 +709,8 @@ fn sync_due_rigs(
                 .is_none_or(|last| now - last >= interval)
         })
         .filter(|(_, probe)| {
-            let title = |job: &crate::jobs::JobLine| {
-                job.title.clone().unwrap_or_else(|| job.text.clone())
-            };
+            let title =
+                |job: &crate::jobs::JobLine| job.title.clone().unwrap_or_else(|| job.text.clone());
             let already_queued = probe
                 .running
                 .iter()
@@ -783,6 +782,7 @@ fn sync_job_spec(rigs: &crate::Rigs, rig_name: &str) -> crate::jobs::JobSpec {
         urgent: false,
         movable: false,
         moved_from: None,
+        tenant: None,
         submitted_at: chrono::Utc::now().to_rfc3339(),
     }
 }
@@ -1070,11 +1070,12 @@ pub fn detect(
                 incidents.push(Incident {
                     fingerprint: format!("idle-rig:{quiet_name}:{}", line.id),
                     detail: format!(
-                        "idle rig {quiet_name} (quiet, empty) while {busy_name} queues {} \"{}\" \
+                        "idle rig {quiet_name} (quiet, empty) while {busy_name} queues {} \"{}\"{} \
                          (est {}, ~{} ahead); notify {}: fix: `agent-mail rig move {busy_name} {} \
                          {quiet_name}` ({})",
                         line.id,
                         line.title.as_deref().unwrap_or("?"),
+                        crate::tenant::column(line.tenant.as_deref()),
                         line.est_secs
                             .map_or_else(|| "?".into(), |s| format!("{}s", s)),
                         crate::jobs::format_secs(wait_ahead(line)),
@@ -1639,6 +1640,7 @@ mod tests {
             owner_mail: 0,
             running: Vec::new(),
             queued: Vec::new(),
+            tenants: Vec::new(),
             via: None,
         }
     }
@@ -1689,14 +1691,30 @@ mod tests {
             ("bmo".into(), Ok(probe("bmo")), Duration::ZERO),
             ("m3".into(), Ok(probe("m3")), Duration::ZERO),
             ("4090".into(), Ok(windows), Duration::ZERO),
-            ("gated".into(), Ok(with_running("gated", "i1278 gate+LAND", "Shared")), Duration::ZERO),
-            ("bench".into(), Ok(with_running("bench", "cell", "Exclusive")), Duration::ZERO),
             (
-                "syncing".into(),
-                Ok(with_running("syncing", crate::sync::SYNC_JOB_TITLE, "Shared")),
+                "gated".into(),
+                Ok(with_running("gated", "i1278 gate+LAND", "Shared")),
                 Duration::ZERO,
             ),
-            ("down".into(), Err(anyhow::anyhow!("offline")), Duration::ZERO),
+            (
+                "bench".into(),
+                Ok(with_running("bench", "cell", "Exclusive")),
+                Duration::ZERO,
+            ),
+            (
+                "syncing".into(),
+                Ok(with_running(
+                    "syncing",
+                    crate::sync::SYNC_JOB_TITLE,
+                    "Shared",
+                )),
+                Duration::ZERO,
+            ),
+            (
+                "down".into(),
+                Err(anyhow::anyhow!("offline")),
+                Duration::ZERO,
+            ),
         ];
         let now = 100 * 60 * 1000;
         let mut last = BTreeMap::new();
@@ -1718,7 +1736,10 @@ mod tests {
         if let Some(bmo) = runner_rigs.rigs.get_mut("bmo") {
             bmo.role = Some("runner".into());
         }
-        assert_eq!(branch_check_rig(&results, &runner_rigs).as_deref(), Some("bmo"));
+        assert_eq!(
+            branch_check_rig(&results, &runner_rigs).as_deref(),
+            Some("bmo")
+        );
         assert_eq!(branch_check_rig(&results, &rigs).as_deref(), Some("amo"));
 
         let spec = sync_job_spec(&rigs, "bmo");
@@ -2299,6 +2320,7 @@ mod tests {
             needs_cores: Some(1.0),
             needs_caps: Vec::new(),
             movable: true,
+            tenant: None,
         }
     }
 
@@ -2321,6 +2343,7 @@ mod tests {
             needs_cores: Some(1.0),
             needs_caps: Vec::new(),
             movable: false,
+            tenant: None,
         });
         busy.queued.push(queued_line("job-a", 1));
         let mut quiet = probe("amo");
@@ -2390,6 +2413,7 @@ mod tests {
             needs_cores: Some(1.0),
             needs_caps: Vec::new(),
             movable: false,
+            tenant: None,
         });
         let mut pinned_a = queued_line("pin-a", 1);
         pinned_a.movable = false;

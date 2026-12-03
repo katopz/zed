@@ -11,6 +11,7 @@ pub mod branch_upkeep;
 pub mod jobs;
 pub mod rig;
 pub mod sync;
+pub mod tenant;
 #[cfg(feature = "tui")]
 pub mod tui;
 pub mod verify;
@@ -312,6 +313,11 @@ pub struct Rig {
     /// What jobs may require of it (`cuda`, `metal`, `zed`, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,
+    /// Per-tenant limits on this rig (issue 088), keyed by tenant name. Absent
+    /// on unconfigured rigs — an old `rigs.json` decodes unchanged, and
+    /// `init` never writes the key back for them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tenant_quotas: tenant::TenantQuotas,
 }
 
 impl Default for Rig {
@@ -322,6 +328,7 @@ impl Default for Rig {
             role: None,
             accepts_jobs: true,
             caps: Vec::new(),
+            tenant_quotas: BTreeMap::new(),
         }
     }
 }

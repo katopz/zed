@@ -75,6 +75,10 @@ pub struct RigProbe {
     pub running: Vec<crate::jobs::JobLine>,
     #[serde(default)]
     pub queued: Vec<crate::jobs::JobLine>,
+    /// The standing per-tenant waited-vs-ran census (issue 088). Absent on a
+    /// rig no tenant has ever touched, so its probe bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tenants: Vec<crate::tenant::TenantCensus>,
     /// Set by the prober, not the probee: the jump rig this probe rode in on,
     /// when the direct route was not the winner (`amo`, not a hostname).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -616,10 +620,7 @@ fn attribute_sshd_sources(contenders: &mut [Contender], rows: &[ProcessRow]) {
 /// Walks `pid`'s ancestry to the nearest `sshd`-named process (the
 /// per-connection session, which owns the peer socket); returns its pid. Bounded by
 /// the snapshot and a visited set — a corrupt parent loop cannot spin.
-fn sshd_ancestor(
-    by_pid: &std::collections::HashMap<u32, &ProcessRow>,
-    pid: u32,
-) -> Option<u32> {
+fn sshd_ancestor(by_pid: &std::collections::HashMap<u32, &ProcessRow>, pid: u32) -> Option<u32> {
     let mut visited = std::collections::HashSet::new();
     let mut current = by_pid.get(&pid).and_then(|row| row.parent);
     while let Some(parent) = current {
@@ -841,7 +842,8 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         ProbeSweep::ReapOnly => mailroom.reap_jobs_only().ok(),
     };
     let jobs = mailroom.job_summary();
-    let markers = with_declared_markers(payload_markers(&jobs.payload_argv), &jobs.payload_declared);
+    let markers =
+        with_declared_markers(payload_markers(&jobs.payload_argv), &jobs.payload_declared);
     let contention = contention(&jobs.managed_pids, &markers);
     let not_quiet_because = quiet_reasons(contention.not_quiet_because, jobs.running.len());
     RigProbe {
@@ -878,6 +880,7 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
             .collect(),
         running: jobs.running,
         queued: jobs.queued,
+        tenants: jobs.tenants,
         via: None,
     }
 }
@@ -1406,6 +1409,10 @@ struct FleetCache {
     /// unclaimed queue that "lane empty" summaries tend to fold into "gated".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issues: Option<BTreeMap<String, usize>>,
+    /// Per-rig tenant census (issue 088): who holds each box. Absent while no
+    /// tenant has a job anywhere, so the cache is byte-identical before that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tenants: BTreeMap<String, Vec<crate::tenant::TenantCensus>>,
 }
 
 /// QUIET once meant "no unmanaged contenders": managed jobs are excluded
@@ -1552,10 +1559,18 @@ fn write_fleet_cache(
             &exclude,
         )
     });
+    let tenants = results
+        .iter()
+        .filter_map(|(name, outcome, _)| {
+            let census = outcome.as_ref().ok()?.tenants.clone();
+            (!census.is_empty()).then(|| (name.clone(), census))
+        })
+        .collect();
     let cache = FleetCache {
         at: chrono::Utc::now().to_rfc3339(),
         summary: fleet_summary(results, rigs),
         issues,
+        tenants,
     };
     let path = mailroom.home().join("fleet-cache.json");
     if let Ok(bytes) = serde_json::to_vec(&cache) {
@@ -1728,6 +1743,11 @@ pub fn render(results: &[(String, Result<RigProbe>, Duration)], rigs: &crate::Ri
         }
         for job in &probe.queued {
             out.push_str(&format!("      job    queued  {}\n", job.text));
+        }
+        // Issue 088: the standing per-tenant census, one line per tenant, so
+        // the fairness claim is read off the status, never asserted.
+        for tenant in &probe.tenants {
+            out.push_str(&format!("      {}\n", tenant.render()));
         }
         for agent in &probe.agents {
             out.push_str(&format!(
@@ -2032,7 +2052,9 @@ mod tests {
         ];
         let markers = payload_markers(&argv);
         assert!(
-            markers.iter().any(|m| m.contains("trigger_vote_safetensors")),
+            markers
+                .iter()
+                .any(|m| m.contains("trigger_vote_safetensors")),
             "the test name is a marker, got {markers:?}"
         );
         let tree = job_tree(&rows, &[500, 600], &markers);
@@ -2067,7 +2089,11 @@ mod tests {
         );
         let joined = with_declared_markers(
             derived,
-            &["trigger_vote".to_string(), "  ".to_string(), "trigger_vote_x".to_string()],
+            &[
+                "trigger_vote".to_string(),
+                "  ".to_string(),
+                "trigger_vote_x".to_string(),
+            ],
         );
         assert!(
             joined.iter().any(|m| m == "trigger_vote"),
@@ -2101,8 +2127,16 @@ mod tests {
         assert_eq!(sshd_ancestor(&by_pid, 230), Some(210));
         assert_eq!(sshd_ancestor(&by_pid, 220), Some(210));
         assert_eq!(sshd_ancestor(&by_pid, 210), Some(200));
-        assert_eq!(sshd_ancestor(&by_pid, 310), None, "a GUI tree has no sshd ancestor");
-        assert_eq!(sshd_ancestor(&by_pid, 200), None, "sshd itself walks to nothing here");
+        assert_eq!(
+            sshd_ancestor(&by_pid, 310),
+            None,
+            "a GUI tree has no sshd ancestor"
+        );
+        assert_eq!(
+            sshd_ancestor(&by_pid, 200),
+            None,
+            "sshd itself walks to nothing here"
+        );
     }
 
     /// i240 T2: the lsof peer parser — the ESTABLISHED TCP line's foreign
@@ -2113,10 +2147,20 @@ mod tests {
 sshd 200 katopz  8u  IPv4 0xtw      0t0  TCP 100.85.179.44:22->100.125.16.103:52345 (ESTABLISHED)\n\
 sshd 200 katopz  9u  IPv6 0xtw6     0t0  TCP *:22 (LISTEN)\n";
         assert_eq!(parse_lsof_peer(output), Some("100.125.16.103".into()));
-        let loopback = "sshd 200 katopz  8u  IPv4 0xtw 0t0 TCP 127.0.0.1:22->127.0.0.1:50000 (ESTABLISHED)\n";
-        assert_eq!(parse_lsof_peer(loopback), None, "a loopback session names no box");
-        let closed = "sshd 200 katopz  8u  IPv4 0xtw 0t0 TCP 100.85.179.44:22->10.0.0.9:52345 (CLOSED)\n";
-        assert_eq!(parse_lsof_peer(closed), None, "a closed session names nothing");
+        let loopback =
+            "sshd 200 katopz  8u  IPv4 0xtw 0t0 TCP 127.0.0.1:22->127.0.0.1:50000 (ESTABLISHED)\n";
+        assert_eq!(
+            parse_lsof_peer(loopback),
+            None,
+            "a loopback session names no box"
+        );
+        let closed =
+            "sshd 200 katopz  8u  IPv4 0xtw 0t0 TCP 100.85.179.44:22->10.0.0.9:52345 (CLOSED)\n";
+        assert_eq!(
+            parse_lsof_peer(closed),
+            None,
+            "a closed session names nothing"
+        );
     }
 
     #[test]
@@ -2254,6 +2298,89 @@ sshd 200 katopz  9u  IPv6 0xtw6     0t0  TCP *:22 (LISTEN)\n";
         assert_eq!(
             render(&[("bmo".to_string(), Ok(idle), Duration::ZERO)], &rigs),
             "bmo   runner · 30 cores · jobs 0 run · 0 qd · 0 ms\n"
+        );
+    }
+
+    /// Issue 088: `rig status` and `fleet-cache.json` carry the tenant column
+    /// and the standing per-tenant census, and stay byte-identical while no
+    /// tenant has a job anywhere.
+    #[test]
+    fn status_and_fleet_cache_carry_the_tenant_column_and_census() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        let rigs: crate::Rigs = serde_json::from_str(
+            r#"{"self":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":["katopz@bmo"],"role":"runner"}}}"#,
+        )
+        .unwrap();
+        let tenant_probe: RigProbe = serde_json::from_str(
+            r##"{"rig":"bmo","os":"macos","at":"","cores":30,"quiet":false,
+                "not_quiet_because":["1 managed job(s) running"],
+                "running":[{"id":"r1","text":"aaaa1111 Shared · tenant partner-a · 5 min · build · for -","lane":"Shared","tenant":"partner-a"}],
+                "queued":[{"id":"q1","text":"#1 bbbb2222 Shared · tenant partner-b · hours · est 10m · probe · for -","lane":"Shared","tenant":"partner-b"}],
+                "tenants":[{"tenant":"partner-a","running":1,"queued":0,"done":3,"oldest_waited_secs":null},
+                           {"tenant":"partner-b","running":0,"queued":1,"done":0,"oldest_waited_secs":7200}]}"##,
+        )
+        .unwrap();
+        assert_eq!(tenant_probe.tenants.len(), 2);
+        assert_eq!(tenant_probe.queued[0].tenant.as_deref(), Some("partner-b"));
+        let results = vec![("bmo".to_string(), Ok(tenant_probe), Duration::ZERO)];
+        let rendered = render(&results, &rigs);
+        assert!(
+            rendered.contains(
+                "job    RUNNING aaaa1111 Shared · tenant partner-a · 5 min · build · for -\n"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("job    queued  #1 bbbb2222 Shared · tenant partner-b · hours · est 10m · probe · for -\n"), "{rendered}");
+        assert!(
+            rendered.contains("      tenant partner-a · waiting 0 · running 1 · finished 3\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "      tenant partner-b · waiting 1 (oldest 2h) · running 0 · finished 0\n"
+            ),
+            "{rendered}"
+        );
+        // A probe from a pre-tenancy build decodes with an empty census.
+        let old: RigProbe =
+            serde_json::from_str(r#"{"rig":"bmo","os":"macos","at":"","cores":30,"quiet":true}"#)
+                .unwrap();
+        assert!(old.tenants.is_empty());
+
+        write_fleet_cache(&room, &results, &rigs);
+        let cache: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("fleet-cache.json")).unwrap())
+                .unwrap();
+        assert_eq!(cache["tenants"]["bmo"][0]["tenant"], "partner-a");
+        assert_eq!(cache["tenants"]["bmo"][1]["queued"], 1);
+        assert_eq!(cache["tenants"]["bmo"][1]["oldest_waited_secs"], 7200);
+
+        // Byte identity: an all-first-party fleet writes no `tenants` key.
+        let first_party: RigProbe =
+            serde_json::from_str(r#"{"rig":"bmo","os":"macos","at":"","cores":30,"quiet":true}"#)
+                .unwrap();
+        let results = vec![("bmo".to_string(), Ok(first_party), Duration::ZERO)];
+        write_fleet_cache(&room, &results, &rigs);
+        let bytes = fs::read_to_string(dir.path().join("fleet-cache.json")).unwrap();
+        assert!(!bytes.contains("tenants"), "{bytes}");
+        let cache: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        // Only pre-088 keys remain (`issues` is written whenever the boss lane
+        // finds open work in this box's ~/git, so it is environment-dependent).
+        let mut keys: Vec<&str> = cache
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort();
+        assert!(
+            keys.iter()
+                .all(|key| ["at", "summary", "issues"].contains(key)),
+            "{keys:?}"
+        );
+        assert!(
+            keys.contains(&"at") && keys.contains(&"summary"),
+            "{keys:?}"
         );
     }
 }

@@ -25,8 +25,19 @@ export interface JobLine {
   text?: string;
   cmd?: string;
   lane?: string;
+  /** Who the job runs for (issue 088); absent on first-party jobs. */
+  tenant?: string;
   waited?: string;
   started?: string;
+}
+
+/** agent_mail's `TenantCensus`: one tenant's waited-vs-ran counts on a rig. */
+export interface TenantCensus {
+  tenant: string;
+  running: number;
+  queued: number;
+  done: number;
+  oldest_waited_secs?: number | null;
 }
 
 export interface RigProbe {
@@ -46,6 +57,8 @@ export interface RigProbe {
   owner_mail?: number;
   running?: JobLine[];
   queued?: JobLine[];
+  /** Per-tenant waited-vs-ran census (issue 088); absent when no tenant has jobs. */
+  tenants?: TenantCensus[];
   /** Set when the probe reached the rig through a jump host (`amo`). */
   via?: string | null;
 }
