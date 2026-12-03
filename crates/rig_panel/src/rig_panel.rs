@@ -1,6 +1,7 @@
 //! Fork-owned "Rigs" dock panel + status-bar badge (plan 049 T3/T4): what
-//! every rig is doing, its managed jobs with a live log tail, and this rig's
-//! mail, read from the same agent-mail data as `agent-mail top`.
+//! every rig is doing, its managed jobs with a live log tail, this rig's
+//! mail, read from the same agent-mail data as `agent-mail top`, and the
+//! fleet boss's heartbeat, incidents and recent actions (issue 091).
 //!
 //! Registered only where agent-mail is set up (`~/.agent-mail/rigs.json`), so
 //! no stray icon shows elsewhere (the retired war room's lesson). Polls only
@@ -9,13 +10,17 @@
 
 use agent_mail::jobs::{JobAction, JobLine};
 use agent_mail::rig::{self, RigProbe};
+use agent_mail::watch::{
+    ActionKind, BossAction, BossBeat, BossStatus, Heartbeat, NextAction, TrackedIncident,
+    WaitReason, WorkSnapshot,
+};
 use agent_mail::{Envelope, MailboxSummary, Mailroom, Rigs};
 use gpui::{
     Action, App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Task, Window, actions, div, px,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui::{
@@ -43,6 +48,9 @@ const FLEET_TICKS: u32 = 5;
 const BADGE_EVERY: Duration = Duration::from_secs(60);
 const LOG_LINES: usize = 40;
 const MAIL_RECENT: usize = 20;
+/// Boss section: incidents and actions shown before the lists run on.
+const BOSS_INCIDENTS: usize = 12;
+const BOSS_ACTIONS: usize = 10;
 
 /// The mailroom, when agent-mail is set up on this machine.
 fn installed() -> Option<Arc<Mailroom>> {
@@ -81,11 +89,19 @@ pub fn init(cx: &mut App) {
 
 type Fleet = Vec<(String, Result<RigProbe, String>)>;
 
-/// Fetches every rig plus this rig's mail, off the UI thread.
-async fn fetch(
-    mailroom: Arc<Mailroom>,
-    cx: &gpui::AsyncApp,
-) -> (Result<Fleet, String>, Option<Rigs>, MailboxSummary) {
+/// Everything one fleet refresh brings back, all of it read off the UI thread.
+struct Snapshot {
+    fleet: Result<Fleet, String>,
+    rigs: Option<Rigs>,
+    mail: MailboxSummary,
+    /// The watchdog's state on this rig; its heartbeat reads `NeverRan` where
+    /// no tick ever completed here.
+    boss: BossStatus,
+}
+
+/// Fetches every rig plus this rig's mail and watchdog state, off the UI
+/// thread.
+async fn fetch(mailroom: Arc<Mailroom>, cx: &gpui::AsyncApp) -> Snapshot {
     cx.background_spawn(async move {
         let fleet = rig::status(&mailroom, &[])
             .map(|results| {
@@ -95,11 +111,12 @@ async fn fetch(
                     .collect()
             })
             .map_err(|error| format!("{error:#}"));
-        (
+        Snapshot {
             fleet,
-            mailroom.rigs().ok(),
-            mailroom.mailbox_summary(MAIL_RECENT),
-        )
+            rigs: mailroom.rigs().ok(),
+            mail: mailroom.mailbox_summary(MAIL_RECENT),
+            boss: mailroom.boss_status(),
+        }
     })
     .await
 }
@@ -121,6 +138,9 @@ pub struct RigPanel {
     confirm_cancel: bool,
     hovered_job: Option<(String, String)>,
     mail_open: bool,
+    /// The Boss section's data from the last fleet refresh.
+    boss: Option<BossStatus>,
+    boss_open: bool,
     poll: Option<Task<()>>,
 }
 
@@ -144,6 +164,8 @@ impl RigPanel {
             confirm_cancel: false,
             hovered_job: None,
             mail_open: true,
+            boss: None,
+            boss_open: true,
             poll: None,
         }
     }
@@ -157,7 +179,13 @@ impl RigPanel {
             let mut tick: u32 = 0;
             loop {
                 if tick.is_multiple_of(FLEET_TICKS) {
-                    let (fleet, rigs, mail) = fetch(mailroom.clone(), cx).await;
+                    let snapshot = fetch(mailroom.clone(), cx).await;
+                    let Snapshot {
+                        fleet,
+                        rigs,
+                        mail,
+                        boss,
+                    } = snapshot;
                     let applied = this.update(cx, |panel, cx| {
                         match fleet {
                             Ok(fleet) => {
@@ -168,6 +196,7 @@ impl RigPanel {
                         }
                         panel.rigs = rigs.or(panel.rigs.take());
                         panel.mail = mail;
+                        panel.boss = Some(boss);
                         panel.fleet_at = Some(Instant::now());
                         cx.notify();
                     });
@@ -540,7 +569,10 @@ impl RigPanel {
             ));
             // Real time used vs the proposal: past the estimate on a running
             // job is the boss's earliest signal to re-tier or cancel it.
-            if running && job.minutes.is_some_and(|minutes| minutes.saturating_mul(60) > est_secs as i64)
+            if running
+                && job
+                    .minutes
+                    .is_some_and(|minutes| minutes.saturating_mul(60) > est_secs as i64)
             {
                 meta.push(("over est".to_string(), Color::Warning));
             }
@@ -838,6 +870,118 @@ impl RigPanel {
         section.into_any_element()
     }
 
+    /// The Boss section (issue 091): is the fleet boss alive, what is it
+    /// tracking, what did it do, and what queue it last judged. Its own
+    /// watchdog's state file when this rig runs the lane; the designated
+    /// rig's probe beat otherwise, so a remote boss is never mistaken for an
+    /// empty one.
+    fn render_boss(&self, cx: &mut Context<Self>) -> AnyElement {
+        let home = boss_home(self.rigs.as_ref(), &self.fleet);
+        let (state, state_color) = boss_headline(&home, self.boss.as_ref());
+        let alerts = boss_alerts(&home, self.boss.as_ref(), self.rigs.as_ref(), &self.fleet);
+        let open = self.boss_open;
+        let mut section = v_flex()
+            .w_full()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .id("boss-header")
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.boss_open = !panel.boss_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(match open {
+                            true => IconName::ChevronDown,
+                            false => IconName::ChevronRight,
+                        })
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        Icon::new(IconName::Robot)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new("Boss").size(LabelSize::Small))
+                    .child(Label::new(state).size(LabelSize::XSmall).color(state_color))
+                    .child(
+                        Label::new(boss_where(&home, self.boss.as_ref(), self.rigs.as_ref()))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(div().flex_1())
+                    // Folded, the worst alert still shows as an icon.
+                    .when(!open, |row| {
+                        row.when_some(alerts.first(), |row, alert| {
+                            row.child(boss_alert_icon(alert.1))
+                        })
+                    }),
+            );
+        if !open {
+            return section.into_any_element();
+        }
+        section = section.children(
+            alerts
+                .iter()
+                .map(|(text, color)| boss_alert_row(text, *color)),
+        );
+        match &home {
+            BossHome::Local => match self.boss.as_ref() {
+                Some(boss) => {
+                    section = section.child(facts_row_text(&boss_facts(boss), cx));
+                    if let Some(snapshot) = &boss.snapshot {
+                        section = section.child(open_work_row(snapshot, cx));
+                    }
+                    section = section.child(boss_group_header("tracking"));
+                    if boss.incidents.is_empty() {
+                        section =
+                            section.child(boss_placeholder("nothing tracked as of the last tick"));
+                    }
+                    for incident in boss.incidents.iter().take(BOSS_INCIDENTS) {
+                        section = section.child(incident_row(incident, cx));
+                    }
+                    let hidden = boss.incidents.len().saturating_sub(BOSS_INCIDENTS);
+                    if hidden > 0 {
+                        section =
+                            section.child(boss_placeholder(&format!("+{hidden} more incident(s)")));
+                    }
+                    section = section.child(boss_group_header("recent actions"));
+                    if boss.actions.is_empty() {
+                        section = section.child(boss_placeholder(
+                            "none recorded yet: wakes, escalations and moves list here",
+                        ));
+                    }
+                    for action in boss.actions.iter().take(BOSS_ACTIONS) {
+                        section = section.child(action_row(action, cx));
+                    }
+                }
+                None => section = section.child(boss_placeholder("loading…")),
+            },
+            BossHome::Remote { rig, beat } => match beat {
+                Some(beat) => {
+                    section = section.child(facts_row_text(&beat_facts(beat), cx));
+                    section = section.child(boss_placeholder(&format!(
+                        "incidents and actions are kept on {rig}: open the panel there"
+                    )));
+                }
+                None => {
+                    section = section.child(boss_placeholder(&format!(
+                        "no boss beat in {rig}'s probe (offline, or an older agent-mail)"
+                    )))
+                }
+            },
+        }
+        section.into_any_element()
+    }
+
     /// One mail message row: click to open/close the body (read-only).
     fn message_row(
         &self,
@@ -934,6 +1078,7 @@ impl Render for RigPanel {
                 ),
             );
         }
+        body = body.child(self.render_boss(cx));
         for (name, outcome) in &fleet {
             body = body.child(self.render_rig(name, outcome, cx));
         }
@@ -1015,8 +1160,8 @@ impl RigBadge {
     fn new(mailroom: Arc<Mailroom>, cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let (fleet, _, _) = fetch(mailroom.clone(), cx).await;
-                let text = fleet.ok().map(|fleet| badge_text(&fleet));
+                let snapshot = fetch(mailroom.clone(), cx).await;
+                let text = snapshot.fleet.ok().map(|fleet| badge_text(&fleet));
                 if this
                     .update(cx, |badge, cx| {
                         badge.text = text;
@@ -1346,6 +1491,454 @@ fn short_path(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+/// Where the boss lane lives from this panel's point of view (issue 091).
+#[derive(Debug, Clone, PartialEq)]
+enum BossHome {
+    /// This rig is the designated orchestrator, or none is designated: the
+    /// local watchdog state file is the truth.
+    Local,
+    /// Another rig is designated. Its probe beat stands in for the state file
+    /// only that rig can read; `None` when it is offline or runs an
+    /// agent-mail too old to report one.
+    Remote { rig: String, beat: Option<BossBeat> },
+}
+
+fn boss_home(rigs: Option<&Rigs>, fleet: &Fleet) -> BossHome {
+    let Some(rigs) = rigs else {
+        return BossHome::Local;
+    };
+    match rigs.orchestrator.as_deref() {
+        Some(orchestrator) if orchestrator != rigs.self_rig => BossHome::Remote {
+            rig: orchestrator.to_string(),
+            beat: fleet
+                .iter()
+                .find(|(name, _)| name == orchestrator)
+                .and_then(|(_, outcome)| outcome.as_ref().ok())
+                .and_then(|probe| probe.boss.clone()),
+        },
+        _ => BossHome::Local,
+    }
+}
+
+/// The header pill: `ALIVE · 3m ago`, `STALE · last tick 47m ago`, `NEVER RAN`,
+/// `OFF`, or `UNVERIFIED` when the designated rig's beat never arrived.
+fn boss_headline(home: &BossHome, status: Option<&BossStatus>) -> (String, Color) {
+    let beat = match home {
+        BossHome::Local => {
+            return match status {
+                Some(status) if !status.enabled => ("OFF".into(), Color::Muted),
+                Some(status) => heartbeat_label(&status.heartbeat),
+                None => ("loading…".into(), Color::Muted),
+            };
+        }
+        BossHome::Remote { beat, .. } => beat.as_ref(),
+    };
+    match beat {
+        Some(beat) if !beat.enabled => ("OFF".into(), Color::Muted),
+        Some(beat) => heartbeat_label(&beat.heartbeat),
+        None => ("UNVERIFIED".into(), Color::Error),
+    }
+}
+
+fn heartbeat_label(heartbeat: &Heartbeat) -> (String, Color) {
+    match *heartbeat {
+        Heartbeat::Alive { age_min } => (
+            format!("ALIVE · tick {} ago", format_elapsed_minutes(age_min)),
+            Color::Success,
+        ),
+        Heartbeat::Stale { age_min } => (
+            format!("STALE · last tick {} ago", format_elapsed_minutes(age_min)),
+            Color::Error,
+        ),
+        Heartbeat::NeverRan => ("NEVER RAN".into(), Color::Error),
+    }
+}
+
+/// `on amo · every 10 min · 512 ticks`: whose lane it is and how it is set up.
+fn boss_where(home: &BossHome, status: Option<&BossStatus>, rigs: Option<&Rigs>) -> String {
+    let cadence = |rig: &str, interval_minutes: u64, ticks: u64| {
+        format!("lane on {rig} · every {interval_minutes} min · {ticks} ticks")
+    };
+    match home {
+        BossHome::Local => {
+            let self_rig = rigs
+                .map(|rigs| rigs.self_rig.as_str())
+                .unwrap_or("this rig");
+            match status {
+                Some(status) => cadence(self_rig, status.interval_minutes, status.ticks),
+                None => format!("lane on {self_rig}"),
+            }
+        }
+        BossHome::Remote { rig, beat } => match beat {
+            Some(beat) => cadence(rig, beat.interval_minutes, beat.ticks),
+            None => format!("lane on {rig}"),
+        },
+    }
+}
+
+/// Other rigs that tick with the boss lane on: `boss` defaults to on, so any
+/// rig running `rig watch` runs the lane, and two of them double-fire.
+fn double_runners(rigs: Option<&Rigs>, fleet: &Fleet, home: &BossHome) -> Vec<String> {
+    let own = match home {
+        BossHome::Local => rigs.map(|rigs| rigs.self_rig.as_str()),
+        BossHome::Remote { rig, .. } => Some(rig.as_str()),
+    };
+    let mut runners: Vec<String> = fleet
+        .iter()
+        .filter(|(name, _)| Some(name.as_str()) != own)
+        .filter_map(|(name, outcome)| {
+            let boss = outcome.as_ref().ok()?.boss.as_ref()?;
+            (boss.enabled && matches!(boss.heartbeat, Heartbeat::Alive { .. }))
+                .then(|| name.clone())
+        })
+        .collect();
+    runners.sort();
+    runners
+}
+
+/// Full-width rows under the header: everything that makes the boss unverified
+/// or misbehaving. Empty when exactly one lane ticks and it is fresh.
+fn boss_alerts(
+    home: &BossHome,
+    status: Option<&BossStatus>,
+    rigs: Option<&Rigs>,
+    fleet: &Fleet,
+) -> Vec<(String, Color)> {
+    let mut alerts = Vec::new();
+    let stopped = |rig: &str, heartbeat: &Heartbeat| match heartbeat {
+        Heartbeat::Stale { .. } => Some((
+            format!(
+                "the watchdog on {rig} stopped ({heartbeat}) — re-fires, escalations and moves \
+                 are not happening; check `launchctl list | grep dev.agent-mail.watch` there"
+            ),
+            Color::Error,
+        )),
+        Heartbeat::NeverRan => Some((
+            format!(
+                "the watchdog on {rig} has never ticked — is its launchd job loaded? \
+                 (`agent-mail rig watch --install`)"
+            ),
+            Color::Error,
+        )),
+        Heartbeat::Alive { .. } => None,
+    };
+    match home {
+        BossHome::Local => {
+            if let Some(status) = status
+                && status.enabled
+                && let Some(alert) = stopped("this rig", &status.heartbeat)
+            {
+                alerts.push(alert);
+            }
+        }
+        BossHome::Remote { rig, beat } => match beat {
+            Some(beat) if beat.enabled => alerts.extend(stopped(rig, &beat.heartbeat)),
+            Some(_) => {}
+            None => alerts.push((
+                format!(
+                    "the boss lane on {rig} cannot be verified from here: no beat in its probe \
+                     (offline, or an agent-mail too old to report one)"
+                ),
+                Color::Error,
+            )),
+        },
+    }
+    for rig in double_runners(rigs, fleet, home) {
+        alerts.push((
+            format!("{rig} also runs the boss lane — two bosses double-fire the fleet"),
+            Color::Warning,
+        ));
+    }
+    alerts
+}
+
+/// `43 open items in 5 repos`, pluralized on both nouns.
+fn queue_fact(open_work: &BTreeMap<String, usize>) -> String {
+    let total: usize = open_work.values().sum();
+    format!(
+        "{total} open item{} in {} repo{}",
+        if total == 1 { "" } else { "s" },
+        open_work.len(),
+        if open_work.len() == 1 { "" } else { "s" }
+    )
+}
+
+/// The local lane's numbers: when it last ticked, and the queue it judged
+/// there. `None` per fact when the state file has no answer.
+fn boss_facts(status: &BossStatus) -> Vec<String> {
+    let mut facts = Vec::new();
+    if !status.last_tick.is_empty() {
+        facts.push(format!("judged at {}", clock_of(&status.last_tick)));
+    }
+    match &status.snapshot {
+        Some(snapshot) => {
+            facts.push(queue_fact(&snapshot.open_work));
+            facts.push(format!(
+                "{} stale inbox{} · {} msg{}",
+                snapshot.stale_mail_inboxes,
+                if snapshot.stale_mail_inboxes == 1 {
+                    ""
+                } else {
+                    "es"
+                },
+                snapshot.stale_mail_messages,
+                if snapshot.stale_mail_messages == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+            facts.push(format!(
+                "{} thread end{}",
+                snapshot.thread_ends,
+                if snapshot.thread_ends == 1 { "" } else { "s" }
+            ));
+        }
+        None => facts.push("queue not judged yet".into()),
+    }
+    facts
+}
+
+/// A remote lane's numbers, from its probe beat.
+fn beat_facts(beat: &BossBeat) -> Vec<String> {
+    let mut facts = vec![beat.heartbeat.to_string()];
+    match &beat.snapshot {
+        Some(snapshot) => {
+            facts.push(queue_fact(&snapshot.open_work));
+            facts.push(format!(
+                "{} stale inbox{}",
+                snapshot.stale_mail_inboxes,
+                if snapshot.stale_mail_inboxes == 1 {
+                    ""
+                } else {
+                    "es"
+                }
+            ));
+        }
+        None => facts.push("queue not judged yet".into()),
+    }
+    facts
+}
+
+/// The queue as the boss last judged it: total in the title, the largest repos
+/// inline, every repo in the tooltip.
+fn open_work_row(snapshot: &WorkSnapshot, cx: &App) -> AnyElement {
+    let mut repos: Vec<(&String, &usize)> = snapshot.open_work.iter().collect();
+    repos.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let total = snapshot.open_work_total();
+    let inline: Vec<(String, Color)> = repos
+        .iter()
+        .take(4)
+        .map(|(repo, count)| (format!("{repo} {count}"), Color::Muted))
+        .collect();
+    let tooltip = repos
+        .iter()
+        .map(|(repo, count)| format!("{repo}: {count}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Row::new(
+        SharedString::from("boss-open-work"),
+        IconName::ListTodo,
+        format!("{total} open item{}", if total == 1 { "" } else { "s" }),
+    )
+    .icon_color(Color::Muted)
+    .meta(inline)
+    .tooltip(Some(if tooltip.is_empty() {
+        "no actionable item in any tracked repo".into()
+    } else {
+        tooltip
+    }))
+    .render(cx)
+    .into_any_element()
+}
+
+/// `wake in 35m`, `escalate next tick`, `wait · evidence 4/6`, or
+/// `wait · capped (escalated)`: what the boss will do about an incident, and
+/// when. Previewed on the rig that ticks; it assumes the incident is still
+/// there with an unchanged work set.
+fn next_action_label(next: &NextAction) -> (String, Color) {
+    match *next {
+        NextAction::Wake { in_min } => (
+            match in_min {
+                0 => "wake next tick".into(),
+                minutes => format!("wake in {}", format_elapsed_minutes(minutes)),
+            },
+            Color::Accent,
+        ),
+        NextAction::Escalate { in_min } => (
+            match in_min {
+                0 => "escalate next tick".into(),
+                minutes => format!("escalate in {}", format_elapsed_minutes(minutes)),
+            },
+            Color::Warning,
+        ),
+        NextAction::Wait { reason } => (
+            match reason {
+                WaitReason::BuildingEvidence { ticks, needed } => {
+                    format!("wait · evidence {ticks}/{needed}")
+                }
+                WaitReason::Capped => "wait · capped (escalated)".into(),
+            },
+            Color::Muted,
+        ),
+    }
+}
+
+fn kind_icon(kind: ActionKind) -> IconName {
+    match kind {
+        ActionKind::Sync => IconName::RotateCw,
+        ActionKind::BranchCheck => IconName::GitBranch,
+        ActionKind::Move => IconName::ArrowRightLeft,
+        ActionKind::Digest => IconName::Sparkle,
+        ActionKind::Wake => IconName::Bell,
+        ActionKind::Escalate => IconName::UserArrowUp,
+    }
+}
+
+fn incident_row(incident: &TrackedIncident, cx: &App) -> AnyElement {
+    let (next, next_color) = next_action_label(&incident.next);
+    let icon = match incident.next {
+        NextAction::Wake { .. } => IconName::Bell,
+        NextAction::Escalate { .. } => IconName::UserArrowUp,
+        NextAction::Wait { .. } => IconName::Clock,
+    };
+    let mut meta = vec![(
+        format!("since {}", clock_of(&incident.first_seen)),
+        Color::Muted,
+    )];
+    if let Some(items) = incident.open_work_items {
+        meta.push((
+            format!("{items} item{}", if items == 1 { "" } else { "s" }),
+            Color::Muted,
+        ));
+    }
+    meta.push((
+        format!("ticks {} · rounds {}", incident.ticks, incident.rounds),
+        Color::Muted,
+    ));
+    meta.push((next, next_color));
+    Row::new(
+        SharedString::from(format!("boss-incident-{}", incident.fingerprint)),
+        icon,
+        agent_mail::watch::short_fingerprint(&incident.fingerprint),
+    )
+    .icon_color(next_color)
+    .meta(meta)
+    .tooltip(Some(incident.detail.clone()))
+    .render(cx)
+    .into_any_element()
+}
+
+fn action_row(action: &BossAction, cx: &App) -> AnyElement {
+    let at = clock_of(&agent_mail::watch::local_clock(action.at_ms)).to_string();
+    let color = match action.kind {
+        ActionKind::Escalate => Color::Warning,
+        ActionKind::Wake => Color::Accent,
+        _ => Color::Muted,
+    };
+    let names = action.incident_names();
+    let mut meta = vec![(at, Color::Muted)];
+    for name in names.iter().take(3) {
+        meta.push((name.clone(), Color::Muted));
+    }
+    if names.len() > 3 {
+        meta.push((format!("+{} more", names.len() - 3), Color::Muted));
+    }
+    Row::new(
+        SharedString::from(format!("boss-action-{}-{}", action.at_ms, action.target)),
+        kind_icon(action.kind),
+        action.title(),
+    )
+    .icon_color(color)
+    .title_color(match action.kind {
+        ActionKind::Escalate => Color::Warning,
+        ActionKind::Wake => Color::Accent,
+        _ => Color::Default,
+    })
+    .meta(meta)
+    .render(cx)
+    .into_any_element()
+}
+
+fn boss_placeholder(text: &str) -> AnyElement {
+    h_flex()
+        .pl_6()
+        .pr_2()
+        .py_1()
+        .gap_1p5()
+        .child(
+            Icon::new(IconName::Circle)
+                .size(IconSize::Small)
+                .color(Color::Placeholder),
+        )
+        .child(
+            Label::new(text.to_string())
+                .size(LabelSize::Small)
+                .color(Color::Placeholder),
+        )
+        .into_any_element()
+}
+
+fn boss_alert_row(text: &str, color: Color) -> AnyElement {
+    h_flex()
+        .pl_6()
+        .pr_2()
+        .py_0p5()
+        .gap_1p5()
+        .child(
+            Icon::new(IconName::Warning)
+                .size(IconSize::XSmall)
+                .color(color),
+        )
+        .child(
+            Label::new(text.to_string())
+                .size(LabelSize::XSmall)
+                .color(color),
+        )
+        .into_any_element()
+}
+
+/// A list caption inside the Boss section (`tracking`, `recent actions`).
+fn boss_group_header(title: &str) -> AnyElement {
+    h_flex()
+        .pl_6()
+        .pr_2()
+        .pt_1()
+        .pb_0p5()
+        .child(
+            Label::new(title.to_string())
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        )
+        .into_any_element()
+}
+
+fn boss_alert_icon(color: Color) -> AnyElement {
+    Icon::new(IconName::Warning)
+        .size(IconSize::XSmall)
+        .color(color)
+        .into_any_element()
+}
+
+fn facts_row_text(pieces: &[String], cx: &App) -> AnyElement {
+    let pieces = pieces
+        .iter()
+        .map(|piece| (piece.clone(), Color::Muted))
+        .collect();
+    h_flex()
+        .pl_6()
+        .pr_2()
+        .py_0p5()
+        .min_w_0()
+        .children(meta_elements(pieces, None, cx))
+        .into_any_element()
+}
+
+/// `19:12` from an RFC 3339 timestamp, the way the Mail rows show `sent_at`.
+fn clock_of(timestamp: &str) -> &str {
+    timestamp.get(11..16).unwrap_or("?")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1399,5 +1992,438 @@ mod tests {
     fn ids_and_paths_are_shortened() {
         assert_eq!(short_id("01a19485-eeff-702f-8abd-fab50e6ffdbe"), "0e6ffdbe");
         assert_eq!(short_path("/Users/kat/git/riir-ai"), "riir-ai");
+    }
+
+    // ── Issue 091: the Boss section's model ──────────────────────────
+
+    fn rigs(json: &str) -> Rigs {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const ORCHESTRATOR_HERE: &str =
+        r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]}}}"#;
+    const ORCHESTRATOR_ELSEWHERE: &str =
+        r#"{"self":"bmo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]}}}"#;
+
+    /// A probe carrying a boss beat.
+    fn beat_probe(rig: &str, boss: Option<&BossBeat>) -> (String, Result<RigProbe, String>) {
+        let mut probe = probe(&format!(
+            r#"{{"rig":"{rig}","os":"macos","at":"","cores":8,"quiet":true}}"#
+        ));
+        probe.boss = boss.cloned();
+        (rig.to_string(), Ok(probe))
+    }
+
+    fn beat(enabled: bool, heartbeat: Heartbeat) -> BossBeat {
+        BossBeat {
+            enabled,
+            interval_minutes: 10,
+            heartbeat,
+            ticks: 512,
+            snapshot: None,
+        }
+    }
+
+    fn status(heartbeat: Heartbeat) -> BossStatus {
+        BossStatus {
+            enabled: true,
+            interval_minutes: 10,
+            heartbeat,
+            last_tick: "2026-12-03T19:12:00.123456+07:00".into(),
+            ticks: 512,
+            incidents: Vec::new(),
+            actions: Vec::new(),
+            snapshot: None,
+        }
+    }
+
+    #[test]
+    fn boss_home_follows_the_designated_orchestrator() {
+        let fleet: Fleet = vec![beat_probe(
+            "amo",
+            Some(&beat(true, Heartbeat::Alive { age_min: 3 })),
+        )];
+        assert_eq!(
+            boss_home(Some(&rigs(ORCHESTRATOR_HERE)), &fleet),
+            BossHome::Local,
+            "the orchestrator's own panel reads its state file"
+        );
+        assert_eq!(boss_home(None, &fleet), BossHome::Local);
+        assert_eq!(
+            boss_home(
+                Some(&rigs(
+                    r#"{"self":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]}}}"#
+                )),
+                &fleet
+            ),
+            BossHome::Local,
+            "no designated orchestrator: this rig is all the panel can vouch for"
+        );
+        assert_eq!(
+            boss_home(Some(&rigs(ORCHESTRATOR_ELSEWHERE)), &fleet),
+            BossHome::Remote {
+                rig: "amo".into(),
+                beat: Some(beat(true, Heartbeat::Alive { age_min: 3 })),
+            },
+            "a peer renders the designated rig's probe beat"
+        );
+        assert_eq!(
+            boss_home(Some(&rigs(ORCHESTRATOR_ELSEWHERE)), &Vec::new()),
+            BossHome::Remote {
+                rig: "amo".into(),
+                beat: None,
+            },
+            "designated but offline: no beat, which is not the same as off"
+        );
+    }
+
+    #[test]
+    fn boss_headline_names_the_state_and_colors_it_by_urgency() {
+        assert_eq!(
+            boss_headline(&BossHome::Local, None),
+            ("loading…".to_string(), Color::Muted)
+        );
+        let alive = heartbeat_label(&Heartbeat::Alive { age_min: 3 });
+        assert_eq!(alive, ("ALIVE · tick 3m ago".to_string(), Color::Success));
+        assert_eq!(
+            heartbeat_label(&Heartbeat::Alive { age_min: 95 }),
+            ("ALIVE · tick 1h35m ago".to_string(), Color::Success)
+        );
+        assert_eq!(
+            heartbeat_label(&Heartbeat::Stale { age_min: 47 }),
+            ("STALE · last tick 47m ago".to_string(), Color::Error)
+        );
+        assert_eq!(
+            heartbeat_label(&Heartbeat::NeverRan),
+            ("NEVER RAN".to_string(), Color::Error)
+        );
+
+        let mut off = status(Heartbeat::NeverRan);
+        off.enabled = false;
+        assert_eq!(
+            boss_headline(&BossHome::Local, Some(&off)),
+            ("OFF".to_string(), Color::Muted),
+            "a switched-off lane is not a dead one"
+        );
+        assert_eq!(
+            boss_headline(
+                &BossHome::Remote {
+                    rig: "amo".into(),
+                    beat: Some(beat(false, Heartbeat::NeverRan)),
+                },
+                None,
+            ),
+            ("OFF".to_string(), Color::Muted)
+        );
+        assert_eq!(
+            boss_headline(
+                &BossHome::Remote {
+                    rig: "amo".into(),
+                    beat: None,
+                },
+                Some(&status(Heartbeat::Alive { age_min: 1 })),
+            ),
+            ("UNVERIFIED".to_string(), Color::Error),
+            "a remote boss with no beat is unverified, never borrowed from the local state"
+        );
+    }
+
+    #[test]
+    fn boss_where_names_the_lane_s_rig_and_cadence() {
+        let here = rigs(ORCHESTRATOR_HERE);
+        let status = status(Heartbeat::Alive { age_min: 3 });
+        assert_eq!(
+            boss_where(&BossHome::Local, Some(&status), Some(&here)),
+            "lane on amo · every 10 min · 512 ticks"
+        );
+        assert_eq!(
+            boss_where(&BossHome::Local, None, Some(&here)),
+            "lane on amo",
+            "no state yet: whose lane it is is still known"
+        );
+        assert_eq!(
+            boss_where(
+                &BossHome::Remote {
+                    rig: "amo".into(),
+                    beat: Some(beat(true, Heartbeat::NeverRan)),
+                },
+                None,
+                None,
+            ),
+            "lane on amo · every 10 min · 512 ticks"
+        );
+        assert_eq!(
+            boss_where(
+                &BossHome::Remote {
+                    rig: "amo".into(),
+                    beat: None,
+                },
+                None,
+                None,
+            ),
+            "lane on amo"
+        );
+    }
+
+    #[test]
+    fn a_second_ticking_boss_is_named_as_a_double_runner() {
+        let here = rigs(ORCHESTRATOR_HERE);
+        let fleet: Fleet = vec![
+            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 3 }))),
+            beat_probe("bmo", Some(&beat(true, Heartbeat::Alive { age_min: 8 }))),
+        ];
+        assert_eq!(
+            double_runners(Some(&here), &fleet, &BossHome::Local),
+            vec!["bmo".to_string()],
+            "the home rig never reports itself"
+        );
+        let elsewhere = rigs(ORCHESTRATOR_ELSEWHERE);
+        assert_eq!(
+            double_runners(
+                Some(&elsewhere),
+                &fleet,
+                &BossHome::Remote {
+                    rig: "amo".into(),
+                    beat: None,
+                }
+            ),
+            vec!["bmo".to_string()],
+            "viewed from bmo, bmo itself is the double runner (amo is designated)"
+        );
+        let quiet: Fleet = vec![
+            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 1 }))),
+            beat_probe("bmo", Some(&beat(true, Heartbeat::Stale { age_min: 90 }))),
+            beat_probe("m3", Some(&beat(false, Heartbeat::Alive { age_min: 1 }))),
+            beat_probe("4090", None),
+            ("dark".to_string(), Err("offline".into())),
+        ];
+        assert!(
+            double_runners(Some(&here), &quiet, &BossHome::Local).is_empty(),
+            "stale, switched-off, unreported and offline rigs are not running the lane"
+        );
+    }
+
+    #[test]
+    fn boss_alerts_are_loud_for_a_stopped_or_unverified_boss_and_silent_when_verified() {
+        let here = rigs(ORCHESTRATOR_HERE);
+        let fleet: Fleet = vec![beat_probe(
+            "amo",
+            Some(&beat(true, Heartbeat::Alive { age_min: 3 })),
+        )];
+        assert!(
+            boss_alerts(
+                &BossHome::Local,
+                Some(&status(Heartbeat::Alive { age_min: 3 })),
+                Some(&here),
+                &fleet,
+            )
+            .is_empty(),
+            "one fresh lane: nothing to shout about"
+        );
+        let stale = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::Stale { age_min: 47 })),
+            Some(&here),
+            &fleet,
+        );
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].1, Color::Error);
+        assert!(
+            stale[0].0.contains("watchdog on this rig stopped"),
+            "{}",
+            stale[0].0
+        );
+        assert!(stale[0].0.contains("47 min ago"), "{}", stale[0].0);
+        let never = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::NeverRan)),
+            Some(&here),
+            &fleet,
+        );
+        assert_eq!(never.len(), 1);
+        assert!(never[0].0.contains("never ticked"), "{}", never[0].0);
+
+        let mut off = status(Heartbeat::NeverRan);
+        off.enabled = false;
+        assert!(
+            boss_alerts(&BossHome::Local, Some(&off), Some(&here), &fleet).is_empty(),
+            "a switched-off lane that never ran is the owner's choice, not a death"
+        );
+
+        let unverified = boss_alerts(
+            &BossHome::Remote {
+                rig: "amo".into(),
+                beat: None,
+            },
+            None,
+            Some(&rigs(ORCHESTRATOR_ELSEWHERE)),
+            &Vec::new(),
+        );
+        assert_eq!(unverified.len(), 1);
+        assert!(
+            unverified[0].0.contains("cannot be verified from here"),
+            "{}",
+            unverified[0].0
+        );
+        let remote_dead = boss_alerts(
+            &BossHome::Remote {
+                rig: "amo".into(),
+                beat: Some(beat(true, Heartbeat::Stale { age_min: 61 })),
+            },
+            None,
+            Some(&rigs(ORCHESTRATOR_ELSEWHERE)),
+            &Vec::new(),
+        );
+        assert_eq!(remote_dead.len(), 1);
+        assert!(
+            remote_dead[0].0.contains("watchdog on amo stopped"),
+            "{}",
+            remote_dead[0].0
+        );
+
+        let two: Fleet = vec![
+            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 3 }))),
+            beat_probe("bmo", Some(&beat(true, Heartbeat::Alive { age_min: 8 }))),
+        ];
+        let doubled = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::Alive { age_min: 3 })),
+            Some(&here),
+            &two,
+        );
+        assert_eq!(doubled.len(), 1);
+        assert_eq!(doubled[0].1, Color::Warning);
+        assert!(
+            doubled[0].0.starts_with("bmo also runs the boss lane"),
+            "{}",
+            doubled[0].0
+        );
+    }
+
+    #[test]
+    fn boss_facts_state_the_queue_the_boss_judged() {
+        let mut status = status(Heartbeat::Alive { age_min: 3 });
+        assert_eq!(
+            boss_facts(&status),
+            vec![
+                "judged at 19:12".to_string(),
+                "queue not judged yet".to_string()
+            ]
+        );
+        status.snapshot = Some(WorkSnapshot {
+            open_work: BTreeMap::from([
+                ("riir-train".to_string(), 177),
+                ("riir-infer".to_string(), 21),
+                ("riir-refine".to_string(), 19),
+                ("riir-auth".to_string(), 1),
+            ]),
+            stale_mail_inboxes: 2,
+            stale_mail_messages: 9,
+            thread_ends: 1,
+        });
+        assert_eq!(
+            boss_facts(&status),
+            vec![
+                "judged at 19:12".to_string(),
+                "218 open items in 4 repos".to_string(),
+                "2 stale inboxes · 9 msgs".to_string(),
+                "1 thread end".to_string(),
+            ]
+        );
+        let single = queue_fact(&BTreeMap::from([("katgpt-rs".to_string(), 1)]));
+        assert_eq!(single, "1 open item in 1 repo");
+        assert_eq!(queue_fact(&BTreeMap::new()), "0 open items in 0 repos");
+
+        let mut remote = beat(true, Heartbeat::Stale { age_min: 47 });
+        assert_eq!(
+            beat_facts(&remote),
+            vec![
+                "STALE: last tick 47 min ago".to_string(),
+                "queue not judged yet".to_string(),
+            ]
+        );
+        remote.snapshot = Some(WorkSnapshot {
+            open_work: BTreeMap::from([("riir-ai".to_string(), 12)]),
+            stale_mail_inboxes: 1,
+            stale_mail_messages: 3,
+            thread_ends: 0,
+        });
+        assert_eq!(
+            beat_facts(&remote),
+            vec![
+                "STALE: last tick 47 min ago".to_string(),
+                "12 open items in 1 repo".to_string(),
+                "1 stale inbox".to_string(),
+            ]
+        );
+        assert_eq!(clock_of("2026-12-03T19:12:00.123456+07:00"), "19:12");
+        assert_eq!(clock_of(""), "?");
+    }
+
+    #[test]
+    fn next_action_labels_say_wait_wake_or_escalate_and_when() {
+        assert_eq!(
+            next_action_label(&NextAction::Wake { in_min: 0 }),
+            ("wake next tick".to_string(), Color::Accent)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::Wake { in_min: 35 }),
+            ("wake in 35m".to_string(), Color::Accent)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::Escalate { in_min: 0 }),
+            ("escalate next tick".to_string(), Color::Warning)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::Escalate { in_min: 60 }),
+            ("escalate in 1h".to_string(), Color::Warning)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::Wait {
+                reason: WaitReason::BuildingEvidence {
+                    ticks: 4,
+                    needed: 6,
+                },
+            }),
+            ("wait · evidence 4/6".to_string(), Color::Muted)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::Wait {
+                reason: WaitReason::Capped,
+            }),
+            ("wait · capped (escalated)".to_string(), Color::Muted)
+        );
+        assert_eq!(kind_icon(ActionKind::Wake), IconName::Bell);
+        assert_eq!(kind_icon(ActionKind::Escalate), IconName::UserArrowUp);
+        assert_eq!(kind_icon(ActionKind::Move), IconName::ArrowRightLeft);
+        assert_eq!(kind_icon(ActionKind::Sync), IconName::RotateCw);
+        assert_eq!(kind_icon(ActionKind::BranchCheck), IconName::GitBranch);
+        assert_eq!(kind_icon(ActionKind::Digest), IconName::Sparkle);
+    }
+
+    #[test]
+    fn action_rows_carry_the_incidents_they_answered() {
+        let action = BossAction {
+            at_ms: 1_800_000_000_000,
+            kind: ActionKind::Wake,
+            target: "bmo".into(),
+            incidents: vec![
+                "boss:queue:riir-ai".into(),
+                "boss:unread-mail".into(),
+                "idle-rig:4090:01a23bce-3824-76d2-a5f7-98d961202c53".into(),
+                "drift".into(),
+            ],
+        };
+        assert_eq!(action.title(), "woke bmo");
+        assert_eq!(
+            action.incident_names(),
+            vec![
+                "boss:queue:riir-ai".to_string(),
+                "boss:unread-mail".to_string(),
+                "idle-rig:4090:61202c53".to_string(),
+                "drift".to_string(),
+            ]
+        );
+        assert!(!agent_mail::watch::local_clock(action.at_ms).is_empty());
     }
 }

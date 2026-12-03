@@ -12,7 +12,8 @@ use crate::rig::{self, RigProbe};
 use crate::{Address, Mailroom, validate_name};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -58,6 +59,8 @@ const BACKLOG_ITEMS: usize = 8;
 /// (plan 050): the orchestrator does not also nudge it.
 const AUTO_PROMPT_OWNS_FOR: Duration = Duration::from_secs(6 * 60 * 60);
 const BACKLOG_ITEM_CHARS: usize = 160;
+/// Actions kept in the state file for the boss section's recent-actions feed.
+const ACTIONS_KEPT: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchConfig {
@@ -93,6 +96,10 @@ pub struct WatchConfig {
     #[serde(default = "default_boss_exclude_inboxes")]
     pub boss_exclude_inboxes: Vec<String>,
 }
+
+/// A watchdog that has not ticked for this many intervals is down, not slow
+/// (the same three-interval rule `rig status` judges the orchestrator by).
+const STALE_TICK_INTERVALS: u64 = 3;
 
 fn default_true() -> bool {
     true
@@ -155,6 +162,41 @@ struct WatchState {
     /// When the watchdog last queued `rig branch-check` (issue 086 B).
     #[serde(default)]
     last_branch_check_ms: i64,
+    /// Full ticks ever run here. `last_tick_ms` alone cannot tell a watchdog
+    /// that never ran from one that died, nor show a loop stuck re-ticking.
+    #[serde(default)]
+    ticks: u64,
+    /// What the boss lane did on recent ticks, oldest first (issue 091). The
+    /// log line `rig watch --once` prints carries the same counts, but nothing
+    /// reads a launchd log back, so a wake nobody saw is a wake nobody can
+    /// account for.
+    #[serde(default)]
+    actions: VecDeque<BossAction>,
+    /// The open-work and stale-mail counts the boss judged at its last tick,
+    /// so "the queue is empty" is checkable against what it actually saw.
+    /// Empty until the boss lane's first tick on this rig.
+    #[serde(default)]
+    snapshot: Option<WorkSnapshot>,
+}
+
+/// The queue as the boss saw it at one tick (issue 091).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSnapshot {
+    /// Actionable items per repo, as [`crate::boss::actionable_issue_counts`]
+    /// counts them.
+    pub open_work: BTreeMap<String, usize>,
+    /// Inboxes holding mail past the grace with no live addressee, and the
+    /// messages waiting in them.
+    pub stale_mail_inboxes: usize,
+    pub stale_mail_messages: usize,
+    /// Thread ends inside the false-stop window.
+    pub thread_ends: usize,
+}
+
+impl WorkSnapshot {
+    pub fn open_work_total(&self) -> usize {
+        self.open_work.values().sum()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -166,6 +208,93 @@ struct IncidentState {
     detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reset_key: Option<String>,
+    /// The incident's `min_ticks` as last detected. Persisted so the next
+    /// gated action can be previewed from the state file alone; `0` on a file
+    /// written before it was kept.
+    #[serde(default)]
+    min_ticks: u32,
+}
+
+/// One thing the boss lane did, for the recent-actions feed (issue 091).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BossAction {
+    /// Unix millis.
+    pub at_ms: i64,
+    pub kind: ActionKind,
+    /// What it acted on: the rig woken, moved to or synced, `owner` for an
+    /// escalation, `orchestrator` for a digest.
+    pub target: String,
+    /// Fingerprints of the incidents it answered.
+    pub incidents: Vec<String>,
+}
+
+impl BossAction {
+    /// `woke bmo`, `moved to 4090`, `escalated to owner`: the feed row's title.
+    pub fn title(&self) -> String {
+        format!("{}{}", self.kind.label(), self.target)
+    }
+
+    /// The incident fingerprints, each shortened by [`short_fingerprint`].
+    pub fn incident_names(&self) -> Vec<String> {
+        self.incidents
+            .iter()
+            .map(|fingerprint| short_fingerprint(fingerprint))
+            .collect()
+    }
+}
+
+/// The kinds of thing the boss lane does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionKind {
+    /// Queued a `rig sync` job (issue 086).
+    Sync,
+    /// Queued a `rig branch-check` job (issue 086 B).
+    BranchCheck,
+    /// Re-homed a queued job to an idle rig (issue 085).
+    Move,
+    /// Mailed the LLM orchestrator a digest.
+    Digest,
+    /// Woke a free agent with the housekeeping contract (plan 056).
+    Wake,
+    /// Escalated to the owner.
+    Escalate,
+}
+
+impl ActionKind {
+    /// The row title's verb, ending in the preposition its target needs.
+    pub fn label(self) -> &'static str {
+        match self {
+            ActionKind::Sync => "queued rig sync on ",
+            ActionKind::BranchCheck => "queued branch-check on ",
+            ActionKind::Move => "moved job to ",
+            ActionKind::Digest => "sent digest to ",
+            ActionKind::Wake => "woke ",
+            ActionKind::Escalate => "escalated to ",
+        }
+    }
+}
+
+/// An incident fingerprint with its long tail shortened: the last
+/// colon-separated segment keeps its last 8 characters when longer than 24
+/// (a job id, a session id), so `idle-rig:4090:01a23bce-3824-…-98d961202c53`
+/// reads `idle-rig:4090:61202c53`. Everything else is returned as is.
+/// Splits on segment boundaries only, so it never lands inside a character.
+pub fn short_fingerprint(fingerprint: &str) -> String {
+    match fingerprint.rsplit_once(':') {
+        Some((head, tail)) if tail.chars().count() > 24 => {
+            let kept: String = tail
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{head}:{kept}")
+        }
+        _ => fingerprint.to_string(),
+    }
 }
 
 /// One thing the orchestrator should look at.
@@ -415,9 +544,218 @@ impl Mailroom {
 
     /// When the watchdog last ran a full tick here (shown by `rig status`).
     pub fn watch_last_tick(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        let state: WatchState =
-            serde_json::from_slice(&fs::read(self.watch_dir().join("state.json")).ok()?).ok()?;
+        let state: WatchState = self.read_watch_state()?;
         chrono::DateTime::from_timestamp_millis(state.last_tick_ms)
+    }
+
+    fn read_watch_state(&self) -> Option<WatchState> {
+        serde_json::from_slice(&fs::read(self.watch_dir().join("state.json")).ok()?).ok()
+    }
+
+    /// What the boss lane is doing on this rig, for the rig panel's Boss
+    /// section (issue 091): the watchdog's heartbeat, the incidents it tracks
+    /// with the action each is gated on, what it did recently, and the queue
+    /// it last judged. Read from `watch/state.json`; never ticks.
+    pub fn boss_status(&self) -> BossStatus {
+        let config = self.watch_config();
+        let now = chrono::Utc::now();
+        boss_status(&config, self.read_watch_state().as_ref(), now)
+    }
+}
+
+/// Whether the watchdog loop on a rig is ticking (issue 091).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Heartbeat {
+    /// No tick ever completed here: nothing vouches that the loop is installed.
+    NeverRan,
+    Alive {
+        age_min: i64,
+    },
+    /// Past [`STALE_TICK_INTERVALS`] intervals without a tick: the loop
+    /// stopped, and with it every re-fire the fleet counts on.
+    Stale {
+        age_min: i64,
+    },
+}
+
+impl fmt::Display for Heartbeat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Heartbeat::NeverRan => write!(f, "no watchdog tick has ever run here"),
+            Heartbeat::Alive { age_min } => write!(f, "last tick {age_min} min ago"),
+            Heartbeat::Stale { age_min } => {
+                write!(f, "STALE: last tick {age_min} min ago")
+            }
+        }
+    }
+}
+
+/// Why a tracked incident is not acted on yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitReason {
+    /// The condition must persist `needed` ticks; `ticks` have.
+    BuildingEvidence { ticks: u32, needed: u32 },
+    /// It fired its rounds and escalated: silent until it clears or its work
+    /// set changes.
+    Capped,
+}
+
+/// What the next tick would do for a tracked incident, previewed from the
+/// state file: `in_min` is how long the cooldown still holds it (`0` = the
+/// next tick), assuming it is detected again with an unchanged work set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextAction {
+    Wait { reason: WaitReason },
+    Wake { in_min: i64 },
+    Escalate { in_min: i64 },
+}
+
+/// One tracked incident as the state file records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedIncident {
+    pub fingerprint: String,
+    pub detail: String,
+    /// Unix millis.
+    pub first_seen_ms: i64,
+    /// Local RFC 3339.
+    pub first_seen: String,
+    pub ticks: u32,
+    pub rounds: u32,
+    /// Items in the work set, for incidents keyed on one (`boss:queue:<repo>`).
+    pub open_work_items: Option<usize>,
+    pub next: NextAction,
+}
+
+/// The boss lane on one rig, read from its `watch/state.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BossStatus {
+    /// The boss rules are on in this rig's `watch.json`.
+    pub enabled: bool,
+    pub interval_minutes: u64,
+    pub heartbeat: Heartbeat,
+    /// Local RFC 3339, empty until the first tick.
+    pub last_tick: String,
+    /// Full ticks ever run here.
+    pub ticks: u64,
+    /// Boss-lane incidents first, then the rest, each group oldest first.
+    pub incidents: Vec<TrackedIncident>,
+    /// Newest first, bounded.
+    pub actions: Vec<BossAction>,
+    /// The queue the boss judged at its last tick; `None` until the boss lane
+    /// has run here once.
+    pub snapshot: Option<WorkSnapshot>,
+}
+
+/// A unix-millisecond timestamp as a local RFC 3339 string (what the rig
+/// panel slices its `19:12` from); empty when the timestamp is out of range.
+pub fn local_clock(at_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms)
+        .map(|at| at.with_timezone(&chrono::Local).to_rfc3339())
+        .unwrap_or_default()
+}
+
+/// [`Mailroom::boss_status`] without the file read, so the staleness and
+/// gating rules are testable without a mailroom. `state` is `None` when no
+/// state file is readable, which reads the same as a watchdog that never ran.
+fn boss_status(
+    config: &WatchConfig,
+    state: Option<&WatchState>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> BossStatus {
+    let now_ms = now.timestamp_millis();
+    let cooldown_ms = i64::try_from(config.cooldown_minutes)
+        .unwrap_or(30)
+        .saturating_mul(60_000);
+    let state = state.filter(|state| state.last_tick_ms > 0);
+    let heartbeat = match state {
+        None => Heartbeat::NeverRan,
+        Some(state) => {
+            let age_min = (now_ms - state.last_tick_ms).div_euclid(60_000);
+            let stale_after_min = config.interval_minutes.saturating_mul(STALE_TICK_INTERVALS);
+            match age_min > i64::try_from(stale_after_min).unwrap_or(i64::MAX) {
+                true => Heartbeat::Stale { age_min },
+                false => Heartbeat::Alive { age_min },
+            }
+        }
+    };
+    let mut incidents: Vec<TrackedIncident> = Vec::new();
+    let mut actions: Vec<BossAction> = Vec::new();
+    let (mut last_tick, mut ticks, mut snapshot) = (String::new(), 0, None);
+    if let Some(state) = state {
+        last_tick = local_clock(state.last_tick_ms);
+        ticks = state.ticks;
+        snapshot = state.snapshot.clone();
+        actions = state.actions.iter().rev().cloned().collect();
+        for (fingerprint, entry) in &state.incidents {
+            incidents.push(TrackedIncident {
+                fingerprint: fingerprint.clone(),
+                detail: entry.detail.clone(),
+                first_seen_ms: entry.first_seen_ms,
+                first_seen: local_clock(entry.first_seen_ms),
+                ticks: entry.ticks,
+                rounds: entry.rounds,
+                open_work_items: open_work_count(fingerprint, entry),
+                next: preview_round(fingerprint, entry, now_ms, cooldown_ms),
+            });
+        }
+    }
+    // Boss-lane incidents first, then the rest; oldest first inside each — the
+    // order the state file's map never gives (it sorts by fingerprint).
+    incidents.sort_by_key(|incident| {
+        (
+            !incident.fingerprint.starts_with("boss:"),
+            incident.first_seen_ms,
+        )
+    });
+    BossStatus {
+        enabled: config.boss,
+        interval_minutes: config.interval_minutes,
+        heartbeat,
+        last_tick,
+        ticks,
+        incidents,
+        actions,
+        snapshot,
+    }
+}
+
+/// The item count at the front of a work-set key (`21:a.md,b.md`), for the
+/// one incident family that carries one.
+fn open_work_count(fingerprint: &str, entry: &IncidentState) -> Option<usize> {
+    if !fingerprint.starts_with("boss:queue:") {
+        return None;
+    }
+    entry.reset_key.as_deref().and_then(work_set_count)
+}
+
+/// The boss lane's beat as one rig reports it to the others (issue 091), for
+/// `rig status` and the rig panel on a rig that does not run the lane: enough
+/// to vouch that the watchdog there is ticking, without shipping its incident
+/// table over the wire on every probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BossBeat {
+    /// The boss rules are on in that rig's `watch.json`.
+    pub enabled: bool,
+    pub interval_minutes: u64,
+    /// Judged on the reporting rig, against its own clock.
+    pub heartbeat: Heartbeat,
+    /// Full ticks ever run there.
+    pub ticks: u64,
+    /// The queue the boss judged at its last tick; `None` until the boss lane
+    /// has run there once.
+    pub snapshot: Option<WorkSnapshot>,
+}
+
+impl BossBeat {
+    pub fn from_status(status: &BossStatus) -> Self {
+        Self {
+            enabled: status.enabled,
+            interval_minutes: status.interval_minutes,
+            heartbeat: status.heartbeat,
+            ticks: status.ticks,
+            snapshot: status.snapshot.clone(),
+        }
     }
 }
 
@@ -493,13 +831,20 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
     let drift = incidents
         .iter()
         .any(|incident| incident.fingerprint == "drift");
+    let mut actions: Vec<BossAction> = Vec::new();
     let mut synced = 0;
     for rig_name in sync_due_rigs(&results, &rigs, &state.last_sync_ms, now, drift) {
         let spec = sync_job_spec(&rigs, &rig_name);
         match mailroom.enqueue_on_rig(&rig_name, &spec) {
             Ok(()) => {
-                state.last_sync_ms.insert(rig_name, now);
+                state.last_sync_ms.insert(rig_name.clone(), now);
                 synced += 1;
+                actions.push(BossAction {
+                    at_ms: now,
+                    kind: ActionKind::Sync,
+                    target: rig_name,
+                    incidents: Vec::new(),
+                });
             }
             Err(error) => eprintln!("[watch] queueing rig sync on {rig_name} failed: {error:#}"),
         }
@@ -516,7 +861,15 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         spec.needs.cores = 4.0;
         spec.needs.mem_gb = 8.0;
         match mailroom.enqueue_on_rig(&rig_name, &spec) {
-            Ok(()) => state.last_branch_check_ms = now,
+            Ok(()) => {
+                state.last_branch_check_ms = now;
+                actions.push(BossAction {
+                    at_ms: now,
+                    kind: ActionKind::BranchCheck,
+                    target: rig_name,
+                    incidents: Vec::new(),
+                });
+            }
             Err(error) => {
                 eprintln!("[watch] queueing rig branch-check on {rig_name} failed: {error:#}")
             }
@@ -565,6 +918,16 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             chrono::Utc::now(),
             !live.is_empty(),
         ));
+        let mut open_work_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for work in &open_work {
+            *open_work_counts.entry(work.repo.clone()).or_default() += 1;
+        }
+        state.snapshot = Some(WorkSnapshot {
+            open_work: open_work_counts,
+            stale_mail_inboxes: mail.len(),
+            stale_mail_messages: mail.iter().map(|stale| stale.pending).sum(),
+            thread_ends: ends.len(),
+        });
     }
 
     let cooldown_ms = i64::try_from(config.cooldown_minutes)
@@ -611,6 +974,12 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
                         Ok(report_line) => {
                             report.moved += 1;
                             eprintln!("[watch] {report_line}");
+                            actions.push(BossAction {
+                                at_ms: now,
+                                kind: ActionKind::Move,
+                                target: quiet_of(&incident.fingerprint).to_string(),
+                                incidents: vec![incident.fingerprint.clone()],
+                            });
                             // Resolved by our own act: the next probe drops the
                             // job from the busy queue and the incident clears.
                             continue;
@@ -627,14 +996,29 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             RoundGate::Escalate => to_escalate.push(incident.clone()),
         }
     }
+    // The tick is on record before anything is delivered: a crash mid-delivery
+    // must not replay the round, and the panel reads this heartbeat.
     state.last_tick_ms = now;
-    fs::write(&state_path, serde_json::to_vec_pretty(&state)?)?;
+    state.ticks = state.ticks.saturating_add(1);
+    write_state(&state_path, &state)?;
 
     let (boss_wake, llm_wake): (Vec<Incident>, Vec<Incident>) = to_wake
         .into_iter()
         .partition(|incident| incident.fingerprint.starts_with("boss:"));
     if !boss_wake.is_empty() {
-        report.woke = deliver_boss(mailroom, &rigs, &results, &boss_wake);
+        let woken = deliver_boss(mailroom, &rigs, &results, &boss_wake);
+        report.woke = woken.len();
+        actions.extend(woken.into_iter().map(|target| {
+            BossAction {
+                at_ms: now,
+                kind: ActionKind::Wake,
+                target,
+                incidents: boss_wake
+                    .iter()
+                    .map(|incident| incident.fingerprint.clone())
+                    .collect(),
+            }
+        }));
     }
     if !llm_wake.is_empty() {
         let mut digest = digest(&llm_wake, &results, &rigs.self_rig);
@@ -657,6 +1041,15 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         fs::write(dir.join("last_digest.md"), &digest).ok();
         deliver_digest(mailroom, &config, &rigs.self_rig, digest)?;
         report.woke += llm_wake.len();
+        actions.push(BossAction {
+            at_ms: now,
+            kind: ActionKind::Digest,
+            target: "orchestrator".into(),
+            incidents: llm_wake
+                .iter()
+                .map(|incident| incident.fingerprint.clone())
+                .collect(),
+        });
     }
     if !to_escalate.is_empty() {
         let body = format!(
@@ -670,12 +1063,53 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         );
         if let Ok(to) = Address::parse(&format!("{}@m3", rig::OWNER_INBOX))
             && let Ok(envelope) = mailroom.compose(&to, "orchestrator", body, None)
+            && mailroom.send(&envelope).is_ok()
         {
-            mailroom.send(&envelope).ok();
+            actions.push(BossAction {
+                at_ms: now,
+                kind: ActionKind::Escalate,
+                target: rig::OWNER_INBOX.into(),
+                incidents: to_escalate
+                    .iter()
+                    .map(|incident| incident.fingerprint.clone())
+                    .collect(),
+            });
         }
         report.escalated = to_escalate.len();
     }
+    // What the tick did outlives it (issue 091). A failure here is logged,
+    // not returned: the actions already happened, and the tick's caller must
+    // not read a failed bookkeeping write as a failed round.
+    if state.record_actions(actions)
+        && let Err(error) = write_state(&state_path, &state)
+    {
+        eprintln!("[watch] recording the tick's actions failed: {error:#}");
+    }
     Ok(report)
+}
+
+impl WatchState {
+    /// Appends what one tick did, oldest first, keeping only the newest
+    /// [`ACTIONS_KEPT`]. Returns whether anything was recorded.
+    fn record_actions(&mut self, actions: Vec<BossAction>) -> bool {
+        if actions.is_empty() {
+            return false;
+        }
+        self.actions.extend(actions);
+        while self.actions.len() > ACTIONS_KEPT {
+            self.actions.pop_front();
+        }
+        true
+    }
+}
+
+/// Replaces the state file in one step, so a reader (the rig panel, `rig
+/// status`) never sees a half-written file and mistakes it for no watchdog.
+fn write_state(path: &Path, state: &WatchState) -> Result<()> {
+    let staged = path.with_extension("tmp");
+    fs::write(&staged, serde_json::to_vec_pretty(state)?)?;
+    fs::rename(&staged, path)?;
+    Ok(())
 }
 
 /// Rigs due a `rig sync` job (issue 086): online, Unix (the 4090 keeps its
@@ -807,6 +1241,7 @@ fn gate_round(
 ) -> RoundGate {
     entry.ticks += 1;
     entry.detail = incident.detail.clone();
+    entry.min_ticks = incident.min_ticks;
     // The cooldown is anchored to the last real wake, NOT to `rounds`: a
     // boss work-set key changes the moment the woken agent writes its own
     // `**Claimed:**` lease, and resetting `rounds` alone would re-wake on
@@ -815,19 +1250,54 @@ fn gate_round(
     let woke_before = entry.last_woke_ms != 0;
     // The queue grew (new items landed) — allowed to re-fire sooner than the
     // full cooldown, but never while a fresh wake is still young.
-    let item_count = |key: &Option<String>| {
-        key.as_ref()
-            .and_then(|key| key.split(':').next())
-            .and_then(|count| count.parse::<usize>().ok())
-    };
-    let queue_grew = item_count(&incident.reset_key)
-        .zip(item_count(&entry.reset_key))
+    let queue_grew = incident
+        .reset_key
+        .as_deref()
+        .and_then(work_set_count)
+        .zip(entry.reset_key.as_deref().and_then(work_set_count))
         .is_some_and(|(new, old)| new > old);
     if entry.reset_key != incident.reset_key {
         entry.reset_key = incident.reset_key.clone();
         entry.rounds = 0;
     }
-    if entry.ticks < incident.min_ticks {
+    let gate = decide_round(
+        incident.fingerprint.starts_with("boss:"),
+        entry.ticks,
+        entry.rounds,
+        incident.min_ticks,
+        since_wake,
+        woke_before,
+        queue_grew,
+        cooldown_ms,
+    );
+    if gate != RoundGate::Wait {
+        entry.rounds += 1;
+        entry.last_woke_ms = now;
+    }
+    gate
+}
+
+/// The item count at the front of a work-set key (`21:a.md,b.md`).
+fn work_set_count(key: &str) -> Option<usize> {
+    key.split(':').next().and_then(|count| count.parse().ok())
+}
+
+/// One tick's verdict for one incident. Pure over the counts the tick's
+/// bookkeeping leaves, so [`gate_round`] (which fires it) and
+/// [`preview_round`] (which only predicts it) can never disagree.
+/// `ticks`/`rounds` are the entry's counts as of this tick; `rounds` is the
+/// number of rounds already fired, i.e. before this one.
+fn decide_round(
+    boss: bool,
+    ticks: u32,
+    rounds: u32,
+    min_ticks: u32,
+    since_wake: i64,
+    woke_before: bool,
+    queue_grew: bool,
+    cooldown_ms: i64,
+) -> RoundGate {
+    if ticks < min_ticks {
         return RoundGate::Wait;
     }
     // Escalated once: stay silent until the incident clears, so a stuck
@@ -836,11 +1306,10 @@ fn gate_round(
     // non-credential decisions to Claude via the woken agent, not to the
     // owner — and wait out a run-length cooldown, because one bounded
     // housekeeping run outlasts the ordinary 30-min cooldown.
-    let boss = incident.fingerprint.starts_with("boss:");
-    if !boss && entry.rounds > ESCALATE_AFTER_ROUNDS {
+    if !boss && rounds > ESCALATE_AFTER_ROUNDS {
         return RoundGate::Wait;
     }
-    if boss && entry.rounds > BOSS_REWAKE_CAP {
+    if boss && rounds > BOSS_REWAKE_CAP {
         return RoundGate::Wait;
     }
     // Details drift every tick (idle minutes, heads), so only a new
@@ -848,25 +1317,87 @@ fn gate_round(
     // The boss cooldown grows with the round (issue 064): an unconverted
     // queue is re-waked at 1×, then 2×, then 3× the base cooldown before
     // the cap report.
-    let incident_cooldown = if boss {
-        BOSS_COOLDOWN_MS * entry.rounds.max(1) as i64
-    } else {
-        cooldown_ms
+    let incident_cooldown = match boss {
+        true => BOSS_COOLDOWN_MS * rounds.max(1) as i64,
+        false => cooldown_ms,
     };
     let in_cooldown = woke_before && since_wake < incident_cooldown;
     let regrown = queue_grew && since_wake >= BOSS_REGROW_COOLDOWN_MS;
     if in_cooldown && !regrown {
         return RoundGate::Wait;
     }
-    entry.rounds += 1;
-    entry.last_woke_ms = now;
-    match entry.rounds > ESCALATE_AFTER_ROUNDS && !boss {
+    let fired = rounds + 1;
+    match fired > ESCALATE_AFTER_ROUNDS && !boss {
         true => RoundGate::Escalate,
         // The boss cap report (issue 064): past BOSS_REWAKE_CAP wakes the
         // next fire escalates to the owner instead of waking an agent.
-        false if boss && entry.rounds > BOSS_REWAKE_CAP => RoundGate::Escalate,
+        false if boss && fired > BOSS_REWAKE_CAP => RoundGate::Escalate,
         false => RoundGate::Wake,
     }
+}
+
+/// What the next tick would do to a tracked incident, read off the state
+/// file without touching it: the same [`decide_round`] the tick runs, fed the
+/// entry's persisted counts one tick later, an unchanged work set (no reset,
+/// no regrowth) and the incident's last `min_ticks`. An incident that clears
+/// before then is simply not detected, and nothing here fires.
+fn preview_round(
+    fingerprint: &str,
+    entry: &IncidentState,
+    now_ms: i64,
+    cooldown_ms: i64,
+) -> NextAction {
+    let boss = fingerprint.starts_with("boss:");
+    let ticks = entry.ticks.saturating_add(1);
+    if ticks < entry.min_ticks {
+        return NextAction::Wait {
+            reason: WaitReason::BuildingEvidence {
+                ticks: entry.ticks,
+                needed: entry.min_ticks,
+            },
+        };
+    }
+    let capped = match boss {
+        true => entry.rounds > BOSS_REWAKE_CAP,
+        false => entry.rounds > ESCALATE_AFTER_ROUNDS,
+    };
+    if capped {
+        return NextAction::Wait {
+            reason: WaitReason::Capped,
+        };
+    }
+    // The gate as the next tick would run it, `since_wake` ms after the last
+    // wake: no reset and no regrowth, so an unchanged work set.
+    let verdict = |since_wake: i64| {
+        decide_round(
+            boss,
+            ticks,
+            entry.rounds,
+            entry.min_ticks,
+            since_wake,
+            entry.last_woke_ms != 0,
+            false,
+            cooldown_ms,
+        )
+    };
+    let as_action = |gate: RoundGate, in_min: i64| match gate {
+        RoundGate::Escalate => NextAction::Escalate { in_min },
+        _ => NextAction::Wake { in_min },
+    };
+    let since_now = now_ms - entry.last_woke_ms;
+    match verdict(since_now) {
+        RoundGate::Wait => {}
+        fires_now => return as_action(fires_now, 0),
+    }
+    // Held by its cooldown only (evidence and cap were ruled out above): it
+    // fires once the cooldown has passed.
+    let cooldown_ms = match boss {
+        true => BOSS_COOLDOWN_MS * entry.rounds.max(1) as i64,
+        false => cooldown_ms,
+    };
+    let remaining_ms = (entry.last_woke_ms + cooldown_ms - now_ms).max(0);
+    let in_min = remaining_ms / 60_000 + i64::from(remaining_ms % 60_000 > 0);
+    as_action(verdict(cooldown_ms), in_min)
 }
 
 impl TickLock {
@@ -918,6 +1449,34 @@ pub fn detect(
                 reset_key: None,
             });
         }
+    }
+    // The boss's own death (issue 091): the designated orchestrator's
+    // watchdog stopped ticking, seen from a rig that still ticks — a dead
+    // loop cannot report itself. Only the designated rig counts: `boss` is on
+    // by default in every rig's config, so a rig that never ran the watchdog
+    // is not evidence of a death.
+    if let Some(orchestrator) = rigs.orchestrator.as_deref()
+        && orchestrator != rigs.self_rig
+        && let Some(probe) = online
+            .iter()
+            .find(|(name, _)| name.as_str() == orchestrator)
+            .map(|(_, probe)| *probe)
+        && let Some(beat) = &probe.boss
+        && beat.enabled
+        && !matches!(beat.heartbeat, crate::watch::Heartbeat::Alive { .. })
+    {
+        incidents.push(Incident {
+            fingerprint: format!("boss:heartbeat:{orchestrator}"),
+            detail: format!(
+                "the boss watchdog on {orchestrator} is not ticking ({beat}): its re-fires, \
+                 escalations and moves have stopped — check `launchctl list | grep \
+                 dev.agent-mail.watch` on that rig and re-bootstrap its plist (`rig watch \
+                 --install` rewrites it)",
+                beat = beat.heartbeat
+            ),
+            min_ticks: 2,
+            reset_key: None,
+        });
     }
     for (name, probe) in &online {
         if let Some(reason) = &probe.blind {
@@ -1497,13 +2056,15 @@ const BOSS_REGROW_COOLDOWN_MS: i64 = 20 * 60 * 1000;
 /// contract (plan 056). Stale-mail incidents always target this rig (the mail
 /// is local); queue and false-stop incidents take the quietest usable rig.
 /// Grouped per target: one combined mail per rig per tick, so the resolved
-/// free agent runs a single bounded pass. Returns how many rigs were woken.
+/// free agent runs a single bounded pass. Returns the rigs actually woken
+/// (the state file's action feed records them; a rig with no deliverable mail
+/// is left out, so the feed never claims a wake that did not go out).
 fn deliver_boss(
     mailroom: &Mailroom,
     rigs: &crate::Rigs,
     results: &[(String, Result<RigProbe>, Duration)],
     incidents: &[Incident],
-) -> usize {
+) -> Vec<String> {
     let quiet_target = results
         .iter()
         .filter_map(|(name, outcome, _)| {
@@ -1531,7 +2092,7 @@ fn deliver_boss(
             per_target.entry(target).or_default().push(incident);
         }
     }
-    let mut delivered = 0;
+    let mut woken = Vec::new();
     for (target, incidents) in per_target {
         let details = incidents
             .iter()
@@ -1549,10 +2110,10 @@ fn deliver_boss(
             .and_then(|envelope| mailroom.send(&envelope))
             .is_ok();
         if sent {
-            delivered += 1;
+            woken.push(target);
         }
     }
-    delivered
+    woken
 }
 
 /// macOS: install the launchd job that runs the tick every 60 s and whenever
@@ -1642,6 +2203,7 @@ mod tests {
             queued: Vec::new(),
             tenants: Vec::new(),
             via: None,
+            boss: None,
         }
     }
 
@@ -1823,7 +2385,11 @@ mod tests {
         ];
 
         let delivered = deliver_boss(&room, &rigs, &results, &incidents);
-        assert_eq!(delivered, 1, "one combined mail, not one per incident");
+        assert_eq!(
+            delivered,
+            vec!["amo".to_string()],
+            "one combined mail to one target, not one per incident"
+        );
         let mail = room.peek(&["zed-aaaa".to_string()]).unwrap();
         assert_eq!(mail.len(), 1);
         assert!(mail[0].body.contains("queue detail"));
@@ -1888,7 +2454,7 @@ mod tests {
                 &[("amo".to_string(), Ok(amo), Duration::ZERO)],
                 &incidents
             ),
-            1
+            vec!["amo".to_string()]
         );
         let wake = room.peek(&["zed-lane".to_string()]).unwrap();
         assert_eq!(wake.len(), 1);
@@ -2299,6 +2865,608 @@ mod tests {
         assert!(
             !report.ran,
             "no event and interval not elapsed: no probe, no tokens"
+        );
+    }
+
+    // ── Issue 091: the boss section's data ───────────────────────────
+
+    const MINUTE_MS: i64 = 60_000;
+
+    fn action(kind: ActionKind, target: &str) -> BossAction {
+        BossAction {
+            at_ms: 0,
+            kind,
+            target: target.into(),
+            incidents: Vec::new(),
+        }
+    }
+
+    fn entry(ticks: u32, rounds: u32, last_woke_ms: i64) -> IncidentState {
+        IncidentState {
+            ticks,
+            rounds,
+            last_woke_ms,
+            min_ticks: 1,
+            ..IncidentState::default()
+        }
+    }
+
+    #[test]
+    fn a_state_file_from_before_the_boss_section_still_decodes() {
+        // Byte-for-byte the shape `rig watch` wrote before issue 091: no tick
+        // counter, no action feed, no snapshot, no per-incident min_ticks.
+        let old = r#"{
+  "last_tick_ms": 1796118783130,
+  "incidents": {
+    "boss:queue:riir-ai": {
+      "first_seen_ms": 1796118783130,
+      "ticks": 371,
+      "rounds": 4,
+      "last_woke_ms": 1796141712652,
+      "detail": "riir-ai holds 12 actionable item(s)",
+      "reset_key": "12:614_dflash2_spec_lane_m5_ultra.md,1263_league_retarget_bonsai25_repin_rebout.md"
+    },
+    "drift": {
+      "first_seen_ms": 1793685479712,
+      "ticks": 4871,
+      "rounds": 4,
+      "last_woke_ms": 1793694031875,
+      "detail": "12 repo checkout(s) differ across rigs"
+    }
+  },
+  "last_sync_ms": {"amo": 1796278649128},
+  "last_branch_check_ms": 1796217668724
+}"#;
+        let state: WatchState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.ticks, 0, "no counter was kept: starts at zero");
+        assert!(state.actions.is_empty());
+        assert!(state.snapshot.is_none());
+        assert_eq!(state.incidents["boss:queue:riir-ai"].min_ticks, 0);
+        assert_eq!(state.incidents["drift"].min_ticks, 0);
+        assert_eq!(state.incidents["boss:queue:riir-ai"].rounds, 4);
+
+        // A pre-091 file still reads as a live watchdog: its heartbeat is the
+        // tick timestamp, never the counter it never had.
+        let now = chrono::DateTime::from_timestamp_millis(1796118783130 + 5 * MINUTE_MS).unwrap();
+        let status = boss_status(&WatchConfig::default(), Some(&state), now);
+        assert_eq!(status.heartbeat, Heartbeat::Alive { age_min: 5 });
+        assert_eq!(status.ticks, 0);
+        assert!(status.actions.is_empty());
+        assert!(status.snapshot.is_none());
+        assert_eq!(status.incidents.len(), 2);
+        assert_eq!(status.incidents[0].fingerprint, "boss:queue:riir-ai");
+        assert_eq!(status.incidents[0].open_work_items, Some(12));
+        assert_eq!(
+            status.incidents[1].open_work_items, None,
+            "drift has no work set"
+        );
+    }
+
+    #[test]
+    fn heartbeat_is_stale_past_three_intervals_and_never_ran_without_a_tick() {
+        let config = WatchConfig::default();
+        let at = |age_min: i64| {
+            let now = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+            let state = WatchState {
+                last_tick_ms: now.timestamp_millis() - age_min * MINUTE_MS,
+                ticks: 7,
+                ..WatchState::default()
+            };
+            boss_status(&config, Some(&state), now).heartbeat
+        };
+        assert_eq!(at(0), Heartbeat::Alive { age_min: 0 });
+        assert_eq!(at(30), Heartbeat::Alive { age_min: 30 });
+        assert_eq!(
+            at(31),
+            Heartbeat::Stale { age_min: 31 },
+            "the same edge `rig status` calls STALE"
+        );
+        assert_eq!(at(26 * 60), Heartbeat::Stale { age_min: 1560 });
+
+        let now = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        assert_eq!(
+            boss_status(&config, None, now).heartbeat,
+            Heartbeat::NeverRan,
+            "no readable state file"
+        );
+        assert_eq!(
+            boss_status(&config, Some(&WatchState::default()), now).heartbeat,
+            Heartbeat::NeverRan,
+            "a state file that never recorded a tick"
+        );
+
+        // The threshold follows the configured interval.
+        let hourly = WatchConfig {
+            interval_minutes: 60,
+            ..WatchConfig::default()
+        };
+        let now = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let state = WatchState {
+            last_tick_ms: now.timestamp_millis() - 150 * MINUTE_MS,
+            ..WatchState::default()
+        };
+        assert_eq!(
+            boss_status(&hourly, Some(&state), now).heartbeat,
+            Heartbeat::Alive { age_min: 150 }
+        );
+    }
+
+    #[test]
+    fn boss_status_reports_the_lane_switch_and_its_queue() {
+        let now = chrono::DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let queue = IncidentState {
+            first_seen_ms: now.timestamp_millis() - 20 * MINUTE_MS,
+            ticks: 2,
+            min_ticks: 6,
+            reset_key: Some("3:a.md,b.md,c.md".into()),
+            detail: "riir-ai holds 3 actionable item(s)".into(),
+            ..IncidentState::default()
+        };
+        let mut state = WatchState {
+            last_tick_ms: now.timestamp_millis() - 4 * MINUTE_MS,
+            ticks: 512,
+            snapshot: Some(WorkSnapshot {
+                open_work: BTreeMap::from([
+                    ("riir-ai".to_string(), 3),
+                    ("riir-train".to_string(), 177),
+                ]),
+                stale_mail_inboxes: 2,
+                stale_mail_messages: 9,
+                thread_ends: 1,
+            }),
+            ..WatchState::default()
+        };
+        state
+            .incidents
+            .insert("drift".into(), entry(4871, 4, now.timestamp_millis()));
+        state.incidents.insert("boss:queue:riir-ai".into(), queue);
+        state.record_actions(vec![
+            action(ActionKind::Sync, "bmo"),
+            action(ActionKind::Wake, "4090"),
+        ]);
+
+        let status = boss_status(&WatchConfig::default(), Some(&state), now);
+        assert!(
+            status.enabled,
+            "on by default: the owner's watch.json has no boss key"
+        );
+        assert_eq!(status.ticks, 512);
+        assert_eq!(
+            status.snapshot.as_ref().map(WorkSnapshot::open_work_total),
+            Some(180)
+        );
+        let kinds: Vec<ActionKind> = status.actions.iter().map(|action| action.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![ActionKind::Wake, ActionKind::Sync],
+            "newest first"
+        );
+
+        // Boss-lane incidents lead, each group oldest first (the state map
+        // orders by fingerprint, which puts `drift` under `boss:`).
+        let fingerprints: Vec<&str> = status
+            .incidents
+            .iter()
+            .map(|incident| incident.fingerprint.as_str())
+            .collect();
+        assert_eq!(fingerprints, vec!["boss:queue:riir-ai", "drift"]);
+        let tracked = &status.incidents[0];
+        assert_eq!(tracked.ticks, 2);
+        assert_eq!(tracked.rounds, 0);
+        assert_eq!(tracked.open_work_items, Some(3));
+        assert_eq!(
+            tracked.next,
+            NextAction::Wait {
+                reason: WaitReason::BuildingEvidence {
+                    ticks: 2,
+                    needed: 6
+                }
+            }
+        );
+
+        let off = boss_status(
+            &WatchConfig {
+                boss: false,
+                ..WatchConfig::default()
+            },
+            Some(&state),
+            now,
+        );
+        assert!(!off.enabled);
+
+        let beat = BossBeat::from_status(&status);
+        assert_eq!(beat.ticks, 512);
+        assert_eq!(
+            beat.snapshot.as_ref().map(WorkSnapshot::open_work_total),
+            Some(180)
+        );
+        let json = serde_json::to_value(&beat).unwrap();
+        assert_eq!(json["heartbeat"]["alive"]["age_min"], 4);
+        assert_eq!(json["snapshot"]["stale_mail_inboxes"], 2);
+    }
+
+    #[test]
+    fn next_action_previews_every_gate_state() {
+        let now = 1_800_000_000_000_i64;
+        let cooldown = 30 * MINUTE_MS;
+        let boss = "boss:queue:riir-ai";
+        let ordinary = "stalled:bmo:zed-x";
+
+        // Evidence: boss queue incidents need six ticks, and five have run —
+        // the next tick is the sixth, so it wakes; after four it is still
+        // building evidence.
+        let queue_entry = |ticks: u32| IncidentState {
+            ticks,
+            min_ticks: 6,
+            ..IncidentState::default()
+        };
+        assert_eq!(
+            preview_round(boss, &queue_entry(5), now, cooldown),
+            NextAction::Wake { in_min: 0 },
+            "the preview counts the tick it describes"
+        );
+        assert_eq!(
+            preview_round(boss, &queue_entry(4), now, cooldown),
+            NextAction::Wait {
+                reason: WaitReason::BuildingEvidence {
+                    ticks: 4,
+                    needed: 6
+                }
+            }
+        );
+
+        // Due, never woken: the next tick wakes.
+        let due = entry(6, 0, 0);
+        assert_eq!(
+            preview_round(boss, &due, now, cooldown),
+            NextAction::Wake { in_min: 0 }
+        );
+
+        // Woken 25 min ago: the boss's first cooldown is an hour, so 35 min
+        // remain — rounded up, never shown as due a moment too early.
+        let cooling = entry(9, 1, now - 25 * MINUTE_MS);
+        assert_eq!(
+            preview_round(boss, &cooling, now, cooldown),
+            NextAction::Wake { in_min: 35 }
+        );
+        // An ordinary incident's cooldown is the configured 30 min.
+        let ordinary_cooling = entry(9, 1, now - 29 * MINUTE_MS - 59_000);
+        assert_eq!(
+            preview_round(ordinary, &ordinary_cooling, now, cooldown),
+            NextAction::Wake { in_min: 1 }
+        );
+
+        // The boss cooldown grows with the round: round 3 waits 3 hours.
+        let third = entry(20, 3, now - 2 * 60 * MINUTE_MS);
+        assert_eq!(
+            preview_round(boss, &third, now, cooldown),
+            NextAction::Escalate { in_min: 60 },
+            "the fire after the third wake is the cap report"
+        );
+
+        // Past the cap report: quiet until the work set changes.
+        assert_eq!(
+            preview_round(boss, &entry(40, 4, now - 9 * 60 * MINUTE_MS), now, cooldown),
+            NextAction::Wait {
+                reason: WaitReason::Capped
+            }
+        );
+        assert_eq!(
+            preview_round(
+                ordinary,
+                &entry(40, 4, now - 9 * 60 * MINUTE_MS),
+                now,
+                cooldown
+            ),
+            NextAction::Wait {
+                reason: WaitReason::Capped
+            },
+            "an ordinary incident goes silent after its escalation"
+        );
+
+        // An ordinary incident's fourth round escalates.
+        let last = entry(40, 3, now - 60 * MINUTE_MS);
+        assert_eq!(
+            preview_round(ordinary, &last, now, cooldown),
+            NextAction::Escalate { in_min: 0 }
+        );
+
+        // A pre-091 entry has no min_ticks on record: its evidence is
+        // already in (it has been through the gate), so only rounds gate it.
+        let mut legacy = entry(1, 0, 0);
+        legacy.min_ticks = 0;
+        assert_eq!(
+            preview_round(boss, &legacy, now, cooldown),
+            NextAction::Wake { in_min: 0 }
+        );
+    }
+
+    #[test]
+    fn the_preview_never_disagrees_with_the_gate_that_fires() {
+        // Every persisted shape the section can show, run through the real
+        // gate on the tick the preview describes (same work set, same
+        // min_ticks), then again at the minute the preview names.
+        let cooldown = 30 * MINUTE_MS;
+        let now = 1_800_000_000_000_i64;
+        let mut checked = 0;
+        for fingerprint in [
+            "boss:queue:riir-ai",
+            "boss:unread-mail",
+            "stalled:bmo:zed-x",
+        ] {
+            for boss in [true, false] {
+                let fingerprint = match boss {
+                    true => fingerprint.to_string(),
+                    false => format!("x:{fingerprint}"),
+                };
+                for rounds in 0..=5_u32 {
+                    for woke in [
+                        None,
+                        Some(5),
+                        Some(29),
+                        Some(31),
+                        Some(59),
+                        Some(61),
+                        Some(125),
+                        Some(181),
+                    ] {
+                        let last_woke_ms = woke.map_or(0, |minutes| now - minutes * MINUTE_MS);
+                        for (ticks, min_ticks) in [(1, 6), (6, 6), (7, 6), (1, 1)] {
+                            let mut persisted = entry(ticks, rounds, last_woke_ms);
+                            persisted.min_ticks = min_ticks;
+                            let incident = Incident {
+                                fingerprint: fingerprint.clone(),
+                                detail: String::new(),
+                                min_ticks,
+                                reset_key: Some("3:a.md".into()),
+                            };
+                            persisted.reset_key = incident.reset_key.clone();
+                            let preview = preview_round(&fingerprint, &persisted, now, cooldown);
+
+                            let fired_at = |at: i64| {
+                                gate_round(&mut persisted.clone(), &incident, at, cooldown)
+                            };
+                            match preview {
+                                NextAction::Wait { .. } => assert_eq!(
+                                    fired_at(now),
+                                    RoundGate::Wait,
+                                    "{fingerprint} ticks={ticks} rounds={rounds} woke={woke:?}"
+                                ),
+                                NextAction::Wake { in_min } => {
+                                    if in_min == 0 {
+                                        assert_eq!(fired_at(now), RoundGate::Wake, "{fingerprint}");
+                                    } else {
+                                        assert_eq!(fired_at(now), RoundGate::Wait, "{fingerprint}");
+                                        assert_eq!(
+                                            fired_at(now + in_min * MINUTE_MS),
+                                            RoundGate::Wake,
+                                            "{fingerprint}: due in {in_min} min"
+                                        );
+                                    }
+                                }
+                                NextAction::Escalate { in_min } => {
+                                    if in_min == 0 {
+                                        assert_eq!(
+                                            fired_at(now),
+                                            RoundGate::Escalate,
+                                            "{fingerprint}"
+                                        );
+                                    } else {
+                                        assert_eq!(fired_at(now), RoundGate::Wait, "{fingerprint}");
+                                        assert_eq!(
+                                            fired_at(now + in_min * MINUTE_MS),
+                                            RoundGate::Escalate,
+                                            "{fingerprint}: due in {in_min} min"
+                                        );
+                                    }
+                                }
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 2 * 6 * 8 * 4, "the grid ran whole");
+    }
+
+    #[test]
+    fn actions_are_kept_newest_last_and_the_state_file_replaces_in_one_step() {
+        let mut state = WatchState::default();
+        assert!(!state.record_actions(Vec::new()), "nothing to record");
+        let mut all = Vec::new();
+        for index in 0..(ACTIONS_KEPT + 7) {
+            all.push(BossAction {
+                at_ms: index as i64,
+                kind: ActionKind::Wake,
+                target: format!("rig-{index}"),
+                incidents: vec![format!("boss:queue:r{index}")],
+            });
+        }
+        assert!(state.record_actions(all[..3].to_vec()));
+        assert!(state.record_actions(all[3..].to_vec()));
+        assert_eq!(state.actions.len(), ACTIONS_KEPT);
+        // 57 were recorded: the first 7 fell off, 7..=56 remain.
+        assert_eq!(state.actions.front().map(|action| action.at_ms), Some(7));
+        assert_eq!(state.actions.back().map(|action| action.at_ms), Some(56));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_state(&path, &state).unwrap();
+        let back: WatchState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.actions, state.actions, "the feed round-trips");
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "no staging file is left behind"
+        );
+
+        // A replaced file never shows a reader a torn write.
+        state.last_tick_ms = 42;
+        write_state(&path, &state).unwrap();
+        let back: WatchState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.last_tick_ms, 42);
+    }
+
+    #[test]
+    fn fingerprints_are_shortened_on_segment_boundaries() {
+        assert_eq!(
+            short_fingerprint("idle-rig:4090:01a23bce-3824-76d2-a5f7-98d961202c53"),
+            "idle-rig:4090:61202c53"
+        );
+        assert_eq!(
+            short_fingerprint("boss:queue:riir-ai"),
+            "boss:queue:riir-ai"
+        );
+        assert_eq!(short_fingerprint("drift"), "drift");
+        assert_eq!(
+            short_fingerprint("stalled:amo:katgpt-rs-c8"),
+            "stalled:amo:katgpt-rs-c8",
+            "a short tail is kept whole"
+        );
+        // A multi-byte tail keeps its last 8 characters, never its last 8
+        // bytes: the cut lands on a segment boundary or a char boundary.
+        let wide = format!("x:{}", "é".repeat(30));
+        assert_eq!(short_fingerprint(&wide), format!("x:{}", "é".repeat(8)));
+        let wide_head = format!("{}:job", "日".repeat(40));
+        assert_eq!(
+            short_fingerprint(&wide_head),
+            wide_head,
+            "only the tail is shortened"
+        );
+        assert_eq!(
+            BossAction {
+                at_ms: 0,
+                kind: ActionKind::Wake,
+                target: "bmo".into(),
+                incidents: vec!["boss:queue:riir-ai".into()],
+            }
+            .title(),
+            "woke bmo"
+        );
+        assert_eq!(
+            BossAction {
+                at_ms: 0,
+                kind: ActionKind::Escalate,
+                target: "owner".into(),
+                incidents: vec!["drift".into()],
+            }
+            .title(),
+            "escalated to owner"
+        );
+    }
+
+    fn beat(enabled: bool, heartbeat: Heartbeat) -> RigProbe {
+        let mut probe = probe("amo");
+        probe.boss = Some(BossBeat {
+            enabled,
+            interval_minutes: 10,
+            heartbeat,
+            ticks: 3,
+            snapshot: None,
+        });
+        probe
+    }
+
+    #[test]
+    fn a_peer_ticks_for_a_dead_orchestrator_watchdog_and_never_for_its_own() {
+        let watching: crate::Rigs = serde_json::from_str(
+            r#"{"self":"bmo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        let heartbeat = |probe: RigProbe| {
+            detect(
+                &[("amo".to_string(), Ok(probe), Duration::ZERO)],
+                &watching,
+                &[],
+                10 * 60_000,
+            )
+            .into_iter()
+            .find(|incident| incident.fingerprint == "boss:heartbeat:amo")
+        };
+        let dead = heartbeat(beat(true, Heartbeat::Stale { age_min: 47 }))
+            .expect("a stale watchdog is an incident");
+        assert_eq!(dead.min_ticks, 2);
+        assert!(
+            dead.detail.contains("STALE: last tick 47 min ago"),
+            "{}",
+            dead.detail
+        );
+        assert!(
+            dead.detail.contains("launchctl"),
+            "the remedy is in the detail"
+        );
+        let never = heartbeat(beat(true, Heartbeat::NeverRan)).unwrap();
+        assert!(never.detail.contains("has ever run"), "{}", never.detail);
+
+        assert!(
+            heartbeat(beat(true, Heartbeat::Alive { age_min: 4 })).is_none(),
+            "a ticking watchdog is not an incident"
+        );
+        assert!(
+            heartbeat(beat(false, Heartbeat::Stale { age_min: 47 })).is_none(),
+            "a rig with the boss lane switched off is not expected to tick"
+        );
+        assert!(
+            heartbeat(probe("amo")).is_none(),
+            "an agent-mail too old to report a beat cannot be judged"
+        );
+
+        // A rig never reports itself: it is ticking, so its watchdog is alive
+        // by construction, and the panel shows its own heartbeat instead.
+        let own: crate::Rigs = serde_json::from_str(
+            r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        let stale = beat(true, Heartbeat::Stale { age_min: 47 });
+        let incidents = detect(
+            &[("amo".to_string(), Ok(stale), Duration::ZERO)],
+            &own,
+            &[],
+            10 * 60_000,
+        );
+        assert!(
+            incidents
+                .iter()
+                .all(|incident| !incident.fingerprint.starts_with("boss:heartbeat"))
+        );
+
+        // `boss` is on by default on every rig, so only the designated
+        // orchestrator's heartbeat counts: bmo never running the watchdog is
+        // not a death.
+        let undesignated: crate::Rigs =
+            serde_json::from_str(r#"{"self":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]}}}"#)
+                .unwrap();
+        let incidents = detect(
+            &[(
+                "bmo".to_string(),
+                Ok(beat(true, Heartbeat::NeverRan)),
+                Duration::ZERO,
+            )],
+            &undesignated,
+            &[],
+            10 * 60_000,
+        );
+        assert!(
+            incidents
+                .iter()
+                .all(|incident| !incident.fingerprint.starts_with("boss:heartbeat")),
+            "{incidents:?}"
+        );
+    }
+
+    #[test]
+    fn a_probe_from_an_older_agent_mail_still_decodes_without_a_boss_beat() {
+        let old = serde_json::from_str::<RigProbe>(
+            r#"{"rig":"bmo","os":"macos","at":"","cores":8,"quiet":true}"#,
+        )
+        .unwrap();
+        assert!(old.boss.is_none(), "the field is absent, not null");
+        let json = serde_json::to_value(beat(true, Heartbeat::Alive { age_min: 2 })).unwrap();
+        assert!(json.get("boss").is_some(), "a new probe carries its beat");
+        let back: RigProbe = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            back.boss.map(|boss| boss.heartbeat),
+            Some(Heartbeat::Alive { age_min: 2 })
         );
     }
 

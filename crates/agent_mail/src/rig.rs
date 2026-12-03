@@ -83,6 +83,12 @@ pub struct RigProbe {
     /// when the direct route was not the winner (`amo`, not a hostname).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The watchdog's heartbeat on the probed rig (issue 091), reported by
+    /// every rig that ticks, not only the designated orchestrator: a second rig
+    /// running the boss lane by mistake double-fires the fleet. `None` on an
+    /// agent-mail too old to report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boss: Option<crate::watch::BossBeat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -882,6 +888,7 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         queued: jobs.queued,
         tenants: jobs.tenants,
         via: None,
+        boss: Some(crate::watch::BossBeat::from_status(&mailroom.boss_status())),
     }
 }
 
@@ -1772,8 +1779,31 @@ pub fn render(results: &[(String, Result<RigProbe>, Duration)], rigs: &crate::Ri
                 orchestrator_line(probe.watch_last_tick.as_deref())
             ));
         }
+        if let Some(boss) = &probe.boss {
+            out.push_str(&format!("      boss     {}\n", boss_line(boss)));
+        }
     }
     out
+}
+
+/// One line for `rig status`: the watchdog's heartbeat and, when the boss lane
+/// is on there, the queue it last judged.
+fn boss_line(boss: &crate::watch::BossBeat) -> String {
+    let mut parts = vec![format!(
+        "boss lane {}: {}",
+        if boss.enabled { "on" } else { "off" },
+        boss.heartbeat
+    )];
+    parts.push(format!("{} tick(s) total", boss.ticks));
+    if let Some(snapshot) = &boss.snapshot {
+        parts.push(format!(
+            "{} open item(s) in {} repo(s), {} stale inbox(es)",
+            snapshot.open_work_total(),
+            snapshot.open_work.len(),
+            snapshot.stale_mail_inboxes
+        ));
+    }
+    parts.join(" · ")
 }
 
 #[cfg(test)]
