@@ -45,7 +45,11 @@ rig's agent sessions. Upstream base plus a local feature lane maintained on
   (`--tenant`, per-rig quota rows in rigs.json, per-tenant fairness rank under
   the tier key, same-tenant-only `--key` joins — issue 088) and job-worktree
   isolation beside the source repo (`--worktree`, sibling path deps resolve;
-  issue 087/093)
+  issue 087/093) or under one per-job mirror root (`--mirror repo@sha` pinned
+  siblings, undeclared path deps fail — issue 095); + dead external-session
+  relaunch (hook-written `sessions/<id>.json` record; the `zed-wake` tick
+  queues a bounded headless `claude --resume` for a fired self-wake whose
+  session has no live claimer — issue 096)
 - rig panel + fleet surfaces — `crates/rig_panel` (job/mail/log sections + the
   Boss section: watchdog heartbeat, tracked incidents with next gated action,
   recent-actions feed, open-work snapshot; issue 091) and the thread-status
