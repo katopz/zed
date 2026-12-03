@@ -738,6 +738,14 @@ impl AgentPanel {
         if !acp_thread.connection().supports_load_session() || !acp_thread.is_idle_for_retention() {
             return false;
         }
+        // A thread parked on agent-mail (a reply or an armed `deliver_at`
+        // wake it expects) reports Idle, but its view is what keeps the
+        // direct status path alive — evicting it demotes the row to
+        // metadata-only rendering (issue 089) for no cleanup gain: the
+        // thread must be kept loadable for the wake anyway.
+        if acp_thread.is_waiting_for_mail() {
+            return false;
+        }
         // `is_loading_contents` covers the window between `send()` and
         // the turn actually starting: the editor's message (including
         // mention resolutions such as the ThreadSummary follow-up) is

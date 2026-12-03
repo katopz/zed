@@ -423,6 +423,118 @@ async fn test_auto_prompt_task_thread_is_cleanable(cx: &mut TestAppContext) {
     });
 }
 
+/// Regression test (issue 089/094): a thread parked on agent-mail — a reply
+/// or an armed `deliver_at` wake it expects — reports Idle and is otherwise
+/// fully evictable, but evicting its ConversationView demotes its row to
+/// metadata-only rendering (the wake indicator disappears from the live
+/// list) for no cleanup gain: the thread must stay loadable for the wake
+/// anyway. It must survive aggressive cleanup, and clearing the flag must
+/// make it a candidate again — proving the guard is what protected it.
+#[gpui::test]
+async fn test_waiting_for_mail_thread_not_cleaned_up(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+
+    let connection_a = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id("loadable-stub".into())
+        .with_telemetry_id("loadable-stub".into());
+    let (_session_id_a, thread_id_a) =
+        open_generating_thread_with_loadable_connection(&panel, &connection_a, &mut cx);
+    let session_id_a = active_session_id(&panel, &cx);
+    cx.update(|_, _cx| {
+        connection_a.end_turn(session_id_a.clone(), acp::StopReason::EndTurn);
+    });
+    cx.run_until_parked();
+
+    let (_session_id_b, thread_id_b) =
+        open_generating_thread_with_loadable_connection(&panel, &connection_a, &mut cx);
+    let session_id_b = active_session_id(&panel, &cx);
+    cx.update(|_, _cx| {
+        connection_a.end_turn(session_id_b.clone(), acp::StopReason::EndTurn);
+    });
+    cx.run_until_parked();
+
+    // Park the thread on mail: Idle + loadable + not loading contents, but
+    // waiting for a reply (the state after any non-fyi outbound mail).
+    panel.update(&mut cx, |panel, cx| {
+        let view = panel
+            .active_conversation_view()
+            .expect("thread B should be active");
+        let thread_view = view
+            .read(cx)
+            .root_thread_view()
+            .expect("thread B should be connected");
+        thread_view.update(cx, |tv, cx| {
+            tv.fork._auto_prompt_task = None;
+            tv.is_loading_contents = false;
+            tv.thread.update(cx, |thread, cx| {
+                thread.set_waiting_for_mail(true, cx);
+            });
+        });
+    });
+
+    // Force aggressive cleanup so any non-protected idle thread is dropped.
+    cx.update(|_, cx| {
+        AgentSettings::override_global(
+            AgentSettings {
+                max_idle_retained_threads: 0,
+                ..AgentSettings::get_global(cx).clone()
+            },
+            cx,
+        );
+    });
+
+    // Navigate away to thread A — this retains thread B.
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.load_agent_thread(
+            crate::Agent::NativeAgent,
+            thread_id_a,
+            None,
+            None,
+            true,
+            AgentThreadSource::Sidebar,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    panel.update(&mut cx, |panel, cx| {
+        panel.cleanup_retained_threads(cx);
+    });
+
+    panel.read_with(&cx, |panel, _cx| {
+        assert!(
+            panel.retained_threads.contains_key(&thread_id_b),
+            "waiting-for-mail thread B should survive cleanup_retained_threads"
+        );
+    });
+
+    // Sanity check: clear the flag and the thread becomes a cleanup
+    // candidate again — the mail-parked state is the only protection.
+    panel.update(&mut cx, |panel, cx| {
+        let view = panel
+            .retained_threads
+            .get(&thread_id_b)
+            .expect("thread B still present")
+            .clone();
+        let thread_view_entity = view.read(cx).root_thread_view().expect("thread B connected");
+        thread_view_entity.update(cx, |tv, cx| {
+            tv.thread.update(cx, |thread, cx| {
+                thread.set_waiting_for_mail(false, cx);
+            });
+        });
+        panel.cleanup_retained_threads(cx);
+    });
+
+    panel.read_with(&cx, |panel, _cx| {
+        assert!(
+            !panel.retained_threads.contains_key(&thread_id_b),
+            "once the mail is claimed (flag cleared), the idle thread should be cleanable"
+        );
+    });
+}
+
 /// End the active stub thread's turn and clear its loading flag so it
 /// becomes fully evictable (Idle + loadable + not loading contents).
 fn park_idle_thread(
