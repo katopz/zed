@@ -1282,20 +1282,20 @@ async fn test_generation_loop_guard_stops_identical_text_flood(cx: &mut TestAppC
 
     // Drain the queued events non-blockingly (never awaiting across the
     // executor's fake timers — the retried stream's idle timer would fire
-    // before it is driven) and find the trip's Retry row. `try_next` errs
+    // before it is driven) and find the trip's Retry row. `try_recv` errs
     // `Empty` when the queue is momentarily drained — the retry delay timer
     // is still pending — and that is the drain's end, not a failure.
     let mut retry_errors = Vec::new();
     loop {
-        match events.try_next() {
-            Ok(Some(Ok(ThreadEvent::Retry(status))))
+        match events.try_recv() {
+            Ok(Ok(ThreadEvent::Retry(status)))
                 if status.last_error.contains("generation loop detected") =>
             {
                 retry_errors.push(status);
             }
-            Ok(Some(Ok(ThreadEvent::Stop(..)))) => break,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
+            Ok(Ok(ThreadEvent::Stop(..))) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
         }
     }
     assert_eq!(
@@ -1349,7 +1349,7 @@ async fn test_generation_loop_guard_resets_when_text_changes(cx: &mut TestAppCon
         ..
     } = setup(cx, TestModel::Fake).await;
 
-    let mut events = thread
+    let events = thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["Say something"], cx)
         })
