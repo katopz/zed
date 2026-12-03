@@ -1,0 +1,894 @@
+use super::*;
+
+/// A job's private checkout and the repo it belongs to.
+#[derive(Debug)]
+pub(super) struct Worktree {
+    pub(super) repo: PathBuf,
+    pub(super) path: PathBuf,
+}
+
+impl Worktree {
+    // An explicit suffix, not `Path::with_extension`: repo names may carry
+    // dots (`validate_name` allows them) and with_extension would rewrite
+    // everything after the last one instead of appending.
+    fn target_dir(&self) -> PathBuf {
+        worktree_target_dir(&self.path)
+    }
+}
+
+fn worktree_target_dir(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.set_file_name(format!("{name}.target"));
+    path
+}
+
+/// The `rig status` suffix for a mirrored job, appended to its title: `, mirror:
+/// 2 siblings`. Empty without a mirror, so a plain line is byte-identical.
+pub(super) fn mirror_column(mirror: Option<&str>) -> String {
+    let count = mirror.map_or(0, |mirror| {
+        mirror
+            .split(',')
+            .filter(|entry| !entry.trim().is_empty())
+            .count()
+    });
+    match count {
+        0 => String::new(),
+        1 => ", mirror: 1 sibling".to_string(),
+        count => format!(", mirror: {count} siblings"),
+    }
+}
+
+/// Everything a job's worktree flag bought it: the primary checkout, the
+/// sibling checkouts a `--mirror` pinned beside it, and — for a mirror — the
+/// per-job root they all live under. The primary's `repo`/`path` sit directly
+/// on the handle because every consumer (cwd, target dir, log line) wants the
+/// primary and only cleanup walks the siblings.
+#[derive(Debug)]
+pub(super) struct Checkout {
+    pub(super) repo: PathBuf,
+    pub(super) path: PathBuf,
+    /// Mirrored siblings in declared order: what was asked, and where it landed.
+    pub(super) siblings: Vec<(mirror::Target, Worktree)>,
+    /// The per-job mirror root, which is also the job's cwd. `None` is the
+    /// issue-087 beside-repo layout.
+    pub(super) root: Option<PathBuf>,
+}
+
+impl Checkout {
+    /// Every worktree this job owns, primary first. The primary is
+    /// materialized from this handle's own `repo`/`path` (two path clones,
+    /// once per cleanup) because the handle keeps them flattened.
+    fn worktrees(&self) -> impl Iterator<Item = Worktree> + '_ {
+        std::iter::once(Worktree {
+            repo: self.repo.clone(),
+            path: self.path.clone(),
+        })
+        .chain(self.siblings.iter().map(|(_, worktree)| Worktree {
+            repo: worktree.repo.clone(),
+            path: worktree.path.clone(),
+        }))
+    }
+
+    /// `CARGO_TARGET_DIR` for a build in the primary.
+    pub(super) fn target_dir(&self) -> PathBuf {
+        worktree_target_dir(&self.path)
+    }
+
+    /// `<repo>=<target dir>` per worktree, primary first — how a gate script
+    /// finds a sibling's own target dir when it builds inside that sibling.
+    fn target_dirs(&self) -> Vec<(String, PathBuf)> {
+        let primary_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::iter::once((primary_name, self.target_dir()))
+            .chain(
+                self.siblings
+                    .iter()
+                    .map(|(target, worktree)| (target.repo.clone(), worktree.target_dir())),
+            )
+            .collect()
+    }
+
+    /// [`Self::target_dirs`] as one `repo=<dir>` line, space-separated.
+    pub(super) fn target_dirs_env(&self) -> String {
+        self.target_dirs()
+            .into_iter()
+            .map(|(repo, dir)| format!("{repo}={}", dir.display()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Fetches (best-effort) then adds a detached worktree of `repo_path` at
+/// `path`, checked out at `sha`.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn add_worktree(repo_path: &Path, path: &Path, sha: &str) -> Result<()> {
+    // The 2026-11-15 bmo lesson: a job queued at a just-pushed sha fails
+    // `git worktree add` when this clone has not fetched since the push.
+    // A repo whose remote is down still works for the shas it already has.
+    crate::command("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["fetch", "--quiet", "origin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+    let status = crate::command("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["worktree", "add", "--detach"])
+        .arg(path)
+        .arg(sha)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "git worktree add {sha} failed in {}",
+        repo_path.display()
+    );
+    Ok(())
+}
+
+/// Removes each worktree from its repo's registry and disk, with its target
+/// dir. Best-effort throughout: a cleanup failure must not mask the job's
+/// own outcome, and leftover debris is refused by name on the next clash.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn remove_worktrees(worktrees: impl IntoIterator<Item = Worktree>) {
+    for worktree in worktrees {
+        let git = |args: &[&str]| {
+            let mut command = crate::command("git");
+            command
+                .arg("-C")
+                .arg(&worktree.repo)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        };
+        // Run inside the source repo: outside it git refuses, and the
+        // worktree stays registered after its folder is gone.
+        git(&["worktree", "remove", "--force"])
+            .arg(&worktree.path)
+            .status()
+            .ok();
+        fs::remove_dir_all(&worktree.path).ok();
+        fs::remove_dir_all(worktree.target_dir()).ok();
+        git(&["worktree", "prune"]).status().ok();
+    }
+}
+
+/// The isolation guarantee (issue 095, condition 2): inside a mirror, every
+/// `path` dep the primary's manifest names must stay in the mirror. Without a
+/// root (a plain 087 worktree) there is no mirror to leave, so it passes.
+fn ensure_isolated(
+    root: Option<&Path>,
+    primary_path: &Path,
+    primary_repo: &str,
+    siblings: &[mirror::Target],
+) -> Result<()> {
+    if root.is_none() {
+        return Ok(());
+    }
+    // A repo without a Cargo.toml (not Rust) has no path deps to check.
+    let manifest = match fs::read_to_string(primary_path.join("Cargo.toml")) {
+        Ok(manifest) => manifest,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("reading the primary's Cargo.toml"),
+    };
+    match mirror::undeclared_path_dep(&manifest, primary_repo, siblings) {
+        None => Ok(()),
+        Some(name) => bail!(
+            "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that leaves the \
+             mirror — add {name}@<sha> to --mirror (issue 095)",
+            primary_path.display()
+        ),
+    }
+}
+
+impl Mailroom {
+    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn prepare_worktree(
+        &self,
+        spec: &JobSpec,
+    ) -> Result<(Option<PathBuf>, Option<Checkout>)> {
+        let Some(target) = &spec.worktree else {
+            return Ok((spec.cwd.clone().map(PathBuf::from), None));
+        };
+        let (repo, _sha) = target
+            .split_once('@')
+            .context("--worktree needs repo@sha")?;
+        validate_name(repo)?;
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .context("no home directory")?;
+        self.prepare_worktree_under(
+            spec,
+            &[PathBuf::from(&home).join("git"), PathBuf::from("E:/git")],
+        )
+    }
+
+    // The roots parameter exists for tests: real lookup reads $HOME, and
+    // process-global env mutation under a parallel harness is not allowed.
+    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+    #[allow(clippy::disallowed_methods)]
+    fn prepare_worktree_under(
+        &self,
+        spec: &JobSpec,
+        roots: &[PathBuf],
+    ) -> Result<(Option<PathBuf>, Option<Checkout>)> {
+        let worktree = spec
+            .worktree
+            .as_deref()
+            .context("--worktree needs repo@sha")?;
+        let primary = mirror::Target::parse(worktree).context("--worktree needs repo@sha")?;
+        let repo = primary.repo.as_str();
+        // The sibling cap is a submit-side gate (`--allow-big-mirror` is not on
+        // the wire); everything structural is re-checked here, because a spec
+        // can arrive from any build.
+        let siblings = match &spec.mirror {
+            Some(mirror) => {
+                mirror::validate(Some(worktree), mirror, true).context("preparing the worktree")?
+            }
+            None => Vec::new(),
+        };
+        let find_repo = |name: &str| {
+            roots
+                .iter()
+                .map(|root| root.join(name))
+                .find(|path| path.join(".git").exists())
+                .with_context(|| format!("repo {name} not found under the git roots"))
+        };
+        let repo_path = find_repo(repo)?;
+        let id8: String = spec.id.chars().take(8).collect();
+        // Issue 087: fleet repos resolve siblings by relative path
+        // (`../seal-std`, `../../riir-shader`), which resolve against the
+        // worktree's location — under the temp dir there are no siblings.
+        // Beside the source repo, `../<sibling>` reaches the real checkouts.
+        //
+        // Issue 095: a MIRROR changes that layout instead of adding to it.
+        // Primary and siblings all go under one per-job root as `<root>/<repo>`,
+        // so `../lib` from the primary lands on the mirrored `lib` — and a dep
+        // that climbs further (`../../live`) is caught below, never resolved.
+        let repo_parent = repo_path.parent().context("repo parent")?;
+        let root = match siblings.is_empty() {
+            true => None,
+            false => Some(repo_parent.join(format!(".agent-mail-mirror-{id8}"))),
+        };
+        let worktree_path = |name: &str| match &root {
+            Some(root) => root.join(name),
+            None => repo_parent.join(format!("{name}-job-{id8}")),
+        };
+        let primary_path = worktree_path(repo);
+        anyhow::ensure!(
+            !primary_path.exists(),
+            "worktree path {} already exists; remove it (or a crashed job's debris) and retry",
+            primary_path.display()
+        );
+        // A mirror's worktrees are all inside its root, so one check on the
+        // root is what keeps a crashed job's mirror from being built into.
+        if let Some(root) = &root {
+            anyhow::ensure!(
+                !root.exists(),
+                "mirror root {} already exists; remove it (or a crashed job's debris) and retry",
+                root.display()
+            );
+        }
+
+        // Primary first, then each sibling in declared order. Every worktree
+        // that lands is recorded, so whatever fails later takes them all back.
+        let mut added: Vec<Worktree> = Vec::new();
+        let mut mirrored: Vec<(mirror::Target, Worktree)> = Vec::new();
+        let built = add_worktree(&repo_path, &primary_path, &primary.sha)
+            .map(|_| {
+                added.push(Worktree {
+                    repo: repo_path.clone(),
+                    path: primary_path.clone(),
+                })
+            })
+            .and_then(|_| {
+                siblings.iter().try_for_each(|target| {
+                    let sibling_repo = find_repo(&target.repo)?;
+                    let path = worktree_path(&target.repo);
+                    add_worktree(&sibling_repo, &path, &target.sha)?;
+                    added.push(Worktree {
+                        repo: sibling_repo.clone(),
+                        path: path.clone(),
+                    });
+                    mirrored.push((
+                        target.clone(),
+                        Worktree {
+                            repo: sibling_repo,
+                            path,
+                        },
+                    ));
+                    Ok(())
+                })
+            });
+        // The isolation guarantee (condition 2), asked only once the whole
+        // mirror exists: nothing the primary's manifest names may point out
+        // of it. A plain worktree has no mirror to stay inside.
+        let outcome = built
+            .and_then(|_| ensure_isolated(root.as_deref(), &primary_path, repo, &siblings))
+            .map(|_| Checkout {
+                repo: repo_path,
+                path: primary_path.clone(),
+                siblings: mirrored,
+                root: root.clone(),
+            });
+        let checkout = match outcome {
+            Ok(checkout) => checkout,
+            Err(error) => {
+                // Rollback (condition 5): whatever landed goes away, root last.
+                remove_worktrees(added.drain(..));
+                if let Some(root) = &root {
+                    fs::remove_dir_all(root).ok();
+                }
+                return Err(error);
+            }
+        };
+        // A mirror's cwd is its ROOT — `cd <repo>` works from there; a plain
+        // worktree's cwd is the worktree itself (issue 093).
+        let cwd_base = root.unwrap_or_else(|| primary_path.clone());
+        let cwd = match &spec.cwd {
+            Some(sub) => cwd_base.join(sub),
+            None => cwd_base,
+        };
+        Ok((Some(cwd), Some(checkout)))
+    }
+
+    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+    #[allow(clippy::disallowed_methods)]
+    pub(super) fn cleanup_worktree(&self, worktree: Option<&Checkout>) {
+        let Some(checkout) = worktree else {
+            return;
+        };
+        remove_worktrees(checkout.worktrees());
+        // The mirror root goes last: it is the cwd, and holds every `.target`.
+        if let Some(root) = &checkout.root {
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    /// A worktree job may only run where `~/git/<repo>` resolves each of its
+    /// revisions. Asked ON the target — over SSH, or locally when the target
+    /// is this rig — in ONE bounded probe for the whole list (primary first,
+    /// then every `--mirror` sibling), so a refusal names the entry that
+    /// failed. Every name and revision is validated before it is interpolated
+    /// and quoted after (issue 095: the probe used to interpolate unquoted and
+    /// never check the sha at all).
+    pub fn ensure_worktree_resolvable(
+        &self,
+        target: &str,
+        worktree: &str,
+        mirror: Option<&str>,
+    ) -> Result<()> {
+        self.probe_resolvable_with(target, worktree, mirror, mirror::REMOTE_GIT_ROOT)
+    }
+
+    /// [`Self::ensure_worktree_resolvable`] against a chosen git root: the
+    /// root is a shell expression evaluated where the probe runs, which lets
+    /// tests point the local lane at a fixture instead of `$HOME/git`.
+    fn probe_resolvable_with(
+        &self,
+        target: &str,
+        worktree: &str,
+        mirror: Option<&str>,
+        git_root: &str,
+    ) -> Result<()> {
+        let targets = mirror::resolve_targets(worktree, mirror)?;
+        let command = mirror::probe_command(&targets, git_root)?;
+        let rigs = self.rigs()?;
+        let rig = rigs.rigs.get(target).context("unknown target rig")?;
+        let lines = if target == rigs.self_rig {
+            // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+            #[allow(clippy::disallowed_methods)]
+            let output = shell(&command).output()?;
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        } else {
+            let mut lines = Err(anyhow!("rig {target} has no ssh route"));
+            for route in &rig.ssh {
+                lines = self.ssh_lines(route, &command, mirror::PROBE_END);
+                if lines.is_ok() {
+                    break;
+                }
+            }
+            lines.context(format!(
+                "rig {target} is unreachable — cannot verify the worktree there"
+            ))?
+        };
+        mirror::probe_verdict(&lines, &targets, target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::tests::{git, job, rehome_room};
+
+    // ── Issue 087: the job worktree lives beside its repo ───────
+
+    fn worktree_repo_fixture(root: &std::path::Path) -> (String, std::path::PathBuf) {
+        let app = root.join("app");
+        let lib = root.join("lib");
+        fs::create_dir_all(app.join(".git")).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+        git(&app, &["init", "--quiet"]);
+        fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        git(&app, &["add", "."]);
+        git(&app, &["commit", "--quiet", "-m", "init"]);
+        let sha = git(&app, &["rev-parse", "HEAD"]);
+        (sha, lib)
+    }
+
+    #[test]
+    fn a_job_worktree_lands_beside_its_repo_so_sibling_path_deps_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        fs::create_dir_all(&git_root).unwrap();
+        let (sha, lib) = worktree_repo_fixture(&git_root);
+        let mut spec = job("01wtr000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{sha}"));
+
+        let (cwd, worktree) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let worktree = worktree.expect("worktree prepared");
+        assert_eq!(worktree.path.parent().unwrap(), git_root);
+        assert_eq!(
+            worktree.path.file_name().unwrap().to_string_lossy(),
+            format!("app-job-{}", spec.id.chars().take(8).collect::<String>())
+        );
+        // The sibling-safe property: `../lib` FROM the worktree resolves to
+        // the real checkout — the two-repo shape the %TEMP% placement broke.
+        assert_eq!(
+            std::fs::canonicalize(worktree.path.join("../lib")).unwrap(),
+            std::fs::canonicalize(&lib).unwrap()
+        );
+        assert_eq!(cwd.as_deref(), Some(worktree.path.as_path()));
+        // The dot-safety of the target dir: appended, not extension-rewritten.
+        assert_eq!(
+            worktree.target_dir(),
+            git_root.join(format!(
+                "app-job-{}.target",
+                spec.id.chars().take(8).collect::<String>()
+            ))
+        );
+        // Cleanup contract: the worktree and its target dir are gone.
+        room.cleanup_worktree(Some(&worktree));
+        assert!(!worktree.path.exists());
+        assert!(!worktree.target_dir().exists());
+    }
+
+    #[test]
+    fn a_worktree_path_clash_refuses_instead_of_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        fs::create_dir_all(&git_root).unwrap();
+        let (sha, _lib) = worktree_repo_fixture(&git_root);
+        let mut spec = job("01clh000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{sha}"));
+        // Debris from a crashed run occupies the spot this job would take.
+        fs::create_dir_all(git_root.join("app-job-01clh000")).unwrap();
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a clash must refuse");
+        assert!(
+            error.to_string().contains("already exists"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn worktree_target_dir_survives_dotted_repo_names() {
+        let worktree = Worktree {
+            repo: PathBuf::from("/roots/weird.dot").join("app.pkg"),
+            path: PathBuf::from("/roots/weird.dot").join("app.pkg-job-01ab"),
+        };
+        assert_eq!(
+            worktree.target_dir(),
+            PathBuf::from("/roots/weird.dot").join("app.pkg-job-01ab.target")
+        );
+    }
+
+    // ── Issue 095: `--mirror` pins the siblings under one per-job root ──
+
+    /// One committed file in a fresh repo at `path`, returning its sha.
+    fn committed_repo(path: &std::path::Path, manifest: &str) -> String {
+        fs::create_dir_all(path.join(".git")).unwrap();
+        git(path, &["init", "--quiet"]);
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+        git(path, &["add", "."]);
+        git(path, &["commit", "--quiet", "-m", "init"]);
+        git(path, &["rev-parse", "HEAD"])
+    }
+
+    struct MirrorFixture {
+        app_sha: String,
+        lib_sha: String,
+        render_sha: String,
+        /// The LIVE `lib` checkout — what a non-mirror build would resolve to.
+        live_lib: PathBuf,
+    }
+
+    /// `gitroot/{app,lib,render}`, each a real repo. `app` path-deps
+    /// `../lib`; `extra_deps` adds further `path = "…"` lines to its manifest.
+    fn mirror_repo_fixture(root: &std::path::Path, extra_deps: &str) -> MirrorFixture {
+        let app_manifest = format!(
+            "[package]\nname = \"app\"\n\n[dependencies]\nlib = {{ path = \"../lib\" }}\n{extra_deps}"
+        );
+        MirrorFixture {
+            app_sha: committed_repo(&root.join("app"), &app_manifest),
+            lib_sha: committed_repo(&root.join("lib"), "[package]\nname = \"lib\"\n"),
+            render_sha: committed_repo(&root.join("render"), "[package]\nname = \"render\"\n"),
+            live_lib: root.join("lib"),
+        }
+    }
+
+    /// The worktrees git still registers for `repo` (main checkout included).
+    fn registered_worktrees(repo: &std::path::Path) -> Vec<String> {
+        git(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .map(|line| line["worktree ".len()..].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_mirrored_job_puts_primary_and_siblings_under_one_per_job_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01mir000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let id8: String = spec.id.chars().take(8).collect();
+        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+
+        let (cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        // The layout: ONE per-job root beside the source repo, `<root>/<repo>`
+        // for the primary AND the sibling. Never mixed with the 087 shape.
+        assert_eq!(checkout.root.as_deref(), Some(root.as_path()));
+        assert_eq!(checkout.path, root.join("app"));
+        assert_eq!(checkout.repo, git_root.join("app"));
+        assert_eq!(checkout.siblings.len(), 1);
+        let (declared, sibling) = &checkout.siblings[0];
+        assert_eq!(declared.to_string(), format!("lib@{}", fixture.lib_sha));
+        assert_eq!(sibling.path, root.join("lib"));
+        assert_eq!(sibling.repo, git_root.join("lib"));
+        assert!(
+            !git_root.join("app-job-01mir000").exists(),
+            "no beside-repo worktree"
+        );
+        // The isolation property: `../lib` FROM the primary resolves to the
+        // MIRRORED lib, not the live checkout an 087 worktree would reach.
+        assert_eq!(
+            std::fs::canonicalize(checkout.path.join("../lib")).unwrap(),
+            std::fs::canonicalize(&root.join("lib")).unwrap()
+        );
+        assert_ne!(
+            std::fs::canonicalize(checkout.path.join("../lib")).unwrap(),
+            std::fs::canonicalize(&fixture.live_lib).unwrap()
+        );
+        // The mirror shape: cwd is the ROOT, so `cd app` resolves from it.
+        assert_eq!(cwd.as_deref(), Some(root.as_path()));
+        assert!(root.join("app").is_dir() && root.join("lib").is_dir());
+        // Each worktree has its own `.target`, dot-safe, all inside the root.
+        assert_eq!(checkout.target_dir(), root.join("app.target"));
+        assert_eq!(sibling.target_dir(), root.join("lib.target"));
+        assert_eq!(
+            checkout.target_dirs(),
+            vec![
+                ("app".into(), root.join("app.target")),
+                ("lib".into(), root.join("lib.target"))
+            ]
+        );
+        // Both repos registered exactly one extra worktree each.
+        assert_eq!(registered_worktrees(&checkout.repo).len(), 2);
+        assert_eq!(registered_worktrees(&sibling.repo).len(), 2);
+
+        // Teardown: primary + sibling + the root, and the registries are clean.
+        let primary_repo = checkout.repo.clone();
+        let sibling_repo = sibling.repo.clone();
+        room.cleanup_worktree(Some(&checkout));
+        assert!(!root.exists(), "the per-job root is gone, targets with it");
+        assert_eq!(registered_worktrees(&primary_repo).len(), 1);
+        assert_eq!(registered_worktrees(&sibling_repo).len(), 1);
+        // The live checkouts were never touched.
+        assert!(fixture.live_lib.join(".git").is_dir());
+    }
+
+    #[test]
+    fn a_mirror_joins_cwd_under_the_root_like_the_gate_scripts_expect() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01cwd000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        spec.cwd = Some("app/crates".into());
+        let (cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        // `--cwd DIR` joins under the ROOT (the mirrored shape), and the
+        // primary's manifest is still what the isolation check reads.
+        assert_eq!(
+            cwd,
+            checkout.root.as_ref().map(|root| root.join("app/crates"))
+        );
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    #[test]
+    fn an_undeclared_path_dep_fails_the_mirror_and_rolls_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        // A SECOND path dep (`../render`) that --mirror does not declare.
+        let fixture = mirror_repo_fixture(&git_root, "render = { path = \"../render\" }\n");
+        let mut spec = job("01und000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let id8: String = spec.id.chars().take(8).collect();
+        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("an undeclared sibling must fail hard");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("undeclared sibling \"render\""),
+            "the failure must name it: {message}"
+        );
+        assert!(message.contains("--mirror"), "{message}");
+        // Nothing survives the refusal — no root, no registered worktrees.
+        assert!(!root.exists(), "rolled back");
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("lib")).len(), 1);
+        assert!(git_root.join("render").is_dir(), "the live checkout stays");
+
+        // The same job with `render` declared passes: the gate is the list.
+        spec.mirror = Some(format!(
+            "lib@{},render@{}",
+            fixture.lib_sha, fixture.render_sha
+        ));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        room.cleanup_worktree(checkout.as_ref());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_path_dep_that_climbs_past_the_mirror_fails_even_when_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        // `../../lib` from `<root>/app` leaves the root for the LIVE lib.
+        let fixture = mirror_repo_fixture(&git_root, "live = { path = \"../../lib\" }\n");
+        let mut spec = job("01esc000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("an escape to a live checkout must fail");
+        assert!(
+            format!("{error:#}").contains("undeclared sibling \"lib\""),
+            "{error:#}"
+        );
+        assert!(
+            !git_root.join(".agent-mail-mirror-01esc0000").exists(),
+            "rolled back"
+        );
+    }
+
+    #[test]
+    fn a_failing_sibling_add_rolls_back_the_worktrees_already_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01rbk000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        // `lib` resolves; `render` is a repo whose sha is not there, so the
+        // SECOND sibling add fails after app and lib already landed.
+        spec.mirror = Some(format!(
+            "lib@{},render@{}",
+            fixture.lib_sha, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        ));
+        let id8: String = spec.id.chars().take(8).collect();
+        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a failing sibling add must fail the job");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("git worktree add") && message.contains("render"),
+            "names the sibling that failed: {message}"
+        );
+        // Rollback: app and lib are unregistered, the root is gone.
+        assert!(!root.exists(), "the root and every worktree in it are gone");
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("lib")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("render")).len(), 1);
+        // The retry is not blocked by debris.
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        room.cleanup_worktree(checkout.as_ref());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_mirror_root_clash_refuses_instead_of_building_into_debris() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01mcl000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        // Debris from a crashed run occupies the root this job would take.
+        fs::create_dir_all(git_root.join(".agent-mail-mirror-01mcl000")).unwrap();
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a clash must refuse");
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        // Nothing was added to any repo.
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+    }
+
+    #[test]
+    fn a_mirror_without_a_worktree_refuses_to_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        // A hand-built spec that never passed `rig run`: the queue door and
+        // the executor both refuse it.
+        let mut spec = job("01now000000000000000000000000001", Lane::Shared, 0.0);
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        spec.worktree = None;
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("--mirror needs --worktree");
+        assert!(format!("{error:#}").contains("--worktree"), "{error:#}");
+        assert!(
+            room.enqueue_job(&spec).is_err(),
+            "refused at the queue door too"
+        );
+        assert!(
+            !room
+                .jobs_dir("queue")
+                .join(format!("{}.json", spec.id))
+                .exists()
+        );
+    }
+
+    // ── Issue 095: one bounded resolvability probe for the whole list ──
+
+    #[test]
+    fn the_probe_runs_the_whole_list_in_one_command_on_this_rig() {
+        let (dir, room) = rehome_room();
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let worktree = format!("app@{}", fixture.app_sha);
+        // Every target resolves: one local probe, no ssh route involved.
+        room.probe_resolvable_with(
+            "bmo",
+            &worktree,
+            Some(&format!("lib@{}", fixture.lib_sha)),
+            &git_root.display().to_string(),
+        )
+        .unwrap();
+        // The sha-validation fix: a revision the probe would have
+        // interpolated unchecked now refuses before anything runs.
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                &format!("app@{};id", fixture.app_sha),
+                None,
+                &git_root.display().to_string(),
+            )
+            .expect_err("a bad revision must refuse");
+        assert!(
+            format!("{error:#}").contains("invalid revision"),
+            "{error:#}"
+        );
+        // An unresolvable sibling is named by the probe itself.
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                &worktree,
+                Some("lib@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                &git_root.display().to_string(),
+            )
+            .expect_err("a missing sha must refuse");
+        assert!(
+            format!("{error:#}")
+                .contains("rig bmo cannot resolve lib@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            "{error:#}"
+        );
+        // A repo that is not on the rig at all.
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                &worktree,
+                Some("nope@abc"),
+                &git_root.display().to_string(),
+            )
+            .expect_err("a missing repo must refuse");
+        assert!(
+            format!("{error:#}").contains("rig bmo cannot resolve nope@abc"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_probe_refuses_a_mirror_sibling_a_move_would_need() {
+        // `move_job_local` re-validates resolvability on the target through
+        // this probe before its atomic re-home. The move itself needs live
+        // rig routes (`rig::status`), so what is pinned here is the refusal
+        // the move surfaces: the whole list, naming the sibling that fails.
+        let (dir, room) = rehome_room();
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01prb000000000000000000000000001", Lane::Shared, 0.0);
+        spec.movable = true;
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        // `render` exists on this rig, but not at that sha.
+        spec.mirror = Some(format!(
+            "lib@{},render@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            fixture.lib_sha
+        ));
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        write_json(
+            &room.jobs_dir("queue").join(format!("{}.json", spec.id)),
+            &spec,
+        )
+        .unwrap();
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                spec.worktree.as_deref().unwrap(),
+                spec.mirror.as_deref(),
+                &git_root.display().to_string(),
+            )
+            .expect_err("the move must refuse");
+        assert!(
+            format!("{error:#}").contains("cannot resolve render@deadbeef"),
+            "{error:#}"
+        );
+        // The queue still holds the spec, untouched.
+        assert!(
+            room.jobs_dir("queue")
+                .join(format!("{}.json", spec.id))
+                .exists()
+        );
+    }
+}

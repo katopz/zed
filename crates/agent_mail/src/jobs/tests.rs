@@ -1,0 +1,2629 @@
+#[test]
+fn progress_notices_never_wake_terminal_keeps_configured_mode() {
+    use super::{NoticeKind, notice_mode};
+    for configured in [MailMode::Urgent, MailMode::Steering, MailMode::Fyi] {
+        assert_eq!(notice_mode(NoticeKind::Progress, configured), MailMode::Fyi);
+        assert_eq!(notice_mode(NoticeKind::Terminal, configured), configured);
+    }
+}
+
+use super::*;
+use crate::verify::{Baseline, BaselineNumber};
+
+/// The no-tenant-configureation baseline for `admit` (issue 088): what
+/// every call passed before quotas existed.
+const NO_QUOTAS: crate::tenant::TenantQuotas = BTreeMap::new();
+
+pub(super) fn job(id: &str, lane: Lane, cores: f64) -> JobSpec {
+    JobSpec {
+        id: id.into(),
+        lane,
+        title: id.into(),
+        argv: vec!["true".into()],
+        payload_declared: Vec::new(),
+        cwd: None,
+        needs: Needs {
+            cores,
+            mem_gb: 1.0,
+            ..Needs::default()
+        },
+        key: None,
+        notify: None,
+        notify_mode: MailMode::Queued,
+        timeout_secs: None,
+        worktree: None,
+        mirror: None,
+        verify: None,
+        result_path: None,
+        est_secs: None,
+        urgent: false,
+        movable: false,
+        moved_from: None,
+        tenant: None,
+        submitted_at: now(),
+    }
+}
+
+fn capacity(cores: f64, load: f64) -> Capacity {
+    Capacity {
+        cores,
+        load1: Some(load),
+        mem_free_gb: Some(64.0),
+        gpu_free_gb: None,
+    }
+}
+
+#[test]
+fn shared_jobs_admit_by_resources_and_backfill() {
+    let queue = [
+        job("a", Lane::Shared, 8.0),
+        job("b", Lane::Shared, 20.0),
+        job("c", Lane::Shared, 4.0),
+    ];
+    // 16 cores, load 2: a (8) fits, b (20) cannot, c (4) backfills.
+    assert_eq!(
+        admit(&queue, &[], &capacity(16.0, 2.0), false, true, &NO_QUOTAS),
+        vec!["a", "c"]
+    );
+    // Declared reservations count even before the load shows them.
+    let running = [job("r", Lane::Shared, 12.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(16.0, 0.0),
+            false,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["c"]
+    );
+}
+
+#[test]
+fn exclusive_waits_for_an_empty_quiet_cooled_rig_and_blocks_the_line() {
+    let queue = [job("x", Lane::Exclusive, 1.0), job("s", Lane::Shared, 1.0)];
+    let idle = capacity(16.0, 0.0);
+    assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["x"]);
+    assert!(
+        admit(&queue, &[], &idle, false, true, &NO_QUOTAS).is_empty(),
+        "not quiet: nothing starts, not even the shared job behind it"
+    );
+    assert!(
+        admit(&queue, &[], &idle, true, false, &NO_QUOTAS).is_empty(),
+        "still cooling down"
+    );
+    let running = [job("r", Lane::Shared, 1.0)];
+    assert!(
+        admit(&queue, &running, &idle, true, true, &NO_QUOTAS).is_empty(),
+        "waits for running jobs to drain"
+    );
+    // A shared job AHEAD of the exclusive one may still start.
+    let queue = [job("s", Lane::Shared, 1.0), job("x", Lane::Exclusive, 1.0)];
+    assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["s"]);
+    // While an exclusive job runs, nothing else does.
+    let running = [job("x0", Lane::Exclusive, 1.0)];
+    assert!(
+        admit(
+            &[job("s", Lane::Shared, 1.0)],
+            &running,
+            &idle,
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn gpu_free_falls_back_to_unified_memory_on_macos() {
+    let nvidia = [crate::rig::Gpu {
+        name: "RTX".into(),
+        util_pct: 0.0,
+        mem_used_gb: 4.0,
+        mem_total_gb: 24.0,
+    }];
+    // Discrete GPU wins over the unified-memory number.
+    assert_eq!(
+        crate::rig::gpu_free_from(&nvidia, true, Some(77.0)),
+        Some(20.0)
+    );
+    // macOS with no discrete GPU: free RAM IS free GPU (issue 079).
+    assert_eq!(crate::rig::gpu_free_from(&[], true, Some(77.0)), Some(77.0));
+    assert_eq!(crate::rig::gpu_free_from(&[], true, None), None);
+    // Not macOS, no discrete GPU: None (the silent-wait class the
+    // enqueue refusal covers).
+    assert_eq!(crate::rig::gpu_free_from(&[], false, Some(77.0)), None);
+    assert_eq!(
+        crate::rig::gpu_free_from(&nvidia, false, Some(77.0)),
+        Some(20.0)
+    );
+}
+
+#[test]
+fn gpu_ask_against_an_incapable_rig_refuses_at_enqueue() {
+    // The measured incident: `--gpu-mem 12` queued 5 h on a quiet rig.
+    assert!(ensure_gpu_ask_servable(12.0, false).is_err());
+    // Capable rigs (macOS unified memory, nvidia-smi) accept it.
+    assert!(ensure_gpu_ask_servable(12.0, true).is_ok());
+    // No ask: never refused, capable or not.
+    assert!(ensure_gpu_ask_servable(0.0, false).is_ok());
+    let error = format!("{}", ensure_gpu_ask_servable(12.0, false).unwrap_err());
+    assert!(error.contains("--gpu-mem"), "{error}");
+}
+
+#[test]
+fn blocking_axis_names_cores_memory_then_gpu() {
+    let mut gpu_job = job("g", Lane::Shared, 1.0);
+    gpu_job.needs.gpu_mem_gb = 10.0;
+    gpu_job.needs.mem_gb = 4.0;
+    // GPU ask vs None reads gpu-memory only when cores/memory pass.
+    assert_eq!(
+        blocking_axis(&gpu_job.needs, &capacity(16.0, 0.0), &Needs::default()),
+        Some("gpu-memory")
+    );
+    // Cores blocks first.
+    assert_eq!(
+        blocking_axis(&gpu_job.needs, &capacity(16.0, 16.0), &Needs::default()),
+        Some("cores")
+    );
+    // Memory blocks before GPU.
+    let mut tight = capacity(16.0, 0.0);
+    tight.mem_free_gb = Some(2.0);
+    assert_eq!(
+        blocking_axis(&gpu_job.needs, &tight, &Needs::default()),
+        Some("memory")
+    );
+    // Everything passing: no axis.
+    let mut fine = capacity(16.0, 0.0);
+    fine.gpu_free_gb = Some(20.0);
+    assert_eq!(
+        blocking_axis(&gpu_job.needs, &fine, &Needs::default()),
+        None
+    );
+    // Reserved GPU on the running set narrows the free band.
+    let reserved = Needs {
+        gpu_mem_gb: 15.0,
+        ..Needs::default()
+    };
+    assert_eq!(
+        blocking_axis(&gpu_job.needs, &fine, &reserved),
+        Some("gpu-memory")
+    );
+}
+
+#[test]
+fn gpu_jobs_need_free_gpu_memory() {
+    let mut gpu_job = job("g", Lane::Shared, 1.0);
+    gpu_job.needs.gpu_mem_gb = 10.0;
+    let mut capacity = capacity(16.0, 0.0);
+    assert!(
+        !fits(&gpu_job.needs, &capacity, &Needs::default()),
+        "no GPU"
+    );
+    capacity.gpu_free_gb = Some(20.0);
+    assert!(fits(&gpu_job.needs, &capacity, &Needs::default()));
+    let reserved = Needs {
+        gpu_mem_gb: 15.0,
+        ..Needs::default()
+    };
+    assert!(!fits(&gpu_job.needs, &capacity, &reserved));
+}
+
+#[test]
+fn durations_parse() {
+    assert_eq!(parse_duration("90s").unwrap(), Duration::from_secs(90));
+    assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
+    assert!(parse_duration("5").is_err());
+    assert!(parse_duration("5w").is_err());
+}
+
+#[test]
+fn secs_format_round_trips_through_parse_duration() {
+    for secs in [45, 60, 1_800, 3_600, 7_200, 86_400, 3 * TIER_DAYS_SECS] {
+        assert_eq!(parse_duration(&format_secs(secs)).unwrap().as_secs(), secs);
+    }
+    assert_eq!(format_secs(45), "45s");
+    assert_eq!(format_secs(1_800), "30m");
+    assert_eq!(format_secs(7_200), "2h");
+    assert_eq!(format_secs(3 * TIER_DAYS_SECS), "3d");
+}
+
+#[test]
+fn tiers_map_from_estimates() {
+    assert_eq!(job_tier(None), JobTier::Hours);
+    assert_eq!(job_tier(Some(0)), JobTier::Minutes);
+    assert_eq!(job_tier(Some(59)), JobTier::Minutes);
+    assert_eq!(job_tier(Some(60)), JobTier::Hours);
+    assert_eq!(job_tier(Some(86_399)), JobTier::Hours);
+    assert_eq!(job_tier(Some(86_400)), JobTier::Days);
+}
+
+#[test]
+fn queue_sorts_urgent_first_then_tier_then_shortest() {
+    let estimated = |id: &str, lane: Lane, est_secs: u64, submitted_at: &str| {
+        let mut job = job(id, lane, 1.0);
+        job.est_secs = Some(est_secs);
+        job.submitted_at = submitted_at.into();
+        job
+    };
+    let mut queue = vec![
+        estimated("old-days", Lane::Exclusive, 3 * TIER_DAYS_SECS, "t1"),
+        estimated("probe", Lane::Exclusive, 45, "t2"),
+        estimated("canary", Lane::Exclusive, 30 * 60, "t3"),
+        job("unknown", Lane::Shared, 1.0),
+        estimated("sweep", Lane::Shared, 15 * 60, "t5"),
+    ];
+    queue[3].submitted_at = "t4".into();
+    sort_queue(&mut queue);
+    let ids: Vec<&str> = queue.iter().map(|job| job.id.as_str()).collect();
+    // Minutes tier first, then the hour tier shortest-first (an
+    // un-estimated job counts as a 1 h placeholder), days last — even
+    // though the days job was submitted first.
+    assert_eq!(ids, ["probe", "sweep", "canary", "unknown", "old-days"]);
+}
+
+#[test]
+fn urgent_jobs_jump_every_tier_and_stay_fifo() {
+    let mut queue = vec![
+        {
+            let mut job = job("days", Lane::Exclusive, 1.0);
+            job.est_secs = Some(5 * TIER_DAYS_SECS);
+            job.submitted_at = "t1".into();
+            job
+        },
+        {
+            let mut job = job("probe", Lane::Exclusive, 1.0);
+            job.est_secs = Some(10);
+            job.submitted_at = "t2".into();
+            job
+        },
+        {
+            let mut job = job("u1", Lane::Exclusive, 1.0);
+            job.urgent = true;
+            job.submitted_at = "t3".into();
+            job
+        },
+        {
+            let mut job = job("u2", Lane::Shared, 1.0);
+            job.urgent = true;
+            job.est_secs = Some(1);
+            job.submitted_at = "t4".into();
+            job
+        },
+    ];
+    sort_queue(&mut queue);
+    let ids: Vec<&str> = queue.iter().map(|job| job.id.as_str()).collect();
+    // Urgents run FIFO by submission (u2's tiny estimate is ignored —
+    // the human approval already ranked them); everything else keeps
+    // the tier order behind them.
+    assert_eq!(ids, ["u1", "u2", "probe", "days"]);
+}
+
+#[test]
+fn set_job_est_retiers_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let mut early = job("q-early", Lane::Exclusive, 1.0);
+    early.est_secs = Some(30 * 60);
+    early.submitted_at = "2026-11-12T01:00:00+00:00".into();
+    let mut late = job("q-late", Lane::Shared, 1.0);
+    late.est_secs = Some(6 * 3600);
+    late.submitted_at = "2026-11-12T02:00:00+00:00".into();
+    for spec in [&early, &late] {
+        write_json(
+            &room.jobs_dir("queue").join(format!("{}.json", spec.id)),
+            spec,
+        )
+        .unwrap();
+    }
+    // A 45 s estimate plus the urgent jump puts the hour-old last job
+    // first — without touching its id, key, or notify.
+    let verdict = room.set_job_est("q-late", Some(45), Some(true)).unwrap();
+    assert!(verdict.contains("#1 of 2"), "{verdict}");
+    let spec: JobSpec = read_json(&room.jobs_dir("queue").join("q-late.json")).unwrap();
+    assert_eq!(spec.est_secs, Some(45));
+    assert!(spec.urgent);
+    assert_eq!(spec.submitted_at, "2026-11-12T02:00:00+00:00");
+    // Unknown id and no-op set are refused.
+    assert!(room.set_job_est("nope", Some(45), None).is_err());
+    assert!(room.set_job_est("q-late", None, None).is_err());
+}
+
+#[test]
+fn job_lines_decode_from_pre_structured_probes() {
+    // Probes from older builds carry only `id` and `text`.
+    let line: JobLine =
+        serde_json::from_str(r#"{"id":"j1","text":"j1e80 Exclusive 5 min · bench · for a@m3"}"#)
+            .unwrap();
+    assert_eq!(line.title, None);
+    assert_eq!(line.lane, None);
+    assert_eq!(line.position, None);
+    assert_eq!(line.minutes, None);
+    assert_eq!(line.notify, None);
+    assert_eq!(line.poisoned, 0);
+    // Newer probes carry the structured fields alongside `text`.
+    let line: JobLine = serde_json::from_str(
+        r#"{"id":"j1","text":"j1e80 Exclusive 5 min · bench · for a@m3",
+            "title":"bench","lane":"Exclusive","minutes":5,
+            "notify":"a@m3","poisoned":2}"#,
+    )
+    .unwrap();
+    assert_eq!(line.title.as_deref(), Some("bench"));
+    assert_eq!(line.lane.as_deref(), Some("Exclusive"));
+    assert_eq!(line.minutes, Some(5));
+    assert_eq!(line.notify.as_deref(), Some("a@m3"));
+    assert_eq!(line.poisoned, 2);
+}
+
+#[test]
+fn job_keys_dedupe_and_subscribe() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let first = KeyClaim {
+        key: "bench:riir-ai@abc:prefill".into(),
+        rig: "bmo".into(),
+        id: "j1".into(),
+        notify: Some("a@m3".into()),
+        tenant: None,
+    };
+    assert_eq!(room.claim_key(&first).unwrap(), KeyOutcome::Claimed);
+    let second = KeyClaim {
+        rig: "4090".into(),
+        id: "j2".into(),
+        notify: Some("b@amo".into()),
+        ..first.clone()
+    };
+    assert_eq!(
+        room.claim_key(&second).unwrap(),
+        KeyOutcome::Duplicate {
+            rig: "bmo".into(),
+            id: "j1".into()
+        }
+    );
+    let record: KeyRecord = read_json(
+        &dir.path()
+            .join("jobs/keys")
+            .join(format!("{}.json", key_file_name(&first.key))),
+    )
+    .unwrap();
+    assert_eq!(record.subscribers, vec!["b@amo".to_string()]);
+    room.release_key(&first.key, "done").unwrap();
+    assert_eq!(
+        room.claim_key(&second).unwrap(),
+        KeyOutcome::Claimed,
+        "released keys are free again"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_runs_a_job_end_to_end_with_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let mut spec = job("01job000000000000000000000000001", Lane::Shared, 0.0);
+    spec.argv = vec!["echo hello-from-job".into()];
+    let queue = dir.path().join("jobs/queue");
+    fs::create_dir_all(&queue).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/running")).unwrap();
+    write_json(&queue.join(format!("{}.json", spec.id)), &spec).unwrap();
+    // Run the executor in-process instead of detached.
+    fs::rename(
+        queue.join(format!("{}.json", spec.id)),
+        dir.path()
+            .join("jobs/running")
+            .join(format!("{}.starting", spec.id)),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+    room.execute_job(&spec.id).unwrap();
+    let record: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    assert_eq!(record.outcome.as_deref(), Some("done"));
+    assert_eq!(record.exit_code, Some(0));
+    assert!(
+        room.job_log(&spec.id, 5)
+            .unwrap()
+            .contains("hello-from-job")
+    );
+    // Issue 093: every job log discloses where the child ran, before any
+    // script output — a contract violation reads in seconds, not source.
+    let log = room.job_log(&spec.id, 5).unwrap();
+    assert!(log.contains("# cwd: "), "log missing the cwd line: {log}");
+    assert!(
+        !log.contains("# worktree:"),
+        "plain job must not claim a worktree: {log}"
+    );
+}
+
+#[allow(clippy::disallowed_methods)]
+pub(super) fn git(repo: &std::path::Path, args: &[&str]) -> String {
+    let output = crate::command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@test")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@test")
+        .output()
+        .expect("git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn enqueue_refuses_a_structurally_bad_mirror_but_not_a_large_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    // Duplicate siblings: refused at the queue door, never admitted.
+    let mut spec = job("01dup000000000000000000000000001", Lane::Shared, 0.0);
+    spec.worktree = Some("app@a".into());
+    spec.mirror = Some("lib@b,lib@c".into());
+    let error = room.enqueue_job(&spec).expect_err("duplicate siblings");
+    assert!(
+        format!("{error:#}").contains("duplicate mirror sibling lib"),
+        "{error:#}"
+    );
+    assert!(
+        !room
+            .jobs_dir("queue")
+            .join(format!("{}.json", spec.id))
+            .exists()
+    );
+    // The cap is a submit-side decision (--allow-big-mirror is not on the
+    // wire): nine siblings are admitted here, refused only in `rig run`.
+    let nine: Vec<String> = (0..9).map(|index| format!("s{index}@sha")).collect();
+    let mut big = job("01big000000000000000000000000001", Lane::Shared, 0.0);
+    big.worktree = Some("app@a".into());
+    big.mirror = Some(nine.join(","));
+    // The queue file is written before the scheduler runs; on this embedded
+    // test host only the START is refused, which says nothing about the
+    // mirror. A mirror refusal here would name the cap.
+    if let Err(error) = room.enqueue_job(&big) {
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("mirror") && !message.contains("cap"),
+            "the cap must not be re-applied at the queue door: {message}"
+        );
+    }
+    assert!(
+        room.jobs_dir("queue")
+            .join(format!("{}.json", big.id))
+            .exists(),
+        "a large mirror is queued; the cap is submit-side"
+    );
+}
+
+// ── Issue 095: the mirror set joins the key identity ──
+
+#[test]
+fn the_mirror_set_joins_the_key_identity_through_the_referee() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let mut first = job("01ka00000000000000000000000000001", Lane::Shared, 0.0);
+    first.key = Some("bench".into());
+    first.worktree = Some("app@a".into());
+    first.mirror = Some("lib@b,render@d".into());
+    // Same --key, one sibling sha different: another run, never a shared one.
+    let mut second = first.clone();
+    second.id = "01kb00000000000000000000000000001".into();
+    second.mirror = Some("lib@c,render@d".into());
+    // Same set, reverse order: the SAME run (a mirror is a set).
+    let mut third = first.clone();
+    third.id = "01kc00000000000000000000000000001".into();
+    third.mirror = Some("render@d,lib@b".into());
+    let key = first.referee_key().expect("a keyed job");
+    let claim = |spec: &JobSpec| KeyClaim {
+        key: spec.referee_key().expect("a keyed job"),
+        rig: "amo".into(),
+        id: spec.id.clone(),
+        notify: None,
+        tenant: None,
+    };
+    assert_eq!(room.claim_key(&claim(&first)).unwrap(), KeyOutcome::Claimed);
+    assert_eq!(
+        room.claim_key(&claim(&second)).unwrap(),
+        KeyOutcome::Claimed,
+        "same --key, different mirror: two runs"
+    );
+    assert_eq!(
+        room.claim_key(&claim(&third)).unwrap(),
+        KeyOutcome::Duplicate {
+            rig: "amo".into(),
+            id: first.id.clone()
+        }
+    );
+    // The user's key is untouched on the spec — mail still says `bench`.
+    assert_eq!(first.key.as_deref(), Some("bench"));
+    assert!(key.starts_with("bench|mirror:"));
+}
+
+#[test]
+fn a_plain_keyed_job_keeps_its_key_verbatim_and_still_releases_it() {
+    // The regression this pins: folding the mirror into the referee key
+    // once made a NON-mirror job's key resolve to None, so finish/cancel
+    // silently stopped releasing it and a resubmit read DUPLICATE for
+    // two days.
+    let (_dir, room) = rehome_room();
+    let mut spec = job("01plk000000000000000000000000001", Lane::Shared, 0.0);
+    spec.key = Some("bench-plain".into());
+    spec.worktree = Some("app@a".into());
+    assert_eq!(spec.referee_key().as_deref(), Some("bench-plain"));
+    let mut bare = spec.clone();
+    bare.worktree = None;
+    assert_eq!(bare.referee_key().as_deref(), Some("bench-plain"));
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    write_json(
+        &room.jobs_dir("queue").join(format!("{}.json", spec.id)),
+        &spec,
+    )
+    .unwrap();
+    let key = spec.referee_key().unwrap();
+    room.claim_key(&KeyClaim {
+        key: key.clone(),
+        rig: "bmo".into(),
+        id: spec.id.clone(),
+        notify: None,
+        tenant: None,
+    })
+    .unwrap();
+    // Cancelling the queued job frees the key again.
+    room.cancel_job(&spec.id).unwrap();
+    assert!(
+        !room
+            .jobs_dir("keys")
+            .join(format!("{}.json", key_file_name(&key)))
+            .exists(),
+        "a plain keyed job releases its key on cancel"
+    );
+}
+
+// ── Issue 095: surfaces ──
+
+#[test]
+fn unset_mirror_records_serialize_byte_identically_and_a_mirror_survives_the_wire() {
+    let plain = job("01byi000000000000000000000000001", Lane::Shared, 1.0);
+    let bytes = String::from_utf8(serde_json::to_vec(&plain).unwrap()).unwrap();
+    assert!(!bytes.contains("mirror"), "{bytes}");
+    // A spec written before mirrors existed still decodes.
+    let decoded: JobSpec = serde_json::from_str(
+        r#"{"id":"x","lane":"shared","title":"t","argv":["true"],"notify_mode":"queued","submitted_at":"t"}"#,
+    )
+    .unwrap();
+    assert_eq!(decoded.mirror, None);
+    // A mirrored spec round-trips through `rig enqueue`'s payload.
+    let mut mirrored = plain.clone();
+    mirrored.worktree = Some("app@a".into());
+    mirrored.mirror = Some("lib@b,render@c".into());
+    let wire = encode_spec(&mirrored).unwrap();
+    let back: JobSpec = decode(&wire).unwrap();
+    assert_eq!(back.mirror.as_deref(), Some("lib@b,render@c"));
+    assert_eq!(back.worktree.as_deref(), Some("app@a"));
+    // The 087 layout is pinned separately and untouched: no mirror, no
+    // root, and the serialized form carries no mirror key at all.
+    assert_eq!(plain.mirror, None);
+}
+
+#[test]
+fn rig_status_lines_carry_the_mirror_sibling_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    let queued_dir = dir.path().join("jobs/queue");
+    fs::create_dir_all(&queued_dir).unwrap();
+    let mut mirrored = job("01sta000000000000000000000000001", Lane::Shared, 1.0);
+    mirrored.title = "gate".into();
+    mirrored.worktree = Some("app@a".into());
+    mirrored.mirror = Some("lib@b,render@c".into());
+    write_json(&queued_dir.join(format!("{}.json", mirrored.id)), &mirrored).unwrap();
+    let mut single = job("01stb000000000000000000000000001", Lane::Shared, 1.0);
+    single.title = "one".into();
+    single.mirror = Some("lib@b".into());
+    write_json(&queued_dir.join(format!("{}.json", single.id)), &single).unwrap();
+    let mut plain = job("01stp000000000000000000000000001", Lane::Shared, 1.0);
+    plain.title = "plain".into();
+    write_json(&queued_dir.join(format!("{}.json", plain.id)), &plain).unwrap();
+
+    let summary = room.job_summary();
+    let line = |id: &str| {
+        summary
+            .queued
+            .iter()
+            .find(|line| line.id == id)
+            .expect("queued line")
+            .text
+            .clone()
+    };
+    // Position is the queue's business (tier, then submission); the
+    // mirror column is what this pins.
+    assert!(
+        line(&mirrored.id).ends_with("Shared · hours · est - · gate, mirror: 2 siblings · for -"),
+        "{}",
+        line(&mirrored.id)
+    );
+    assert!(
+        line(&single.id).ends_with("Shared · hours · est - · one, mirror: 1 sibling · for -"),
+        "{}",
+        line(&single.id)
+    );
+    // A plain job's line is byte-identical to the old format.
+    assert!(
+        line(&plain.id).ends_with("Shared · hours · est - · plain · for -"),
+        "{}",
+        line(&plain.id)
+    );
+    assert!(!line(&plain.id).contains("mirror"), "{}", line(&plain.id));
+    assert_eq!(mirror_column(None), "");
+    assert_eq!(mirror_column(Some("a@b")), ", mirror: 1 sibling");
+    assert_eq!(mirror_column(Some("a@b,c@d")), ", mirror: 2 siblings");
+}
+
+#[test]
+fn the_queue_door_refuses_the_dead_cd_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let mut spec = job("01cdd000000000000000000000000001", Lane::Shared, 1.0);
+    spec.worktree = Some("app@abc".into());
+    spec.argv = vec!["cd app && cargo test".into()];
+    let error = room
+        .enqueue_job(&spec)
+        .expect_err("refused at the queue door");
+    let message = format!("{error:#}");
+    assert!(message.contains("cwd is the worktree root"), "{message}");
+    assert!(
+        !room
+            .jobs_dir("queue")
+            .join(format!("{}.json", spec.id))
+            .exists(),
+        "never admitted"
+    );
+    // The same command under a mirror is what a mirror is for.
+    spec.mirror = Some("lib@b".into());
+    if let Err(error) = room.enqueue_job(&spec) {
+        assert!(
+            !format!("{error:#}").contains("cwd is the worktree root"),
+            "a mirrored job must not trip this check: {error:#}"
+        );
+    }
+}
+
+fn baseline() -> Baseline {
+    Baseline {
+        plan: "031".into(),
+        commit: "abc1234".into(),
+        numbers: BTreeMap::from([
+            (
+                "wall_ms".into(),
+                BaselineNumber {
+                    value: 100.0,
+                    lower_is_better: true,
+                },
+            ),
+            (
+                "tok_per_s".into(),
+                BaselineNumber {
+                    value: 1000.0,
+                    lower_is_better: false,
+                },
+            ),
+        ]),
+        noise_floor: 0.05,
+        source: ".benchmarks/031/baseline.json".into(),
+        arm: None,
+    }
+}
+
+#[test]
+fn verify_verdicts_follow_the_noise_floor_and_metric_directions() {
+    // Both metrics gain 10% in their better direction → verified.
+    let measured = BTreeMap::from([("wall_ms".into(), 90.0), ("tok_per_s".into(), 1100.0)]);
+    assert_eq!(
+        verify_against_baseline(&measured, &baseline()).verdict,
+        "verified"
+    );
+    // wall_ms regressed 10% (110 > 100) while tok_per_s gained →
+    // refuted: a gain on one metric never buys a regression on another.
+    let measured = BTreeMap::from([("wall_ms".into(), 110.0), ("tok_per_s".into(), 1100.0)]);
+    assert_eq!(
+        verify_against_baseline(&measured, &baseline()).verdict,
+        "refuted"
+    );
+    // Inside the 5% noise floor on both → inconclusive.
+    let measured = BTreeMap::from([("wall_ms".into(), 97.0), ("tok_per_s".into(), 1030.0)]);
+    assert_eq!(
+        verify_against_baseline(&measured, &baseline()).verdict,
+        "inconclusive"
+    );
+    // Both directions regress past the floor → refuted.
+    let measured = BTreeMap::from([("wall_ms".into(), 120.0), ("tok_per_s".into(), 800.0)]);
+    assert_eq!(
+        verify_against_baseline(&measured, &baseline()).verdict,
+        "refuted"
+    );
+    // An undeclared metric is ignored; a declared-but-unmeasured one
+    // marks the row `incomplete` (the claim is only as good as its full
+    // cell — never countable as verified).
+    let measured = BTreeMap::from([("wall_ms".into(), 90.0), ("extra".into(), 1.0)]);
+    let outcome = verify_against_baseline(&measured, &baseline());
+    assert_eq!(outcome.verdict, "incomplete", "tok_per_s missing");
+    assert!(outcome.metrics.contains_key("wall_ms"));
+    assert!(!outcome.metrics.contains_key("extra"));
+}
+
+#[test]
+fn result_files_parse_and_starve_missing_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("results.json");
+    std::fs::write(&path, r#"{"wall_ms": 87.5, "tok_per_s": 1042.0}"#).unwrap();
+    let numbers = read_result_file(&Some(dir.path().to_path_buf()), "results.json");
+    assert_eq!(numbers.as_ref().unwrap()["wall_ms"], 87.5);
+    assert_eq!(numbers.as_ref().unwrap()["tok_per_s"], 1042.0);
+    // Missing or malformed cells read as None → the run is `no-result`.
+    assert!(read_result_file(&Some(dir.path().to_path_buf()), "absent.json").is_none());
+    std::fs::write(&path, "not json").unwrap();
+    assert!(read_result_file(&Some(dir.path().to_path_buf()), "results.json").is_none());
+}
+
+#[test]
+fn pick_rig_never_lands_a_verify_run_on_the_producing_rig() {
+    let rigs = crate::Rigs {
+        self_rig: "amo".into(),
+        orchestrator: None,
+        rigs: BTreeMap::from([
+            ("amo".into(), crate::Rig::default()),
+            ("bmo".into(), crate::Rig::default()),
+        ]),
+    };
+    let probe = |quiet: bool| {
+        serde_json::from_str::<rig::RigProbe>(&format!(
+            r#"{{"rig":"amo","os":"macos","at":"","cores":8,"load1":0.0,
+                "quiet":{quiet},"agents":[],"contenders":[],"running":[],"queued":[]}}"#
+        ))
+        .unwrap()
+    };
+    let results = vec![
+        ("amo".to_string(), Ok(probe(true)), Duration::ZERO),
+        ("bmo".to_string(), Ok(probe(false)), Duration::ZERO),
+    ];
+    // Without exclusion the quiet producing rig wins; with it, the only
+    // other rig takes the job even though it is not quiet (verified by
+    // being the only candidate left).
+    assert_eq!(
+        pick_rig(&results, &rigs, &Needs::default(), Lane::Exclusive, &[]).unwrap(),
+        "amo"
+    );
+    assert_eq!(
+        pick_rig(
+            &results,
+            &rigs,
+            &Needs::default(),
+            Lane::Exclusive,
+            &["amo".to_string()]
+        )
+        .unwrap(),
+        "bmo"
+    );
+    // Excluding every candidate refuses the run outright.
+    assert!(
+        pick_rig(
+            &results,
+            &rigs,
+            &Needs::default(),
+            Lane::Exclusive,
+            &["amo".to_string(), "bmo".to_string()]
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_run_computes_ratios_and_writes_the_referee_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let cell = dir.path().join("cell");
+    fs::create_dir_all(&cell).unwrap();
+    // The measured cell: writes its result file, one metric 10% better,
+    // one metric not declared in the results (blocked verified).
+    std::fs::write(
+        cell.join("measure.sh"),
+        "echo '{\"wall_ms\": 90.0}' > results.json",
+    )
+    .unwrap();
+    let mut spec = job("01job000000000000000000000000002", Lane::Exclusive, 0.0);
+    spec.argv = vec!["sh measure.sh".into()];
+    spec.cwd = Some(cell.display().to_string());
+    spec.result_path = Some("results.json".into());
+    spec.verify = Some(VerifySpec {
+        origin_job: "01job_origin".into(),
+        produced_on: "amo".into(),
+        manifest_blake3: blake3::hash(b"manifest").to_string(),
+        baseline: baseline(),
+    });
+    let queue = dir.path().join("jobs/queue");
+    fs::create_dir_all(&queue).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/running")).unwrap();
+    write_json(&queue.join(format!("{}.json", spec.id)), &spec).unwrap();
+    fs::rename(
+        queue.join(format!("{}.json", spec.id)),
+        dir.path()
+            .join("jobs/running")
+            .join(format!("{}.starting", spec.id)),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+    room.execute_job(&spec.id).unwrap();
+    let record: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    // wall_ms measured 90 vs 100 (10% better, past the 5% floor), but
+    // tok_per_s never arrived → the row is `incomplete`, not countable.
+    let outcome = record.verify_outcome.expect("verify outcome recorded");
+    assert_eq!(outcome.verdict, "incomplete");
+    assert_eq!(outcome.produced_on, "amo");
+    assert_eq!(outcome.verified_on, "bmo");
+    assert_eq!(record.measured.as_ref().unwrap()["wall_ms"], 90.0);
+    // Provenance is complete here: rustc exists on this dev box.
+    assert!(record.environment.as_ref().unwrap().complete());
+    // The referee ledger row landed, parseable, with the verdict.
+    let ledger = std::fs::read_to_string(dir.path().join("jobs/verify_ledger.jsonl")).unwrap();
+    let row: VerifyLedgerRow = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+    assert_eq!(row.verified_on, "bmo");
+    assert_eq!(row.produced_on, "amo");
+    assert_eq!(row.verdict, "incomplete");
+    assert_eq!(row.outcome, "done");
+    assert_eq!(row.plan.as_deref(), Some("031"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_verify_run_without_its_result_file_is_no_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let mut spec = job("01job000000000000000000000000003", Lane::Exclusive, 0.0);
+    spec.argv = vec!["true".into()];
+    spec.result_path = Some("results.json".into());
+    spec.verify = Some(VerifySpec {
+        origin_job: "01job_origin".into(),
+        produced_on: "amo".into(),
+        manifest_blake3: blake3::hash(b"manifest").to_string(),
+        baseline: baseline(),
+    });
+    let queue = dir.path().join("jobs/queue");
+    fs::create_dir_all(&queue).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/running")).unwrap();
+    write_json(&queue.join(format!("{}.json", spec.id)), &spec).unwrap();
+    fs::rename(
+        queue.join(format!("{}.json", spec.id)),
+        dir.path()
+            .join("jobs/running")
+            .join(format!("{}.starting", spec.id)),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+    room.execute_job(&spec.id).unwrap();
+    let record: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    assert_eq!(
+        record.outcome.as_deref(),
+        Some("no-result"),
+        "a clean exit without the measured cell does not count"
+    );
+    assert!(record.verify_outcome.is_none());
+}
+
+// Helpers of the unix-gated stranded-claim tests only; Windows test
+// builds never call them (issue 084 T1's posture).
+#[cfg(unix)]
+fn stranded_claim(dir: &tempfile::TempDir, room: &Mailroom, id: &str) -> std::path::PathBuf {
+    room.init("amo").unwrap();
+    let spec = job(id, Lane::Shared, 0.0);
+    let queue = dir.path().join("jobs/queue");
+    fs::create_dir_all(&queue).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/running")).unwrap();
+    write_json(&queue.join(format!("{id}.json")), &spec).unwrap();
+    let starting = dir
+        .path()
+        .join("jobs/running")
+        .join(format!("{id}.starting"));
+    fs::rename(queue.join(format!("{id}.json")), &starting).unwrap();
+    starting
+}
+
+#[cfg(unix)]
+fn backdate(path: &std::path::Path, secs: u64) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap(),
+        )
+        .unwrap();
+}
+
+fn contender(pid: u32, name: &str, vm_infra: bool) -> crate::rig::Contender {
+    contender_lstart(pid, name, vm_infra, None)
+}
+
+fn contender_lstart(
+    pid: u32,
+    name: &str,
+    vm_infra: bool,
+    lstart_epoch: Option<i64>,
+) -> crate::rig::Contender {
+    crate::rig::Contender {
+        pid,
+        name: name.into(),
+        cpu_pct: 100.0,
+        rss_gb: 1.0,
+        arm: "name".into(),
+        command: None,
+        cwd: None,
+        vm_infra,
+        parent: None,
+        source: None,
+        lstart_epoch,
+    }
+}
+
+fn contention_with(rows: &[crate::rig::Contender]) -> Contention {
+    Contention {
+        contenders: rows.to_vec(),
+        blind: None,
+        power: None,
+        cpu_speed_limit: None,
+        not_quiet_because: Vec::new(),
+        mem_total_gb: None,
+        mem_free_gb: None,
+        disk_free_gb: None,
+    }
+}
+
+#[test]
+fn a_vm_declaring_job_exemptes_vms_born_after_start_and_shares_preexisting_ones() {
+    // sprint!054 semantics: born-after-start is decided by the lstart
+    // correlation (the job's own-window), not by absence from the
+    // start-pid snapshot - the pid snapshot alone cannot tell the job's
+    // own VM from a foreign one that merely appeared later.
+    let rows = vec![
+        contender_lstart(
+            10,
+            "com.apple.Virtualization.VirtualMachine",
+            true,
+            Some(1_000_000_060), // born 60 s into the job's own window
+        ),
+        contender_lstart(
+            11,
+            "qemu-system-x86_64",
+            true,
+            Some(999_999_000), // predates the window entirely
+        ),
+        contender(12, "cargo", false), // never exempt
+    ];
+    let contention = contention_with(&rows);
+    let known: Vec<Poison> = Vec::new();
+    let policy = VmPolicy {
+        start_pids: [11u32].into_iter().collect(),
+        own_window: Some((1_000_000_000, 1_000_000_120)),
+    };
+    let probe = probe_poison(&contention, &known, Some(&policy));
+    assert!(
+        probe.poison.iter().all(|p| p.pid == 12),
+        "a foreign build still poisons"
+    );
+    assert!(
+        probe.vm_exempt.iter().all(|p| p.pid == 10),
+        "the job's own VM is exempt"
+    );
+    assert!(
+        probe.vm_shared.iter().all(|p| p.pid == 11),
+        "a preexisting VM is shared"
+    );
+}
+
+#[test]
+fn without_the_vm_policy_every_contender_poisons_as_before() {
+    let rows = vec![
+        contender(10, "com.apple.Virtualization.VirtualMachine", true),
+        contender(12, "cargo", false),
+    ];
+    let probe = probe_poison(&contention_with(&rows), &[], None);
+    let mut pids: Vec<u32> = probe.poison.iter().map(|p| p.pid).collect();
+    pids.sort();
+    assert_eq!(pids, vec![10, 12]);
+    assert!(probe.vm_exempt.is_empty() && probe.vm_shared.is_empty());
+}
+
+#[test]
+fn resolve_job_id_accepts_full_ids_verbatim_and_refuses_unknown_short_ones() {
+    let root = std::env::temp_dir().join(format!("am060_{}", std::process::id()));
+    fs::create_dir_all(root.join("queue")).unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    let full = "01a1de08-70f6-7ef3-ac4e-8fd4e9ef47b7";
+    fs::write(root.join("queue").join(format!("{full}.json")), "{}").unwrap();
+    // Full id passes through verbatim.
+    assert_eq!(resolve_job_id(&root, full).unwrap(), full);
+    // The short id the status panel renders resolves to it.
+    assert_eq!(resolve_job_id(&root, "e9ef47b7").unwrap(), full);
+    // An unknown short id refuses, naming the resolution set - never a
+    // false "no such job" about a full id that was never tried.
+    let error = format!("{}", resolve_job_id(&root, "deadbeef").unwrap_err());
+    assert!(
+        error.contains("deadbeef") && error.contains("full uuid"),
+        "{error}"
+    );
+    // Ambiguity refuses with both candidates named.
+    let second = "01a1de08-70f6-7ef3-ac4e-5f5ce9ef47b7";
+    fs::write(root.join("logs").join(format!("{second}.log")), "").unwrap();
+    let error = format!("{}", resolve_job_id(&root, "e9ef47b7").unwrap_err());
+    assert!(error.contains("2 jobs"), "{error}");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_vm_born_after_start_without_a_vm_cap_classifies_own_by_lstart_not_poison() {
+    // sprint!054 exact victim shape: no `vm` cap declared, the job's own
+    // Docker Desktop VM appears AFTER the quiet pre-window and stamped
+    // POISONED x6. The every-exclusive policy's own-window classifies it.
+    let rows = vec![
+        contender_lstart(
+            8326,
+            "com.apple.Virtualization.VirtualMachine",
+            true,
+            Some(1_000_000_003), // lstart 3 s after the job start
+        ),
+        contender(9, "p633_p21.py", true), // a real foreign process, no vm class
+    ];
+    let probe = probe_poison(
+        &contention_with(&rows),
+        &[],
+        Some(&VmPolicy {
+            start_pids: Default::default(),
+            own_window: Some((1_000_000_000, 1_000_000_120)),
+        }),
+    );
+    assert_eq!(
+        probe.vm_exempt.len(),
+        1,
+        "the job's own VM is own-vm, never POISONED"
+    );
+    assert_eq!(probe.vm_exempt[0].pid, 8326);
+    assert_eq!(
+        probe.poison.len(),
+        1,
+        "the real foreign process still poisons"
+    );
+    assert_eq!(probe.poison[0].pid, 9);
+}
+
+#[test]
+fn a_pre_existing_vm_with_lstart_before_the_window_stays_shared() {
+    let rows = vec![contender_lstart(
+        100,
+        "com.apple.Virtualization.VirtualMachine",
+        true,
+        Some(999_999_500), // started BEFORE the job
+    )];
+    let probe = probe_poison(
+        &contention_with(&rows),
+        &[],
+        Some(&VmPolicy {
+            start_pids: Default::default(),
+            own_window: Some((1_000_000_000, 1_000_000_120)),
+        }),
+    );
+    assert_eq!(
+        probe.poison.len(),
+        1,
+        "a pre-existing VM stays poison (the issue's bullet 2)"
+    );
+    assert!(probe.vm_shared.is_empty() && probe.vm_exempt.is_empty());
+}
+
+#[test]
+fn an_unfetched_lstart_poisons_fail_closed() {
+    // The detector's real job stands: no correlation evidence = no
+    // own-vm claim.
+    let rows = vec![contender(
+        200,
+        "com.apple.Virtualization.VirtualMachine",
+        true,
+    )];
+    let probe = probe_poison(
+        &contention_with(&rows),
+        &[],
+        Some(&VmPolicy {
+            start_pids: Default::default(),
+            own_window: Some((1_000_000_000, 1_000_000_120)),
+        }),
+    );
+    assert_eq!(probe.poison.len(), 1, "uncorrelatable vm poisons");
+    assert!(probe.vm_exempt.is_empty());
+}
+
+#[test]
+fn exempted_vms_are_recorded_never_laundered_and_deduped_by_pid() {
+    let rows = vec![contender_lstart(
+        10,
+        "com.apple.Virtualization.VirtualMachine",
+        true,
+        Some(5_000_000_000), // inside the job's own window
+    )];
+    let probe = probe_poison(
+        &contention_with(&rows),
+        &[],
+        Some(&VmPolicy {
+            start_pids: Default::default(),
+            own_window: Some((5_000_000_000, 5_000_000_120)),
+        }),
+    );
+    assert_eq!(probe.vm_exempt.len(), 1);
+    assert_eq!(
+        probe.vm_exempt[0].name,
+        "com.apple.Virtualization.VirtualMachine"
+    );
+    assert_eq!(
+        probe.vm_exempt[0].command, None,
+        "the full record is kept: name, pid, at"
+    );
+    // Dedup: the same pid never double-records across probes.
+    let known = &probe.vm_exempt;
+    let probe2 = probe_poison(
+        &contention_with(&rows),
+        known,
+        Some(&VmPolicy {
+            start_pids: Default::default(),
+            own_window: None,
+        }),
+    );
+    assert!(
+        probe2.vm_exempt.is_empty(),
+        "pid-dedup suppresses the repeat"
+    );
+}
+
+#[test]
+fn rig_caps_strip_the_job_side_vm_declaration() {
+    let needs = Needs {
+        cores: 1.0,
+        mem_gb: 1.0,
+        gpu_mem_gb: 0.0,
+        caps: vec!["vm".into(), "cuda".into()],
+    };
+    assert_eq!(needs.rig_caps(), vec!["cuda"]);
+    let plain = Needs::default();
+    assert!(plain.rig_caps().is_empty());
+}
+
+#[test]
+fn holder_alive_matches_executor_command_lines_only() {
+    let lines = vec![
+        "/Applications/Zed Dev.app/Contents/MacOS/zed rig exec 01aaa".to_string(),
+        "/Users/k/.cargo/bin/agent-mail rig exec 01bbb".to_string(),
+        "grep rig exec 01aaa somewhere".to_string(),
+        "cargo test --lib".to_string(),
+    ];
+    assert!(holder_alive(&lines, "01aaa"));
+    assert!(holder_alive(&lines, "01bbb"));
+    assert!(
+        !holder_alive(&lines, "01ccc"),
+        "an unclaimed id has no holder"
+    );
+    assert!(!holder_alive(&[], "01aaa"));
+}
+
+/// sprint!087 F1: an exclusive job claimed (`.starting`) but not yet
+/// recorded already holds the rig — the shared job queued behind it is
+/// not admitted inside the claim window. Pre-087 the scheduler counted
+/// only `*.json` records, so `admit` saw an empty rig and tried to start
+/// the shared job (here: an Err, since tests cannot spawn executors).
+#[cfg(unix)]
+#[test]
+fn a_claimed_exclusive_job_reserves_the_rig_before_its_record_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    let queue = dir.path().join("jobs/queue");
+    fs::create_dir_all(&running).unwrap();
+    fs::create_dir_all(&queue).unwrap();
+    let exclusive = job("01exc000000000000000000000000001", Lane::Exclusive, 0.0);
+    write_json(
+        &running.join(format!("{}.starting", exclusive.id)),
+        &exclusive,
+    )
+    .unwrap();
+    let shared = job("01shr000000000000000000000000001", Lane::Shared, 0.0);
+    write_json(&queue.join(format!("{}.json", shared.id)), &shared).unwrap();
+    let started = room.schedule_jobs_inner(false, true).unwrap();
+    assert!(
+        started.is_empty(),
+        "nothing starts beside a claimed exclusive job"
+    );
+    assert!(queue.join(format!("{}.json", shared.id)).exists());
+    // The pure half: the claim counts as a running exclusive job.
+    let claims = starting_claims(&running);
+    assert_eq!(claims.len(), 1);
+    assert!(
+        admit(
+            std::slice::from_ref(&shared),
+            &claims,
+            &capacity(16.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty()
+    );
+    // A claim whose record already landed is not counted twice.
+    fs::write(running.join(format!("{}.json", exclusive.id)), "{}").unwrap();
+    assert!(starting_claims(&running).is_empty());
+}
+
+/// sprint!087 F1: an executor that died while its child's process group
+/// still runs no longer frees the rig — the record stays running until
+/// the group is gone, then reaps as `executor-died`.
+#[cfg(unix)]
+#[test]
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn an_orphaned_job_group_holds_the_reservation_until_it_exits() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    let mut dead = Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    let mut orphan = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let spec = job("01orp000000000000000000000000001", Lane::Exclusive, 0.0);
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: dead_pid,
+        child_pid: Some(orphan.id()),
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        poison_last_seen: None,
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    let path = running.join(format!("{}.json", spec.id));
+    write_json(&path, &record).unwrap();
+    room.schedule_jobs_inner(false, false).unwrap();
+    assert!(path.exists(), "the live orphan group keeps the job running");
+    orphan.kill().unwrap();
+    orphan.wait().unwrap();
+    room.schedule_jobs_inner(false, false).unwrap();
+    assert!(!path.exists(), "a gone group reaps");
+    let done: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("executor-died"));
+}
+
+/// Issue 084 T4: the Windows twin of the unix group-hold test. With a
+/// real `process_alive` a dead executor's still-running child holds the
+/// reservation, and its exit reaps the job `executor-died`.
+#[cfg(windows)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    let mut dead = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    drop(dead);
+    wait_until_reads_dead(dead_pid);
+    let mut orphan = Command::new("ping")
+        .args(["-n", "31", "127.0.0.1"])
+        .spawn()
+        .unwrap();
+    let spec = job("01orp000000000000000000000000002", Lane::Exclusive, 0.0);
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: dead_pid,
+        child_pid: Some(orphan.id()),
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        poison_last_seen: None,
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    let path = running.join(format!("{}.json", spec.id));
+    write_json(&path, &record).unwrap();
+    room.schedule_jobs_inner(false, false).unwrap();
+    assert!(path.exists(), "the live orphan child keeps the job running");
+    orphan.kill().unwrap();
+    orphan.wait().unwrap();
+    drop(orphan);
+    room.schedule_jobs_inner(false, false).unwrap();
+    assert!(!path.exists(), "a gone child reaps");
+    let done: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("executor-died"));
+}
+
+/// Issue 084 T4: the 1a6a9194 repro, fixture-sized - a dead executor's
+/// cancel marker is consumed by the reaper sweep even with no live child
+/// to serve it, and the record finishes `cancelled`, not `executor-died`.
+#[cfg(windows)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    let mut dead = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    drop(dead);
+    wait_until_reads_dead(dead_pid);
+    let spec = job("01can000000000000000000000000003", Lane::Exclusive, 0.0);
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: dead_pid,
+        child_pid: None,
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        poison_last_seen: None,
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    let path = running.join(format!("{}.json", spec.id));
+    write_json(&path, &record).unwrap();
+    let cancel = running.join(format!("{}.cancel", spec.id));
+    fs::write(&cancel, "").unwrap();
+    room.schedule_jobs_inner(false, false).unwrap();
+    assert!(!path.exists(), "a dead executor reaps");
+    assert!(!cancel.exists(), "the cancel marker is consumed");
+    let done: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    assert_eq!(done.outcome.as_deref(), Some("cancelled"));
+}
+
+/// An exited pid can linger in the kernel's process table while handles
+/// are still closing; the reservation-hold direction is alive, so the
+/// tests poll briefly for the dead read instead of asserting instantly.
+#[cfg(windows)]
+fn wait_until_reads_dead(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut alive = crate::process_alive(pid);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        alive = crate::process_alive(pid);
+    }
+    assert!(!alive, "pid {pid} still read alive 5s after exit");
+}
+
+fn poison_at(at: &str, pid: u32) -> Poison {
+    Poison {
+        at: at.into(),
+        pid,
+        name: "rustc".into(),
+        command: None,
+        source: None,
+    }
+}
+
+/// sprint!087 F2: the status tag and end window carry the last sighting
+/// and the clean tail instead of a bare sticky count.
+#[test]
+fn poison_label_carries_last_sighting_and_clean_tail() {
+    assert_eq!(poison_tag(0, None, "2026-11-20T14:00:00Z", None), "");
+    assert_eq!(
+        poison_tag(
+            6,
+            Some("2026-11-20T13:40:00Z"),
+            "2026-11-20T14:27:30Z",
+            None
+        ),
+        " · POISONED ×6, last 13:40Z, clean 47 min since"
+    );
+    assert_eq!(
+        poison_tag(
+            2,
+            Some("2026-11-20T13:40:00Z"),
+            "2026-11-20T13:40:20Z",
+            None
+        ),
+        " · POISONED ×2, last 13:40Z (live)"
+    );
+    let poisoned = [
+        poison_at("2026-11-20T12:05:00Z", 1),
+        poison_at("2026-11-20T12:30:00Z", 2),
+    ];
+    // Pre-087 records carry no last_seen: the newest first-sight stamp.
+    assert_eq!(
+        poison_last_seen(&poisoned, None),
+        Some("2026-11-20T12:30:00Z")
+    );
+    // A recorded poisoner seen later moves the sighting forward.
+    assert_eq!(
+        poison_last_seen(&poisoned, Some("2026-11-20T13:00:00Z")),
+        Some("2026-11-20T13:00:00Z")
+    );
+    let window = poison_window(
+        &poisoned,
+        Some("2026-11-20T13:00:00Z"),
+        "2026-11-21T07:00:00Z",
+    );
+    assert!(window.contains("×2 first 2026-11-20T12:05:00Z"), "{window}");
+    assert!(
+        window.contains("last seen 2026-11-20T13:00:00Z"),
+        "{window}"
+    );
+    assert!(window.contains("clean for the final 1080 min"), "{window}");
+    let tainted = poison_window(
+        &poisoned,
+        Some("2026-11-21T07:00:00Z"),
+        "2026-11-21T07:00:00Z",
+    );
+    assert!(
+        tainted.contains("poisoned to the end of the run"),
+        "{tainted}"
+    );
+    assert_eq!(poison_window(&[], None, "2026-11-21T07:00:00Z"), "");
+}
+
+/// sprint!087 F2: a recorded poisoner still in the contention keeps the
+/// sighting live even though pid dedup hides it from the fresh list.
+#[test]
+fn a_recorded_poisoner_still_running_keeps_the_run_poisoned() {
+    let row = |pid: u32| crate::rig::Contender {
+        pid,
+        name: "rustc".into(),
+        cpu_pct: 100.0,
+        rss_gb: 1.0,
+        arm: "name".into(),
+        command: None,
+        cwd: None,
+        vm_infra: false,
+        parent: None,
+        source: None,
+        lstart_epoch: None,
+    };
+    let contention = contention_with(&[row(7)]);
+    let known = [poison_at("2026-11-20T12:05:00Z", 7)];
+    assert!(still_poisoning(&contention, &known));
+    assert!(probe_poison(&contention, &known, None).poison.is_empty());
+    assert!(!still_poisoning(&contention_with(&[row(8)]), &known));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stranded_starting_claim_past_the_grace_window_is_requeued() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    let starting = stranded_claim(&dir, &room, "01str000000000000000000000000001");
+    backdate(&starting, 300);
+    // Age-only recovery: past the grace window the claim is requeued
+    // even if some live process's argv claims to hold it.
+    let recovered = room.recover_stranded_starting(&dir.path().join("jobs/running"));
+    assert_eq!(recovered, 1);
+    assert!(!starting.exists());
+    let spec: JobSpec = read_json(
+        &dir.path()
+            .join("jobs/queue")
+            .join("01str000000000000000000000000001.json"),
+    )
+    .unwrap();
+    assert_eq!(spec.title, "01str000000000000000000000000001");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fresh_starting_claim_is_left_for_its_executor() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    let starting = stranded_claim(&dir, &room, "01frs000000000000000000000000001");
+    // No backdate: the grace window covers spawn latency.
+    let recovered = room.recover_stranded_starting(&dir.path().join("jobs/running"));
+    assert_eq!(recovered, 0);
+    assert!(starting.exists(), "the executor may still consume it");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_starting_marker_is_removed_as_debris() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    let starting = stranded_claim(&dir, &room, "01jnk000000000000000000000000001");
+    fs::write(&starting, "not json").unwrap();
+    backdate(&starting, 300);
+    let recovered = room.recover_stranded_starting(&dir.path().join("jobs/running"));
+    assert_eq!(recovered, 1);
+    assert!(!starting.exists());
+    assert!(
+        !dir.path()
+            .join("jobs/queue")
+            .join("01jnk000000000000000000000000001.json")
+            .exists(),
+        "debris never re-enters the queue"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_stranded_claim_removes_it_and_releases_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    // Key release rides the orchestrator route; make this rig its own
+    // orchestrator so the release runs locally in the test.
+    let rigs_path = room.home().join("rigs.json");
+    let mut rigs: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&rigs_path).unwrap()).unwrap();
+    rigs["orchestrator"] = serde_json::Value::String("amo".into());
+    fs::write(&rigs_path, serde_json::to_string(&rigs).unwrap() + "\n").unwrap();
+    let mut spec = job("01stc000000000000000000000000001", Lane::Shared, 0.0);
+    spec.key = Some("bench:x@abc:cell".into());
+    let queue = dir.path().join("jobs/queue");
+    fs::create_dir_all(&queue).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/running")).unwrap();
+    write_json(&queue.join(format!("{}.json", spec.id)), &spec).unwrap();
+    let starting = dir
+        .path()
+        .join("jobs/running")
+        .join(format!("{}.starting", spec.id));
+    fs::rename(queue.join(format!("{}.json", spec.id)), &starting).unwrap();
+    // Key claimed at submit; the stranded cancel must hand it back.
+    let claim = KeyClaim {
+        key: spec.key.clone().unwrap(),
+        rig: "amo".into(),
+        id: spec.id.clone(),
+        notify: None,
+        tenant: None,
+    };
+    room.claim_key(&claim).unwrap();
+    let verdict = room.cancel_job(&spec.id).unwrap();
+    assert!(verdict.contains("stranded"), "{verdict}");
+    assert!(!starting.exists());
+    // The key is free again.
+    let reclaim = KeyClaim {
+        key: "bench:x@abc:cell".into(),
+        rig: "amo".into(),
+        id: "other".into(),
+        notify: None,
+        tenant: None,
+    };
+    assert_eq!(room.claim_key(&reclaim).unwrap(), KeyOutcome::Claimed);
+}
+#[test]
+fn guard_is_pure_and_testable() {
+    let flag: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let err = require_standalone_in(&flag).unwrap_err();
+    assert!(err.to_string().contains("embedded host"));
+    flag.set(()).ok();
+    require_standalone_in(&flag).unwrap();
+}
+
+#[test]
+fn reap_only_sweep_never_takes_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().join("mailroom"));
+    let queue = room.jobs_dir("queue");
+    fs::create_dir_all(&queue).unwrap();
+    // a job that WOULD fit: the starting sweep must leave it queued
+    let spec = r#"{"id":"i040reap","rig":"amo","os":"macos","at":"","cores":1,"quiet":true}"#;
+    fs::write(queue.join("i040reap.json"), spec).unwrap();
+    room.schedule_jobs_inner(false, false).unwrap();
+    assert!(
+        queue.join("i040reap.json").exists(),
+        "reap-only must not consume the queue"
+    );
+    assert!(!room.jobs_dir("running").join("i040reap.starting").exists());
+}
+
+#[test]
+fn probe_sweep_outcomes_are_posture_pinned() {
+    use crate::rig::{ProbeSweep, probe_sweep};
+    assert_eq!(probe_sweep(true), ProbeSweep::Schedule);
+    assert_eq!(probe_sweep(false), ProbeSweep::ReapOnly);
+}
+
+// ── Issue 085: the move ─────────────────────────────────
+
+pub(super) fn rehome_room() -> (tempfile::TempDir, Mailroom) {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    // This rig is its own referee, so key moves run local in tests.
+    let rigs_path = dir.path().join("rigs.json");
+    fs::write(
+        &rigs_path,
+        r#"{"self":"bmo","orchestrator":"bmo","rigs":{"bmo":{"ssh":[]},"amo":{"ssh":[]}}}"#,
+    )
+    .unwrap();
+    (dir, room)
+}
+
+#[test]
+fn a_moved_job_leaves_the_source_queue_and_lands_on_the_target() {
+    let (_dir, room) = rehome_room();
+    let (target_dir, target_room) = rehome_room();
+    let _ = &target_dir;
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let mut spec = job("rehome-me", Lane::Shared, 1.0);
+    spec.movable = true;
+    spec.key = Some("bench-77".into());
+    spec.notify = Some("sub@amo".into());
+    spec.est_secs = Some(600);
+    write_json(&room.jobs_dir("queue").join("rehome-me.json"), &spec).unwrap();
+    // The key referee holds the job at bmo.
+    room.claim_key(&KeyClaim {
+        key: "bench-77".into(),
+        rig: "bmo".into(),
+        id: "rehome-me".into(),
+        notify: spec.notify.clone(),
+        tenant: None,
+    })
+    .unwrap();
+    // The target side "enqueue": write the spec into the second home's
+    // queue, exactly what the remote `rig enqueue` would do there.
+    fs::create_dir_all(target_room.jobs_dir("queue")).unwrap();
+    let verdict = room
+        .rehome("rehome-me", &spec, "bmo", "amo", |spec| {
+            write_json(
+                &target_room
+                    .jobs_dir("queue")
+                    .join(format!("{}.json", spec.id)),
+                spec,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(verdict.contains("bmo -> amo"), "{verdict}");
+    assert!(!room.jobs_dir("queue").join("rehome-me.json").exists());
+    assert!(!room.jobs_dir("queue").join("rehome-me.moving").exists());
+    let moved: JobSpec = read_json(&target_room.jobs_dir("queue").join("rehome-me.json")).unwrap();
+    assert_eq!(moved.id, "rehome-me");
+    assert_eq!(moved.key.as_deref(), Some("bench-77"));
+    assert_eq!(moved.notify.as_deref(), Some("sub@amo"));
+    assert_eq!(moved.est_secs, Some(600));
+    assert!(moved.movable);
+    // The referee record follows: a same-key resubmit learns the new rig.
+    let record: KeyRecord = read_json(
+        &room
+            .jobs_dir("keys")
+            .join(format!("{}.json", key_file_name("bench-77"))),
+    )
+    .unwrap();
+    assert_eq!(record.rig, "amo");
+}
+
+#[test]
+fn a_failed_target_enqueue_restores_the_source_queue() {
+    let (_dir, room) = rehome_room();
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let spec = job("stays-here", Lane::Shared, 1.0);
+    write_json(&room.jobs_dir("queue").join("stays-here.json"), &spec).unwrap();
+    let error = room
+        .rehome("stays-here", &spec, "bmo", "amo", |_| {
+            Err(anyhow::anyhow!("target unreachable"))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("stays in the bmo queue"));
+    // Byte-identical: the spec is back under its own name, no debris.
+    let restored: JobSpec = read_json(&room.jobs_dir("queue").join("stays-here.json")).unwrap();
+    assert_eq!(restored.id, "stays-here");
+    assert!(!room.jobs_dir("queue").join("stays-here.moving").exists());
+}
+
+#[test]
+fn move_refusals_leave_the_queue_untouched() {
+    let (_dir, room) = rehome_room();
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let mut exclusive = job("excl", Lane::Exclusive, 1.0);
+    exclusive.verify = None;
+    write_json(&room.jobs_dir("queue").join("excl.json"), &exclusive).unwrap();
+    let mut verifier = job("ver", Lane::Shared, 1.0);
+    verifier.verify = Some(VerifySpec {
+        origin_job: "orig".into(),
+        produced_on: "bmo".into(),
+        manifest_blake3: blake3::hash(b"manifest").to_string(),
+        baseline: baseline(),
+    });
+    write_json(&room.jobs_dir("queue").join("ver.json"), &verifier).unwrap();
+
+    // Exclusive and verify refuse without --force-exclusive.
+    assert!(room.move_job_local("excl", "amo", false).is_err());
+    assert!(room.move_job_local("ver", "amo", false).is_err());
+    assert!(room.jobs_dir("queue").join("excl.json").exists());
+    assert!(room.jobs_dir("queue").join("ver.json").exists());
+    // Same-rig target refuses.
+    assert!(room.move_job_local("excl", "bmo", true).is_err());
+    // Unknown job refuses.
+    assert!(room.move_job_local("nope", "amo", false).is_err());
+    // The queue still holds exactly the two specs.
+    assert_eq!(json_files(&room.jobs_dir("queue")).len(), 2);
+}
+
+#[test]
+fn move_key_refuses_a_foreign_id() {
+    let (_dir, room) = rehome_room();
+    room.claim_key(&KeyClaim {
+        key: "k1".into(),
+        rig: "bmo".into(),
+        id: "job-1".into(),
+        notify: None,
+        tenant: None,
+    })
+    .unwrap();
+    room.move_key("k1", "job-1", "amo").unwrap();
+    assert!(room.move_key("k1", "job-2", "amo").is_err());
+}
+
+#[test]
+fn movable_defaults_follow_the_submitter_shape() {
+    let clean = vec!["cargo".to_string(), "test".to_string()];
+    let homey = vec!["/Users/katopz/git/x/run.sh".to_string()];
+    let scratchy = vec!["bash".to_string(), "/tmp/p095/run.sh".to_string()];
+    // auto + Shared + clean paths: movable.
+    assert!(default_movable(
+        true,
+        Lane::Shared,
+        &clean,
+        None,
+        None,
+        false
+    ));
+    // A named rig, Shared, clean paths: movable.
+    assert!(default_movable(
+        false,
+        Lane::Shared,
+        &clean,
+        None,
+        None,
+        false
+    ));
+    // Exclusive named: pinned (a moved benchmark measures a different box).
+    assert!(!default_movable(
+        false,
+        Lane::Exclusive,
+        &clean,
+        None,
+        None,
+        false
+    ));
+    // Rig-specific paths pin: a home path, a per-rig scratch dir.
+    assert!(!default_movable(
+        true,
+        Lane::Shared,
+        &homey,
+        None,
+        None,
+        false
+    ));
+    assert!(!default_movable(
+        true,
+        Lane::Shared,
+        &scratchy,
+        None,
+        None,
+        false
+    ));
+    // A rig-specific cwd pins too.
+    assert!(!default_movable(
+        true,
+        Lane::Shared,
+        &clean,
+        Some("/tmp/p095"),
+        None,
+        false
+    ));
+    // Verify runs always pin (the cell answers for its producing rig).
+    assert!(!default_movable(
+        true,
+        Lane::Shared,
+        &clean,
+        None,
+        None,
+        true
+    ));
+}
+
+// ── Issue 088: tenancy ──────────────────────────────────────
+
+fn tenant_job(id: &str, tenant: &str, submitted_at: &str, est_secs: u64) -> JobSpec {
+    let mut spec = job(id, Lane::Shared, 1.0);
+    spec.tenant = Some(tenant.into());
+    spec.submitted_at = submitted_at.into();
+    spec.est_secs = Some(est_secs);
+    spec
+}
+
+fn estimated_job(id: &str, lane: Lane, est_secs: u64, submitted_at: &str) -> JobSpec {
+    let mut spec = job(id, lane, 1.0);
+    spec.est_secs = Some(est_secs);
+    spec.submitted_at = submitted_at.into();
+    spec
+}
+
+fn quotas(rows: &[(&str, Option<usize>, Option<usize>)]) -> crate::tenant::TenantQuotas {
+    rows.iter()
+        .map(|(tenant, max_running, max_queued)| {
+            (
+                (*tenant).to_string(),
+                crate::tenant::TenantQuota {
+                    max_running: *max_running,
+                    max_queued: *max_queued,
+                },
+            )
+        })
+        .collect()
+}
+
+fn ids(jobs: &[JobSpec]) -> Vec<&str> {
+    jobs.iter().map(|job| job.id.as_str()).collect()
+}
+
+/// The pre-088 `sort_queue`, verbatim: what a build without tenancy
+/// produces. A tenant-less queue must match it exactly.
+fn incumbent_order(queue: &mut [JobSpec]) {
+    queue.sort_by(|left, right| {
+        let key = |job: &JobSpec| {
+            let rank = match job.urgent {
+                true => 0,
+                false => 1 + job_tier(job.est_secs) as u8,
+            };
+            let est = match job.urgent {
+                true => 0,
+                false => job.est_secs.unwrap_or(EST_PLACEHOLDER_SECS),
+            };
+            (rank, est, job.submitted_at.clone())
+        };
+        key(left)
+            .cmp(&key(right))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn key_claim(key: &str, id: &str, tenant: Option<&str>) -> KeyClaim {
+    KeyClaim {
+        key: key.into(),
+        rig: "bmo".into(),
+        id: id.into(),
+        notify: Some(format!("{id}@m3")),
+        tenant: tenant.map(str::to_string),
+    }
+}
+
+// ── quotas ──
+
+#[test]
+fn a_tenant_at_its_running_cap_waits_even_when_it_fits() {
+    // 16 cores, each job asks 1: everything fits on resources alone.
+    let room = capacity(16.0, 0.0);
+    let quota = quotas(&[("partner-a", Some(1), None)]);
+    let queue = [
+        tenant_job("a1", "partner-a", "t1", 3600),
+        tenant_job("a2", "partner-a", "t2", 3600),
+        tenant_job("b1", "partner-b", "t3", 3600),
+    ];
+    // a1 takes the single slot; a2 WAITS though it fits; b1 backfills.
+    assert_eq!(
+        admit(&queue, &[], &room, false, true, &quota),
+        vec!["a1", "b1"]
+    );
+    // With a1 already running, the next partner-a job still waits.
+    let running = [tenant_job("a0", "partner-a", "t0", 3600)];
+    assert_eq!(
+        admit(&queue, &running, &room, false, true, &quota),
+        vec!["b1"]
+    );
+}
+
+#[test]
+fn a_running_cap_is_released_when_the_tenants_job_ends() {
+    let room = capacity(16.0, 0.0);
+    let quota = quotas(&[("partner-a", Some(1), None)]);
+    let queue = [
+        tenant_job("a2", "partner-a", "t2", 3600),
+        tenant_job("b1", "partner-b", "t3", 3600),
+    ];
+    let running = [tenant_job("a1", "partner-a", "t1", 3600)];
+    // a1 runs: a2 is at the cap and waits.
+    assert_eq!(
+        admit(&queue, &running, &room, false, true, &quota),
+        vec!["b1"]
+    );
+    // a1 ended (running is empty): the cap is free and a2 starts.
+    assert_eq!(
+        admit(&queue, &[], &room, false, true, &quota),
+        vec!["a2", "b1"]
+    );
+}
+
+#[test]
+fn jobs_admitted_in_the_same_pass_count_against_the_running_cap() {
+    let room = capacity(16.0, 0.0);
+    let quota = quotas(&[("partner-a", Some(2), None)]);
+    let queue = [
+        tenant_job("a1", "partner-a", "t1", 3600),
+        tenant_job("a2", "partner-a", "t2", 3600),
+        tenant_job("a3", "partner-a", "t3", 3600),
+        tenant_job("a4", "partner-a", "t4", 3600),
+    ];
+    assert_eq!(
+        admit(&queue, &[], &room, false, true, &quota),
+        vec!["a1", "a2"],
+        "a tenant at 0 running cannot start its whole queue in one sweep"
+    );
+}
+
+#[test]
+fn a_tenant_cannot_park_more_than_its_queued_share_ahead_of_others() {
+    let room = capacity(16.0, 0.0);
+    let quota = quotas(&[("partner-a", None, Some(2))]);
+    let queue = [
+        tenant_job("a1", "partner-a", "t1", 3600),
+        tenant_job("a2", "partner-a", "t2", 3600),
+        tenant_job("a3", "partner-a", "t3", 3600),
+        tenant_job("a4", "partner-a", "t4", 3600),
+        tenant_job("b1", "partner-b", "t5", 3600),
+    ];
+    // a1 and a2 hold the share; a3/a4 wait beyond it; b1 still runs.
+    assert_eq!(
+        admit(&queue, &[], &room, false, true, &quota),
+        vec!["a1", "a2", "b1"]
+    );
+    // A waiting job occupies its share slot too: with a0 running under a
+    // running cap of 1, a1 fills share slot 0, a2 slot 1, and a3 is past
+    // the share — only partner-b's job starts.
+    let both = quotas(&[("partner-a", Some(1), Some(2))]);
+    let running = [tenant_job("a0", "partner-a", "t0", 3600)];
+    let queue = [
+        tenant_job("a1", "partner-a", "t1", 3600),
+        tenant_job("a2", "partner-a", "t2", 3600),
+        tenant_job("a3", "partner-a", "t3", 3600),
+        tenant_job("b1", "partner-b", "t4", 3600),
+    ];
+    assert_eq!(
+        admit(&queue, &running, &room, false, true, &both),
+        vec!["b1"]
+    );
+}
+
+#[test]
+fn unset_tenant_jobs_are_never_quota_limited_and_exclusive_stays_agnostic() {
+    let room = capacity(16.0, 0.0);
+    // Rows that would lock the tenant out entirely if they applied.
+    let quota = quotas(&[("partner-a", Some(0), Some(0))]);
+    let queue = [job("p1", Lane::Shared, 1.0), job("p2", Lane::Shared, 1.0)];
+    assert_eq!(
+        admit(&queue, &[], &room, false, true, &quota),
+        vec!["p1", "p2"],
+        "first-party traffic ignores every quota row"
+    );
+    // A tenant with no row is unlimited.
+    let queue = [
+        tenant_job("c1", "partner-c", "t1", 3600),
+        tenant_job("c2", "partner-c", "t2", 3600),
+    ];
+    assert_eq!(
+        admit(&queue, &[], &room, false, true, &quota),
+        vec!["c1", "c2"]
+    );
+    // An Exclusive job takes the whole box: quotas never gate it, and it
+    // still blocks the line behind it.
+    let mut exclusive = tenant_job("ax", "partner-a", "t1", 3600);
+    exclusive.lane = Lane::Exclusive;
+    let queue = [exclusive, tenant_job("b1", "partner-b", "t2", 3600)];
+    assert_eq!(admit(&queue, &[], &room, true, true, &quota), vec!["ax"]);
+}
+
+// ── fairness ──
+
+#[test]
+fn fairness_boosts_the_longest_waiting_tenant_inside_a_tier_and_stays_deterministic() {
+    // Hours tier for all three. partner-a floods with SHORT estimates
+    // after partner-b's long job was already waiting.
+    let mut queue = vec![
+        tenant_job("a4", "partner-a", "t6", 600),
+        tenant_job("a5", "partner-a", "t7", 600),
+        tenant_job("b1", "partner-b", "t4", 7200),
+    ];
+    sort_queue(&mut queue);
+    // PRE-REGISTERED CELL 1 — the boost: b1 (waiting since t4) outranks the
+    // whole partner-a stream even though a4/a5 estimate shorter.
+    assert_eq!(ids(&queue), ["b1", "a4", "a5"]);
+    // The incumbent order would put the shorter estimates first and starve
+    // b1 behind the stream — the monotony issue 088 names.
+    let mut incumbent = queue.clone();
+    incumbent_order(&mut incumbent);
+    assert_eq!(ids(&incumbent), ["a4", "a5", "b1"]);
+    // PRE-REGISTERED CELL 2 — determinism: any input permutation of the
+    // same queue state yields the same order.
+    for permutation in [[2usize, 0, 1], [1, 2, 0], [2, 1, 0]] {
+        let mut shuffled: Vec<JobSpec> = permutation
+            .iter()
+            .map(|index| queue[*index].clone())
+            .collect();
+        sort_queue(&mut shuffled);
+        assert_eq!(ids(&shuffled), ["b1", "a4", "a5"], "{permutation:?}");
+    }
+}
+
+#[test]
+fn two_tenants_interleave_under_one_tier_as_each_slot_frees() {
+    // Two slots on the rig, each job takes one. a submitted everything
+    // first; b's job must not wait for a's whole stream to drain once b
+    // has become the longest waiter.
+    let room = capacity(2.0, 0.0);
+    let a = |id: &str, at: &str| tenant_job(id, "partner-a", at, 7200);
+    let b = |id: &str, at: &str| tenant_job(id, "partner-b", at, 7200);
+    let mut state = vec![
+        a("a1", "t1"),
+        a("a2", "t2"),
+        a("a3", "t3"),
+        b("b1", "t4"),
+        a("a4", "t5"),
+    ];
+    sort_queue(&mut state);
+    assert_eq!(
+        ids(&state),
+        ["a1", "a2", "a3", "a4", "b1"],
+        "a's stream ranks first while it holds the oldest waiting job"
+    );
+    let started = admit(&state, &[], &room, false, true, &NO_QUOTAS);
+    assert_eq!(
+        started,
+        ["a1", "a2"],
+        "two slots, both to the longest waiter"
+    );
+    // a1 ends: a still holds the oldest queued job (t2 is running, t3 is
+    // queued), so a3 takes the free slot.
+    let mut running = vec![a("a2", "t2")];
+    state.retain(|job| !["a1", "a2"].contains(&job.id.as_str()));
+    sort_queue(&mut state);
+    assert_eq!(
+        admit(&state, &running, &room, false, true, &NO_QUOTAS),
+        vec!["a3"]
+    );
+    // a2 and a3 ended: a's oldest queued is now t5 and b's is t4 — b has
+    // waited longest, so b1 takes the free slot ahead of a4.
+    running.clear();
+    state.retain(|job| job.id != "a3");
+    sort_queue(&mut state);
+    assert_eq!(
+        ids(&state),
+        ["b1", "a4"],
+        "the boost follows the live queue state"
+    );
+    assert_eq!(
+        admit(&state, &running, &room, false, true, &NO_QUOTAS),
+        vec!["b1", "a4"]
+    );
+}
+
+#[test]
+fn urgent_jobs_stay_fifo_whatever_the_tenant_and_ties_pin_on_the_tenant_name() {
+    let mut u1 = tenant_job("u1", "partner-zeta", "t3", 999);
+    u1.urgent = true;
+    let mut u2 = tenant_job("u2", "partner-alpha", "t4", 1);
+    u2.urgent = true;
+    let mut queue = vec![
+        tenant_job("b-old", "partner-b", "t1", 7200),
+        u2,
+        tenant_job("a-old", "partner-a", "t2", 7200),
+        u1,
+        tenant_job("plain", "partner-c", "t0", 7200),
+    ];
+    sort_queue(&mut queue);
+    // Urgents first, FIFO among themselves (human-ranked, no fairness
+    // rank): u1 (t3) before u2 (t4) although alpha < zeta by name and u2's
+    // estimate is tiny. Behind them the tier ranks by waiting age.
+    assert_eq!(ids(&queue), ["u1", "u2", "plain", "b-old", "a-old"]);
+    // Equal oldest timestamps pin the rank on the tenant name.
+    let mut tied = vec![
+        tenant_job("z1", "partner-zeta", "t1", 7200),
+        tenant_job("a1", "partner-alpha", "t1", 7200),
+    ];
+    sort_queue(&mut tied);
+    assert_eq!(ids(&tied), ["a1", "z1"]);
+}
+
+#[test]
+fn fairness_stays_inside_its_tier() {
+    // partner-b waited longest, but its job is in the days tier: the
+    // minutes-tier job of the flooding tenant still runs first.
+    let mut queue = vec![
+        tenant_job("b-days", "partner-b", "t1", 3 * TIER_DAYS_SECS),
+        tenant_job("a-min", "partner-a", "t9", 45),
+    ];
+    sort_queue(&mut queue);
+    assert_eq!(ids(&queue), ["a-min", "b-days"]);
+}
+
+// ── byte identity ──
+
+#[test]
+fn unset_tenant_sort_and_admit_are_byte_identical() {
+    // A mixed first-party queue: the fairness rank must tie everywhere.
+    let mut queue = vec![
+        job("unknown", Lane::Shared, 1.0),
+        estimated_job("days", Lane::Exclusive, 3 * TIER_DAYS_SECS, "t1"),
+        estimated_job("probe", Lane::Exclusive, 45, "t2"),
+        estimated_job("sweep", Lane::Shared, 900, "t5"),
+        estimated_job("canary", Lane::Exclusive, 1800, "t3"),
+    ];
+    queue[0].submitted_at = "t4".into();
+    let mut expected = queue.clone();
+    incumbent_order(&mut expected);
+    let mut actual = queue.clone();
+    sort_queue(&mut actual);
+    assert_eq!(ids(&actual), ids(&expected));
+    assert_eq!(
+        ids(&actual),
+        ["probe", "sweep", "canary", "unknown", "days"]
+    );
+    // Rotation-invariant: the order is a pure function of queue state.
+    let mut rotated = queue.clone();
+    rotated.rotate_left(2);
+    sort_queue(&mut rotated);
+    assert_eq!(ids(&rotated), ids(&actual));
+    // Admit: quota rows exist for other tenants, first-party jobs ignore
+    // them — the decision equals the no-quota decision.
+    let quota = quotas(&[("partner-a", Some(0), Some(0))]);
+    let capacity = capacity(16.0, 0.0);
+    let running = [estimated_job("r", Lane::Shared, 4, "t0")];
+    assert_eq!(
+        admit(&queue, &running, &capacity, false, true, &quota),
+        admit(&queue, &running, &capacity, false, true, &NO_QUOTAS)
+    );
+    assert_eq!(
+        admit(&queue, &[], &capacity, true, true, &quota),
+        admit(&queue, &[], &capacity, true, true, &NO_QUOTAS),
+        "an exclusive head still blocks the line under quotas"
+    );
+}
+
+#[test]
+fn unset_tenant_records_serialize_byte_identically() {
+    let spec = job("spec-1", Lane::Shared, 1.0);
+    let bytes = String::from_utf8(serde_json::to_vec(&spec).unwrap()).unwrap();
+    assert!(!bytes.contains("tenant"), "{bytes}");
+    let line = JobLine {
+        id: "line-1".into(),
+        text: "t".into(),
+        ..JobLine::default()
+    };
+    let bytes = String::from_utf8(serde_json::to_vec(&line).unwrap()).unwrap();
+    assert!(!bytes.contains("tenant"), "{bytes}");
+    let bytes = serde_json::to_string(&key_claim("k", "j", None)).unwrap();
+    assert_eq!(bytes, r#"{"key":"k","rig":"bmo","id":"j","notify":"j@m3"}"#);
+    assert_eq!(
+        serde_json::to_string(&KeyOutcome::Claimed).unwrap(),
+        r#"{"verdict":"claimed"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&KeyOutcome::Duplicate {
+            rig: "bmo".into(),
+            id: "j".into()
+        })
+        .unwrap(),
+        r#"{"verdict":"duplicate","rig":"bmo","id":"j"}"#
+    );
+}
+
+// ── the referee ──
+
+#[test]
+fn referee_same_tenant_joins_and_cross_tenant_joins_refuse_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    assert_eq!(
+        room.claim_key(&key_claim("bench", "j1", Some("partner-a")))
+            .unwrap(),
+        KeyOutcome::Claimed
+    );
+    // Same tenant: joins exactly as before — a Duplicate that subscribes.
+    assert_eq!(
+        room.claim_key(&key_claim("bench", "j2", Some("partner-a")))
+            .unwrap(),
+        KeyOutcome::Duplicate {
+            rig: "bmo".into(),
+            id: "j1".into()
+        }
+    );
+    // Cross-tenant: a typed refusal naming both tenants, and the record
+    // is untouched — no subscriber added, owner unchanged, no fork.
+    let refusal = room
+        .claim_key(&key_claim("bench", "j3", Some("partner-b")))
+        .unwrap();
+    assert_eq!(
+        refusal,
+        KeyOutcome::CrossTenant {
+            owner: Some("partner-a".into()),
+            claimant: "partner-b".into()
+        }
+    );
+    let record: KeyRecord = read_json(
+        &dir.path()
+            .join("jobs/keys")
+            .join(format!("{}.json", key_file_name("bench"))),
+    )
+    .unwrap();
+    assert_eq!(record.tenant.as_deref(), Some("partner-a"));
+    assert_eq!(
+        record.subscribers,
+        vec!["j2@m3".to_string()],
+        "the foreign claimant was never subscribed"
+    );
+    // The refusal survives the SSH hop as JSON (a lost verdict would read
+    // as "orchestrator unreachable" and the job would queue anyway).
+    assert_eq!(
+        serde_json::to_string(&refusal).unwrap(),
+        r#"{"verdict":"cross_tenant","owner":"partner-a","claimant":"partner-b"}"#
+    );
+    let wire = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&refusal).unwrap());
+    assert_eq!(decode::<KeyOutcome>(&wire).unwrap(), refusal);
+}
+
+#[test]
+fn unset_tenant_joins_keep_todays_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    // (None, None): today's behavior — a Duplicate that subscribes.
+    assert_eq!(
+        room.claim_key(&key_claim("plain", "j1", None)).unwrap(),
+        KeyOutcome::Claimed
+    );
+    assert_eq!(
+        room.claim_key(&key_claim("plain", "j2", None)).unwrap(),
+        KeyOutcome::Duplicate {
+            rig: "bmo".into(),
+            id: "j1".into()
+        }
+    );
+    // The record is byte-identical to a pre-tenancy one: no tenant key.
+    let bytes = fs::read(
+        dir.path()
+            .join("jobs/keys")
+            .join(format!("{}.json", key_file_name("plain"))),
+    )
+    .unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("tenant"));
+    // (Some owner, None claimant): first-party joins any key, as before.
+    assert_eq!(
+        room.claim_key(&key_claim("owned", "k1", Some("partner-a")))
+            .unwrap(),
+        KeyOutcome::Claimed
+    );
+    assert_eq!(
+        room.claim_key(&key_claim("owned", "k9", None)).unwrap(),
+        KeyOutcome::Duplicate {
+            rig: "bmo".into(),
+            id: "k1".into()
+        }
+    );
+}
+
+#[test]
+fn a_tenant_cannot_join_a_first_party_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    room.claim_key(&key_claim("first-party", "j1", None))
+        .unwrap();
+    // The owner side is None: the refusal still names both sides.
+    assert_eq!(
+        room.claim_key(&key_claim("first-party", "j2", Some("partner-b")))
+            .unwrap(),
+        KeyOutcome::CrossTenant {
+            owner: None,
+            claimant: "partner-b".into()
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&KeyOutcome::CrossTenant {
+            owner: None,
+            claimant: "partner-b".into()
+        })
+        .unwrap(),
+        r#"{"verdict":"cross_tenant","owner":null,"claimant":"partner-b"}"#
+    );
+}
+
+// ── surfaces ──
+
+#[test]
+fn rig_status_lines_and_the_census_carry_the_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    let running_dir = dir.path().join("jobs/running");
+    let queued_dir = dir.path().join("jobs/queue");
+    let done_dir = dir.path().join("jobs/done");
+    for dir in [&running_dir, &queued_dir, &done_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut running = tenant_job(
+        "01run00000000000000000000000000001",
+        "partner-a",
+        "t0",
+        3600,
+    );
+    running.title = "zedia build".into();
+    write_json(
+        &running_dir.join(format!("{}.json", running.id)),
+        &JobRecord {
+            spec: running,
+            executor_pid: std::process::id(),
+            child_pid: None,
+            started_at: now(),
+            ended_at: None,
+            outcome: None,
+            exit_code: None,
+            poisoned: Vec::new(),
+            poison_last_seen: None,
+            vm_exempt: Vec::new(),
+            vm_shared: Vec::new(),
+            environment: None,
+            measured: None,
+            verify_outcome: None,
+        },
+    )
+    .unwrap();
+    let mut queued = tenant_job(
+        "01qud00000000000000000000000000001",
+        "partner-b",
+        &backdated_rfc3339(7_200),
+        600,
+    );
+    queued.title = "partner probe".into();
+    write_json(&queued_dir.join(format!("{}.json", queued.id)), &queued).unwrap();
+    let plain = job("01pln00000000000000000000000000001", Lane::Shared, 1.0);
+    write_json(&queued_dir.join(format!("{}.json", plain.id)), &plain).unwrap();
+
+    let summary = room.job_summary();
+    let run = &summary.running[0];
+    assert_eq!(run.tenant.as_deref(), Some("partner-a"));
+    assert!(
+        run.text.contains(" · tenant partner-a · zedia build"),
+        "{}",
+        run.text
+    );
+    // The first-party queued line is byte-identical to the old format.
+    let first_party = summary
+        .queued
+        .iter()
+        .find(|line| line.id == plain.id)
+        .unwrap();
+    assert_eq!(first_party.tenant, None);
+    assert_eq!(
+        first_party.text,
+        format!(
+            "#2 {} Shared · hours · est - · {} · for -",
+            short(&plain.id),
+            plain.title
+        )
+    );
+    let partner = summary
+        .queued
+        .iter()
+        .find(|line| line.id == queued.id)
+        .unwrap();
+    assert_eq!(partner.tenant.as_deref(), Some("partner-b"));
+    assert!(
+        partner.text.starts_with(&format!(
+            "#1 {} Shared · tenant partner-b · hours · est 10m · partner probe",
+            short(&queued.id)
+        )),
+        "{}",
+        partner.text
+    );
+    // The census: one row per tenant, waited-vs-ran.
+    let rows = &summary.tenants;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].tenant.as_str(), rows[0].running, rows[0].queued),
+        ("partner-a", 1, 0)
+    );
+    assert_eq!(rows[0].oldest_waited_secs, None);
+    assert_eq!(
+        (rows[1].tenant.as_str(), rows[1].running, rows[1].queued),
+        ("partner-b", 0, 1)
+    );
+    let waited = rows[1].oldest_waited_secs.unwrap();
+    assert!((7_190..=7_210).contains(&waited), "oldest wait {waited}");
+}
+
+fn backdated_rfc3339(secs_ago: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::seconds(secs_ago))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[test]
+fn a_moved_job_carries_its_tenant_and_the_referee_record_follows() {
+    let (_dir, room) = rehome_room();
+    let (_target_dir, target_room) = rehome_room();
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let mut spec = job("rehome-tenant", Lane::Shared, 1.0);
+    spec.tenant = Some("partner-a".into());
+    spec.movable = true;
+    spec.key = Some("bench-88".into());
+    write_json(&room.jobs_dir("queue").join("rehome-tenant.json"), &spec).unwrap();
+    room.claim_key(&KeyClaim {
+        key: "bench-88".into(),
+        rig: "bmo".into(),
+        id: "rehome-tenant".into(),
+        notify: None,
+        tenant: spec.tenant.clone(),
+    })
+    .unwrap();
+    fs::create_dir_all(target_room.jobs_dir("queue")).unwrap();
+    let verdict = room
+        .rehome("rehome-tenant", &spec, "bmo", "amo", |spec| {
+            write_json(
+                &target_room
+                    .jobs_dir("queue")
+                    .join(format!("{}.json", spec.id)),
+                spec,
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(verdict.contains("tenant partner-a"), "{verdict}");
+    let moved: JobSpec =
+        read_json(&target_room.jobs_dir("queue").join("rehome-tenant.json")).unwrap();
+    assert_eq!(moved.tenant.as_deref(), Some("partner-a"));
+    // The referee record kept the owner tenant through the re-point.
+    let record: KeyRecord = read_json(
+        &room
+            .jobs_dir("keys")
+            .join(format!("{}.json", key_file_name("bench-88"))),
+    )
+    .unwrap();
+    assert_eq!(
+        (record.rig.as_str(), record.tenant.as_deref()),
+        ("amo", Some("partner-a"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lifecycle_mail_carries_the_tenant_and_first_party_mail_is_unchanged() {
+    for (tenant, id) in [
+        (Some("partner-a"), "01tnr000000000000000000000000001"),
+        (None, "01pln000000000000000000000000002"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        let mut spec = job(id, Lane::Shared, 0.0);
+        spec.tenant = tenant.map(str::to_string);
+        spec.notify = Some("sub".into());
+        spec.argv = vec!["true".into()];
+        let running = dir.path().join("jobs/running");
+        fs::create_dir_all(&running).unwrap();
+        write_json(&running.join(format!("{id}.starting")), &spec).unwrap();
+        fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+        // A real addressee's inbox exists before its first job mail (issue
+        // 061 reroutes a never-seen inbox to jobs-archive).
+        let inbox = dir.path().join("inbox/sub");
+        for sub in ["tmp", "new", "cur", "later"] {
+            fs::create_dir_all(inbox.join(sub)).unwrap();
+        }
+        room.execute_job(id).unwrap();
+        let bodies = fs::read_dir(inbox.join("new"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| read_json::<crate::Envelope>(&entry.path()))
+            .map(|envelope: crate::Envelope| envelope.body)
+            .collect::<Vec<_>>();
+        let joined = bodies.join("\n");
+        match tenant {
+            Some(tenant) => {
+                assert!(
+                    joined.contains(&format!("STARTED on bmo (Shared lane), tenant {tenant}:")),
+                    "{joined}"
+                );
+                assert!(
+                    joined.contains(&format!("DONE on bmo (exit 0), tenant {tenant}:")),
+                    "{joined}"
+                );
+            }
+            None => {
+                assert!(
+                    joined.contains("STARTED on bmo (Shared lane): "),
+                    "{joined}"
+                );
+                assert!(joined.contains("DONE on bmo (exit 0): "), "{joined}");
+                assert!(!joined.contains("tenant"), "{joined}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_malformed_tenant_refuses_at_enqueue_and_never_queues() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    for junk in ["", "partner a", "partner/a", "-lead", ".dot"] {
+        let mut spec = job("bad-tenant", Lane::Shared, 1.0);
+        spec.tenant = Some(junk.into());
+        let error = room.enqueue_job(&spec).expect_err(junk);
+        assert!(
+            error.to_string().contains("--tenant"),
+            "{junk:?}: {error:#}"
+        );
+    }
+    let queue = room.jobs_dir("queue");
+    assert!(
+        !queue.exists() || json_files(&queue).is_empty(),
+        "a refused spec never reaches the queue"
+    );
+}
