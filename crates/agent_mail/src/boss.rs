@@ -328,9 +328,7 @@ pub fn stale_mail(
         {
             continue;
         }
-        let Ok(envelopes) = mailroom.peek(std::slice::from_ref(&name)) else {
-            continue;
-        };
+        let envelopes = mailroom.peek(std::slice::from_ref(&name));
         let oldest = envelopes
             .iter()
             // A self-addressed scheduled mail is the inbox owner's own alarm
@@ -594,12 +592,12 @@ mod tests {
         age_mail(&room, "zed-someone", 8 * 24 * 60);
         prune_orchestrator_inbox(&room);
         assert_eq!(
-            room.peek(&["orchestrator".into()]).unwrap().len(),
+            room.peek(&["orchestrator".into()]).len(),
             1,
             "fresh sink mail kept"
         );
         assert_eq!(
-            room.peek(&["zed-someone".into()]).unwrap().len(),
+            room.peek(&["zed-someone".into()]).len(),
             1,
             "other inboxes are never pruned"
         );

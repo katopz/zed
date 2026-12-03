@@ -277,28 +277,6 @@ impl WakeDiagnostics {
     }
 }
 
-/// Inbox names with any row still parked in `later/`. Listed off the spool
-/// directly rather than through `mailbox_summary`, which counts only rows it
-/// could parse: one unreadable row would then read as "nothing is armed" and,
-/// through the snapshot, unpin the thread the inbox's other rows belong to.
-fn scheduled_inboxes(mailroom: &Mailroom) -> Vec<String> {
-    let mut names = Vec::new();
-    let Ok(inboxes) = std::fs::read_dir(mailroom.home().join("inbox")) else {
-        return names;
-    };
-    for inbox in inboxes.flatten() {
-        let parked = std::fs::read_dir(inbox.path().join("later"))
-            .is_ok_and(|mut rows| rows.next().is_some());
-        if parked
-            && let Some(name) = inbox.file_name().to_str()
-            && name != ANY_NAME
-        {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
 /// One inbox's rows in the scheduled spool, as the arm leg and the sidebar
 /// read them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,9 +305,7 @@ fn spool_wakes(
     let arm_after = chrono::Utc::now() + MAIL_POLL_INTERVAL;
     let mut wakes = HashMap::default();
     for name in names {
-        let Ok(spool) = mailroom.scheduled(std::slice::from_ref(name)) else {
-            continue;
-        };
+        let spool = mailroom.scheduled(std::slice::from_ref(name));
         let mut wake: Option<SpoolWake> = None;
         for envelope in spool {
             if envelope.mode == MailMode::Fyi {
@@ -420,7 +396,7 @@ impl AgentMailState {
                         let scheduled_names = cx
                             .background_spawn({
                                 let mailroom = mailroom.clone();
-                                async move { scheduled_inboxes(&mailroom) }
+                                async move { mailroom.scheduled_inboxes() }
                             })
                             .await;
                         let spool = cx
@@ -1114,7 +1090,8 @@ fn orphan_names(mailroom: &Mailroom, live_names: &[String], live_elsewhere: &Has
 fn has_waking_mail(mailroom: &Mailroom, name: &String) -> bool {
     mailroom
         .peek(std::slice::from_ref(name))
-        .is_ok_and(|mail| mail.iter().any(|envelope| envelope.mode != MailMode::Fyi))
+        .iter()
+        .any(|envelope| envelope.mode != MailMode::Fyi)
 }
 
 /// A saved thread an orphan inbox asks for: its full session id, its

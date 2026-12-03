@@ -2390,7 +2390,7 @@ mod tests {
             vec!["amo".to_string()],
             "one combined mail to one target, not one per incident"
         );
-        let mail = room.peek(&["zed-aaaa".to_string()]).unwrap();
+        let mail = room.peek(&["zed-aaaa".to_string()]);
         assert_eq!(mail.len(), 1);
         assert!(mail[0].body.contains("queue detail"));
         assert!(mail[0].body.contains("mail detail"));
@@ -2456,7 +2456,7 @@ mod tests {
             ),
             vec!["amo".to_string()]
         );
-        let wake = room.peek(&["zed-lane".to_string()]).unwrap();
+        let wake = room.peek(&["zed-lane".to_string()]);
         assert_eq!(wake.len(), 1);
         assert_eq!(wake[0].from, "orchestrator@amo");
 

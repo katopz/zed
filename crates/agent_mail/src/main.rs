@@ -161,8 +161,8 @@ fn run(args: Vec<String>) -> Result<i32> {
             });
             let mut mail = match command {
                 "recv" => room.claim(&names)?,
-                "scheduled" => room.scheduled(&names)?,
-                _ => room.peek(&names)?,
+                "scheduled" => room.scheduled(&names),
+                _ => room.peek(&names),
             };
             if let Some(reader) = &reader {
                 match command {

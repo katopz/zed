@@ -1243,7 +1243,7 @@ async fn test_agent_mail_fyi_for_unknown_name_never_spawns(cx: &mut TestAppConte
         assert_eq!(agent.sessions.len(), 1);
         assert!(agent.agent_mail.as_ref().unwrap().spawned_names.is_empty());
     });
-    assert_eq!(sender.peek(&["task-quiet".to_string()]).unwrap().len(), 1);
+    assert_eq!(sender.peek(&["task-quiet".to_string()]).len(), 1);
 }
 
 #[gpui::test]
@@ -1259,7 +1259,7 @@ async fn test_agent_mail_spawn_is_off_by_default(cx: &mut TestAppContext) {
     agent.read_with(cx, |agent, _| {
         assert_eq!(agent.sessions.len(), 1);
     });
-    assert_eq!(sender.peek(&["task-off".to_string()]).unwrap().len(), 1);
+    assert_eq!(sender.peek(&["task-off".to_string()]).len(), 1);
 }
 
 fn make_saved_thread(title: &str) -> crate::db::DbThread {
@@ -1694,7 +1694,7 @@ async fn test_agent_mail_never_spawns_for_zed_names(cx: &mut TestAppContext) {
     agent.read_with(cx, |agent, _| {
         assert_eq!(agent.sessions.len(), 1);
     });
-    assert_eq!(sender.peek(&["zed-99999999".to_string()]).unwrap().len(), 1);
+    assert_eq!(sender.peek(&["zed-99999999".to_string()]).len(), 1);
 }
 
 /// Issue 082, cold start: after a restart no session is live, so there is no
@@ -1835,7 +1835,7 @@ async fn test_spawned_name_resumes_original_thread_after_release(cx: &mut TestAp
             "[M] task-foo"
         );
     });
-    assert!(sender.peek(&["task-foo".to_string()]).unwrap().is_empty());
+    assert!(sender.peek(&["task-foo".to_string()]).is_empty());
 }
 
 /// Issue 090: the spool is the source of truth for "this thread is parked on
@@ -2272,7 +2272,6 @@ async fn test_a_session_live_in_another_agent_is_never_resumed_here(cx: &mut Tes
     assert_eq!(
         sender
             .peek(&[agent_mail_bridge::native_thread_mail_name(&thread.session_id)])
-            .unwrap()
             .len(),
         0,
         "the wake was claimed exactly once"

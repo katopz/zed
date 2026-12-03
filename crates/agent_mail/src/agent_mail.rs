@@ -703,8 +703,8 @@ impl Mailroom {
                     continue;
                 }
                 let names = [name.clone()];
-                let pending = self.peek(&names).unwrap_or_default();
-                let scheduled = self.scheduled(&names).map_or(0, |mail| mail.len());
+                let pending = self.peek(&names);
+                let scheduled = self.scheduled(&names).len();
                 if !pending.is_empty() || scheduled > 0 {
                     let mut messages = pending.clone();
                     messages.sort_by(|a, b| b.sent_at.cmp(&a.sent_at));
@@ -847,8 +847,12 @@ impl Mailroom {
         }
     }
 
-    /// Scheduled mail not yet due, soonest first.
-    pub fn scheduled(&self, names: &[String]) -> Result<Vec<Envelope>> {
+    /// Scheduled mail not yet due, soonest first. Rows that fail to parse are
+    /// skipped with a loud line, not failed as a batch: one corrupt row used
+    /// to blind the reader to its neighbors (issue 094 row A) — through the
+    /// arm leg that read as "nothing is armed" and unpinned live threads.
+    /// The unreadable row stays on disk.
+    pub fn scheduled(&self, names: &[String]) -> Vec<Envelope> {
         let mut files: Vec<PathBuf> = names
             .iter()
             .filter_map(|name| fs::read_dir(self.inbox(name).join("later")).ok())
@@ -856,7 +860,33 @@ impl Mailroom {
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .collect();
         files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        files.iter().map(|path| read_envelope(path)).collect()
+        read_envelopes_lenient(&files)
+    }
+
+    /// Inbox names with any row still parked in `later/` (scheduled, not yet
+    /// due), sorted. Listed off the spool directly rather than through a
+    /// parsed summary, which counts only rows it could parse: one unreadable
+    /// row would then read as "nothing is armed" and, through the snapshot,
+    /// unpin the thread the inbox's other rows belong to. The broadcast inbox
+    /// is never included (broadcasts are cursor-based, not claim-based).
+    pub fn scheduled_inboxes(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let Ok(inboxes) = fs::read_dir(self.home.join("inbox")) else {
+            return names;
+        };
+        for inbox in inboxes.flatten() {
+            let parked = fs::read_dir(inbox.path().join("later"))
+                .is_ok_and(|mut rows| rows.next().is_some());
+            if parked
+                && let Some(name) = inbox.file_name().to_str()
+                && name != ANY_NAME
+                && name != ALL_NAME
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        names
     }
 
     fn pending_files(&self, names: &[String]) -> Vec<PathBuf> {
@@ -902,15 +932,16 @@ impl Mailroom {
         names
     }
 
-    pub fn peek(&self, names: &[String]) -> Result<Vec<Envelope>> {
-        self.pending_files(names)
-            .iter()
-            .map(|path| read_envelope(path))
-            .collect()
+    pub fn peek(&self, names: &[String]) -> Vec<Envelope> {
+        read_envelopes_lenient(&self.pending_files(names))
     }
 
     /// Moves each message `new/` → `cur/`; the rename is the lock, so concurrent
     /// claimers (two hooks, a hook and `recv`) never both receive one message.
+    /// Per-row tolerance (issue 094 row A): a row that fails to parse after its
+    /// rename is renamed BACK to `new/` — the previous behavior propagated the
+    /// parse error and aborted the batch, leaving every earlier rename claimed
+    /// but never delivered — and the loop continues with the rest.
     pub fn claim(&self, names: &[String]) -> Result<Vec<Envelope>> {
         let mut claimed = Vec::new();
         for path in self.pending_files(names) {
@@ -922,9 +953,22 @@ impl Mailroom {
             };
             let target = inbox.join("cur").join(file_name);
             match fs::rename(&path, &target) {
-                Ok(()) => claimed.push(read_envelope(&target)?),
+                Ok(()) => match read_envelope(&target) {
+                    Ok(envelope) => claimed.push(envelope),
+                    Err(error) => {
+                        eprintln!(
+                            "agent-mail: unreadable envelope {} — un-claiming it back to new/ \
+                             so it stays visible instead of being eaten: {error:#}",
+                            target.display()
+                        );
+                        fs::rename(&target, &path).ok();
+                    }
+                },
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error).context(format!("claiming {}", path.display())),
+                Err(error) => eprintln!(
+                    "agent-mail: claiming {} failed, skipping it: {error}",
+                    path.display()
+                ),
             }
         }
         Ok(claimed)
@@ -1332,7 +1376,7 @@ impl Mailroom {
             // the next PostToolUse/UserPromptSubmit boundary delivers it as
             // additionalContext for free.
             let peeked = {
-                let mut mail = self.peek(&names)?;
+                let mut mail = self.peek(&names);
                 mail.extend(self.peek_broadcasts(&reader));
                 mail
             };
@@ -1414,7 +1458,7 @@ impl Mailroom {
                 // a reply or a scheduled wake, and an advisory can ride the
                 // next PostToolUse/UserPromptSubmit boundary instead.
                 let peeked = {
-                    let mut mail = self.peek(&names)?;
+                    let mut mail = self.peek(&names);
                     mail.extend(self.peek_broadcasts(&reader));
                     mail
                 };
@@ -1596,6 +1640,23 @@ fn read_envelope(path: &Path) -> Result<Envelope> {
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// Read envelopes, skipping rows that fail to parse with a loud line each:
+/// one corrupt file must not blind the reader to its neighbors (issue 094
+/// row A). The bad row stays on disk for whoever comes to look.
+fn read_envelopes_lenient(paths: &[PathBuf]) -> Vec<Envelope> {
+    let mut envelopes = Vec::new();
+    for path in paths {
+        match read_envelope(path) {
+            Ok(envelope) => envelopes.push(envelope),
+            Err(error) => eprintln!(
+                "agent-mail: skipping unreadable envelope {}: {error:#}",
+                path.display()
+            ),
+        }
+    }
+    envelopes
+}
+
 fn prune_claimed(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1773,7 +1834,7 @@ mod tests {
         room.send(&second).unwrap();
 
         let names = vec!["zed-a2".to_string()];
-        assert_eq!(room.peek(&names).unwrap().len(), 2);
+        assert_eq!(room.peek(&names).len(), 2);
         let claimed = room.claim(&names).unwrap();
         assert_eq!(claimed, vec![first, second]);
         assert!(room.claim(&names).unwrap().is_empty());
@@ -1825,7 +1886,7 @@ mod tests {
         room.send(&later).unwrap();
         assert!(!room.has_mail(&names));
         assert!(room.claim(&names).unwrap().is_empty());
-        assert_eq!(room.scheduled(&names).unwrap(), vec![later.clone()]);
+        assert_eq!(room.scheduled(&names), vec![later.clone()]);
 
         let mut due = room.compose(&to, "me", "now".into(), None).unwrap();
         due.deliver_at = Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
@@ -1851,7 +1912,89 @@ mod tests {
             .to_string();
         fs::rename(&parked, later_dir.join(format!("1_{rest}"))).unwrap();
         assert_eq!(room.claim(&names).unwrap(), vec![later]);
-        assert!(room.scheduled(&names).unwrap().is_empty());
+        assert!(room.scheduled(&names).is_empty());
+    }
+
+    // ── Issue 094 row A: per-row tolerance ─────────────
+
+    /// Drops an unparseable envelope file into `inbox/<name>/new/` and returns
+    /// its path (the name is not a valid envelope, every reader skips it).
+    fn plant_corrupt(room: &Mailroom, name: &str, file_name: &str) -> PathBuf {
+        let path = room.home().join("inbox").join(name).join("new").join(file_name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "not json at all").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_corrupt_envelope_never_blinds_claim_to_its_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let names = vec!["boxed".to_string()];
+        let to = Address::parse("boxed").unwrap();
+        let good = room.compose(&to, "me", "good mail".into(), None).unwrap();
+        room.send(&good).unwrap();
+        let corrupt = plant_corrupt(&room, "boxed", "00000000-dead-beef-0000-000000000000.json");
+
+        // The corrupt row is delivered to NOBODY and left in place, while the
+        // good one still arrives — the pre-094 behavior lost the good mail
+        // (an Err aborted the batch after earlier renames had already landed).
+        let claimed = room.claim(&names).unwrap();
+        assert_eq!(claimed, vec![good]);
+        assert!(corrupt.exists(), "the corrupt row must stay visible in new/");
+        // Re-claim after the rename-back: still nothing eaten, still nothing lost.
+        assert!(room.claim(&names).unwrap().is_empty());
+        assert!(corrupt.exists());
+    }
+
+    #[test]
+    fn corrupt_rows_are_skipped_by_peek_and_scheduled_not_failed_as_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let names = vec!["reader".to_string()];
+        let to = Address::parse("reader").unwrap();
+        let mut later = room.compose(&to, "me", "wake".into(), None).unwrap();
+        later.deliver_at = Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+        room.send(&later).unwrap();
+        // Corrupt rows in both spools: new/ (peek) and later/ (scheduled).
+        plant_corrupt(&room, "reader", "00000000-dead-beef-0000-000000000000.json");
+        let corrupt_later = room
+            .home()
+            .join("inbox/reader/later")
+            .join("9999999999999_junk.json");
+        fs::create_dir_all(corrupt_later.parent().unwrap()).unwrap();
+        fs::write(&corrupt_later, "}{").unwrap();
+
+        assert_eq!(room.peek(&names).len(), 0, "corrupt new/ row is skipped, not an Err");
+        assert_eq!(
+            room.scheduled(&names),
+            vec![later],
+            "corrupt later/ row is skipped; the armed wake stays visible"
+        );
+        assert!(corrupt_later.exists(), "the bad later/ row stays on disk");
+    }
+
+    #[test]
+    fn scheduled_inboxes_lists_parked_inboxes_sorted_without_the_broadcast() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let to_zulu = Address::parse("zulu").unwrap();
+        let to_alpha = Address::parse("alpha").unwrap();
+        for (to, hour) in [(to_zulu, 2), (to_alpha, 1)] {
+            let mut later = room.compose(&to, "me", "wake".into(), None).unwrap();
+            later.deliver_at =
+                Some((chrono::Utc::now() + chrono::Duration::hours(hour)).to_rfc3339());
+            room.send(&later).unwrap();
+        }
+        // An inbox with only due/unclaimed mail is NOT scheduled; the
+        // broadcast inbox never appears even if someone parks a row there.
+        room.send(&room.compose(&Address::parse("plain").unwrap(), "me", "now".into(), None).unwrap())
+            .unwrap();
+        let broadcast_later = room.home().join("inbox").join(ALL_NAME).join("later");
+        fs::create_dir_all(&broadcast_later).unwrap();
+        fs::write(broadcast_later.join("9_junk.json"), "{}").unwrap();
+
+        assert_eq!(room.scheduled_inboxes(), vec!["alpha".to_string(), "zulu".to_string()]);
     }
 
     #[test]

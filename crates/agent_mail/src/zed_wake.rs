@@ -74,10 +74,10 @@ fn tick_impl(
         .into_iter()
         .filter(|name| name != ANY_NAME && name != ALL_NAME)
         .filter(|name| {
-            mailroom.peek(std::slice::from_ref(name)).is_ok_and(|mail| {
-                mail.iter()
-                    .any(|envelope| envelope.mode != MailMode::Fyi && is_past_grace(envelope, now))
-            })
+            mailroom
+                .peek(std::slice::from_ref(name))
+                .iter()
+                .any(|envelope| envelope.mode != MailMode::Fyi && is_past_grace(envelope, now))
         })
         .collect();
     if candidates.is_empty() {
