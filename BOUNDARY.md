@@ -41,7 +41,17 @@ rig's agent sessions. Upstream base plus a local feature lane maintained on
   (hourly fleet housekeeping, false-stop forensics, stale-mail pickup — plan 056)
   and the verify lane (`rig run --verify-manifest`: BLAKE3-pinned baseline
   manifests, ratio-to-baseline guard-set verdicts, cross-session fork ceiling,
-  orchestrator verify ledger — issues 055/056/058)
+  orchestrator verify ledger — issues 055/056/058); + the tenant queue
+  (`--tenant`, per-rig quota rows in rigs.json, per-tenant fairness rank under
+  the tier key, same-tenant-only `--key` joins — issue 088) and job-worktree
+  isolation beside the source repo (`--worktree`, sibling path deps resolve;
+  issue 087/093)
+- rig panel + fleet surfaces — `crates/rig_panel` (job/mail/log sections + the
+  Boss section: watchdog heartbeat, tracked incidents with next gated action,
+  recent-actions feed, open-work snapshot; issue 091) and the thread-status
+  surfaces (`crates/sidebar` + the mail bridge: spool-derived Waiting/overdue
+  indicators, self-delivering due wakes, honest chain-status rollup — issues
+  089/090/092)
 - fleet web — `crates/fleet_web` (`fleet-web`: read-only origin serving rig
   status/queues + Zed thread history mirrored by `fleet-web publish`, blake3-signed
   requests only) and `crates/fleet_web/edge` (Fastly Compute app: GitHub login,
