@@ -79,6 +79,12 @@ pub struct ThreadItem {
     id_badge: Option<AnyElement>,
     notified: bool,
     status: AgentThreadStatus,
+    /// Fork: when the thread is parked on a scheduled wake, how long until it
+    /// comes due (or how long it has been overdue). Shown beside the waiting
+    /// clock so an armed chain reads as "back in 1h", not just "not finished".
+    waiting_detail: Option<SharedString>,
+    /// Fork: the scheduled wake is past due with nobody delivering it.
+    waiting_overdue: bool,
     selected: bool,
     focused: bool,
     hovered: bool,
@@ -117,6 +123,8 @@ impl ThreadItem {
             id_badge: None,
             notified: false,
             status: AgentThreadStatus::default(),
+            waiting_detail: None,
+            waiting_overdue: false,
             selected: false,
             focused: false,
             hovered: false,
@@ -185,6 +193,18 @@ impl ThreadItem {
 
     pub fn status(mut self, status: AgentThreadStatus) -> Self {
         self.status = status;
+        self
+    }
+
+    /// Fork: the due-time hint for a [`AgentThreadStatus::Waiting`] row.
+    pub fn waiting_detail(mut self, detail: Option<SharedString>) -> Self {
+        self.waiting_detail = detail.filter(|_| self.status == AgentThreadStatus::Waiting);
+        self
+    }
+
+    /// Fork: a [`Self::waiting_detail`] row whose wake is past due and stuck.
+    pub fn waiting_overdue(mut self, overdue: bool) -> Self {
+        self.waiting_overdue = overdue;
         self
     }
 
@@ -483,6 +503,21 @@ impl RenderOnce for ThreadItem {
                 | AgentThreadStatus::WaitingForConfirmation
                 | AgentThreadStatus::Waiting
         );
+        let waiting_detail = self.waiting_detail;
+        let waiting_overdue = self.waiting_overdue;
+        let waiting_tooltip: Option<SharedString> =
+            match (waiting_overdue, waiting_detail.as_ref()) {
+            (true, Some(detail)) => Some(
+                format!("Scheduled wake is overdue ({detail}) and has not been delivered").into(),
+            ),
+            (true, None) => Some(
+                "Scheduled wake is overdue and has not been delivered".into(),
+            ),
+            (false, Some(detail)) => Some(
+                format!("Waiting for mail (reply or scheduled wake), due {detail}").into(),
+            ),
+            (false, None) => None,
+        };
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -590,10 +625,25 @@ impl RenderOnce for ThreadItem {
                                 this.child(
                                     Icon::new(IconName::CountdownTimer)
                                         .size(IconSize::XSmall)
-                                        .color(Color::Accent),
+                                        .color(if waiting_overdue {
+                                            Color::Warning
+                                        } else {
+                                            Color::Accent
+                                        }),
                                 )
                             },
                         ))
+                        .when_some(waiting_detail, |this, detail| {
+                            this.child(
+                                Label::new(detail)
+                                    .size(LabelSize::Small)
+                                    .color(if waiting_overdue {
+                                        Color::Warning
+                                    } else {
+                                        Color::Muted
+                                    }),
+                            )
+                        })
                         .when(self.archived, |this| {
                             this.child(
                                 Icon::new(IconName::Archive).size(IconSize::XSmall).color(
@@ -783,15 +833,24 @@ impl RenderOnce for ThreadItem {
                         )
                         .child(Label::new("Waiting for Confirmation"))
                         .into_any_element(),
-                    AgentThreadStatus::Waiting => h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::CountdownTimer)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
-                        )
-                        .child(Label::new("Waiting for mail (reply or scheduled wake)"))
-                        .into_any_element(),
+                    AgentThreadStatus::Waiting => {
+                        let label = waiting_tooltip
+                            .clone()
+                            .unwrap_or_else(|| "Waiting for mail (reply or scheduled wake)".into());
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::CountdownTimer)
+                                    .size(IconSize::Small)
+                                    .color(if waiting_overdue {
+                                        Color::Warning
+                                    } else {
+                                        Color::Accent
+                                    }),
+                            )
+                            .child(Label::new(label))
+                            .into_any_element()
+                    }
                     _ => gpui::Empty.into_any_element(),
                 }))
             })

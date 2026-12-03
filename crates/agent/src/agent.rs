@@ -1,6 +1,9 @@
 mod agent_fork;
 mod agent_mail_bridge;
-pub use agent_mail_bridge::{native_thread_mail_name, saved_thread_mail_address, self_rig};
+pub use agent_mail_bridge::{
+    AgentInboxes, MailInboxes, MailSessionSnapshot, ScheduledWake, WAKE_OVERDUE_GRACE,
+    native_thread_mail_name, saved_thread_mail_address, self_rig,
+};
 mod thread_mailbox;
 pub use thread_mailbox::{MAIL_PROMPT_PREEMPT_NOTICE, MAIL_PROMPT_TRAILER};
 
@@ -1040,6 +1043,10 @@ impl NativeAgent {
         );
 
         self.update_available_commands_for_project(project_id, cx);
+        // A session's inbox must read as live to every other poller in this
+        // process in the same turn it is registered, or another workspace
+        // panel's poller may resume a second copy of it to deliver a wake.
+        self.publish_mail_inboxes(cx);
 
         acp_thread
     }
@@ -1957,6 +1964,9 @@ impl NativeAgent {
             self.projects.remove(&project_id);
             self.publish_skill_index(cx);
         }
+        // Withdraw the released session's inbox from the process-wide registry
+        // now: its wake is an orphan's from this moment on.
+        self.publish_mail_inboxes(cx);
     }
 
     fn save_thread(&mut self, thread: Entity<Thread>, cx: &mut Context<Self>) {

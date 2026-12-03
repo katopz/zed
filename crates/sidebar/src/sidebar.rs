@@ -226,6 +226,10 @@ struct ActiveThreadInfo {
     is_background: bool,
     is_title_generating: bool,
     diff_stats: DiffStats,
+    /// Fork: due-time hint for a row parked on a scheduled wake, and whether
+    /// that wake is past due with nobody delivering it (issue 089/090).
+    waiting_detail: Option<SharedString>,
+    waiting_overdue: bool,
 }
 
 #[derive(Clone)]
@@ -414,6 +418,8 @@ struct ThreadEntry {
     highlight_positions: Vec<usize>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     diff_stats: DiffStats,
+    waiting_detail: Option<SharedString>,
+    waiting_overdue: bool,
 }
 
 #[derive(Clone)]
@@ -440,6 +446,8 @@ impl ThreadEntry {
         self.is_background = info.is_background;
         self.is_title_generating = info.is_title_generating;
         self.diff_stats = info.diff_stats;
+        self.waiting_detail = info.waiting_detail.clone();
+        self.waiting_overdue = info.waiting_overdue;
     }
 }
 
@@ -985,6 +993,15 @@ impl Sidebar {
         )
         .detach();
 
+        // Fork (issues 089/090): a wake armed, delivered or stuck — or a turn
+        // running on a thread no panel view owns — changes what thread rows
+        // say, and none of it produces a panel event of its own. The mail
+        // pollers publish it here and notify only when something changed.
+        cx.observe_global::<agent::MailInboxes>(|this, cx| {
+            this.schedule_update_entries(false, cx);
+        })
+        .detach();
+
         let channels_with_threads = channels_with_threads(cx);
         cx.spawn(async move |this, cx| {
             let channels = channels_with_threads.await;
@@ -1481,6 +1498,13 @@ impl Sidebar {
         let previous = mem::take(&mut self.contents);
 
         let old_statuses = &self.live_thread_statuses;
+        // Fork (issue 089): what the scheduled spool holds, read once per
+        // rebuild. `try_global` because agent-mail may not be set up at all.
+        let mail_inboxes = cx
+            .try_global::<agent::MailInboxes>()
+            .cloned()
+            .unwrap_or_default();
+        let now = Utc::now();
 
         let mut entries = Vec::new();
         let mut notified_threads = previous.notified_threads;
@@ -1718,7 +1742,7 @@ impl Sidebar {
             // Collect live thread infos from all workspaces in this group.
             let live_infos = group_workspaces
                 .iter()
-                .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
+                .flat_map(|ws| all_thread_infos_for_workspace(ws, &mail_inboxes, cx));
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
@@ -1773,6 +1797,8 @@ impl Sidebar {
                         highlight_positions: Vec::new(),
                         worktrees,
                         diff_stats: DiffStats::default(),
+                        waiting_detail: None,
+                        waiting_overdue: false,
                     })
                 };
 
@@ -1944,6 +1970,16 @@ impl Sidebar {
                             let thread_id = thread.metadata.thread_id;
                             Arc::make_mut(thread).apply_active_info(info);
                             new_live_statuses.insert(session_id, (status, thread_id));
+                        } else if let Some(wake) = mail_inboxes.scheduled_wake(&session_id) {
+                            // Fork (issue 089): a thread that is not live (after a
+                            // restart, or with its view gone) can still have a wake
+                            // armed for its inbox. The spool is the source of
+                            // truth, so the row reads as parked, not finished.
+                            let (waiting_detail, waiting_overdue) = wake_detail(wake, now);
+                            let thread = Arc::make_mut(thread);
+                            thread.status = AgentThreadStatus::Waiting;
+                            thread.waiting_detail = Some(waiting_detail);
+                            thread.waiting_overdue = waiting_overdue;
                         }
                     }
 
@@ -6717,6 +6753,32 @@ impl Sidebar {
             .into_any_element()
     }
 
+    /// The status a thread row is drawn with: its own, or — for the head of a
+    /// folded continuation chain — the most urgent of the threads folded under
+    /// it (`continuation_chains::chain_status`), so folding never hides work.
+    fn displayed_thread_status(&self, thread: &ThreadEntry) -> AgentThreadStatus {
+        match self
+            .contents
+            .continuation_rows
+            .get(&thread.metadata.thread_id)
+        {
+            Some(continuation_chains::ContinuationRow::Head {
+                earlier,
+                expanded: false,
+                ..
+            }) => continuation_chains::chain_status(
+                thread.status,
+                earlier.iter().filter_map(|id| {
+                    self.contents
+                        .hidden_chain_threads
+                        .get(id)
+                        .map(|child| child.status)
+                }),
+            ),
+            _ => thread.status,
+        }
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -6837,27 +6899,24 @@ impl Sidebar {
             .cloned();
         // A folded chain shows its head's title, but surfaces work (and
         // notifications) happening in the threads folded under it.
-        let (status, has_notification) = match &continuation {
+        let status = self.displayed_thread_status(thread);
+        let has_notification = match &continuation {
             Some(continuation_chains::ContinuationRow::Head {
                 earlier,
                 expanded: false,
                 ..
             }) => {
-                let hidden = earlier
-                    .iter()
-                    .filter_map(|id| self.contents.hidden_chain_threads.get(id));
-                (
-                    continuation_chains::chain_status(
-                        thread.status,
-                        hidden.clone().map(|child| child.status),
-                    ),
-                    has_notification
-                        || hidden.into_iter().any(|child| {
-                            self.contents.is_thread_notified(&child.metadata.thread_id)
-                        }),
-                )
+                has_notification
+                    || earlier.iter().any(|id| {
+                        self.contents
+                            .hidden_chain_threads
+                            .get(id)
+                            .is_some_and(|child| {
+                                self.contents.is_thread_notified(&child.metadata.thread_id)
+                            })
+                    })
             }
-            _ => (thread.status, has_notification),
+            _ => has_notification,
         };
 
         let thread_item = ThreadItem::new(id, title.clone())
@@ -6867,6 +6926,8 @@ impl Sidebar {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
             })
             .status(status)
+            .waiting_detail(thread.waiting_detail.clone())
+            .waiting_overdue(thread.waiting_overdue)
             .is_remote(is_remote)
             .when_some(icon_svg, |this, svg| {
                 this.custom_icon_from_external_svg(svg)
@@ -8770,14 +8831,104 @@ impl Render for Sidebar {
     }
 }
 
+/// The native agent behind a workspace's agent panel — the agent its mail
+/// poller publishes under. `None` until the panel's connection is up.
+fn native_agent_id_for_workspace(workspace: &Entity<Workspace>, cx: &App) -> Option<EntityId> {
+    let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+    let entry = panel
+        .read(cx)
+        .connection_store()
+        .read(cx)
+        .entry(&Agent::NativeAgent)?;
+    match entry.read(cx) {
+        AgentConnectionEntry::Connected(state) => state
+            .connection
+            .clone()
+            .downcast::<agent::NativeAgentConnection>()
+            .map(|connection| connection.0.entity_id()),
+        _ => None,
+    }
+}
+
+/// Fork (issue 089): `in 1h` / `overdue 5m` for a row parked on a wake, and
+/// whether the wake is past due with nobody delivering it.
+fn wake_detail(wake: agent::ScheduledWake, now: DateTime<Utc>) -> (SharedString, bool) {
+    let delta = wake.due.signed_duration_since(now);
+    // A remaining time rounds up (a wake due in 2h59m reads "in 3h", not "in
+    // 2h"), an elapsed one down: it has been overdue at least that long.
+    let minutes = if wake.is_overdue(now) {
+        (-delta).num_minutes().max(1) as u64
+    } else {
+        let minutes = delta.num_minutes().max(0) as u64;
+        minutes + u64::from(delta.num_seconds() % 60 != 0)
+    };
+    let hours = minutes / 60;
+    let text = match (minutes / 1440, hours % 24, minutes % 60) {
+        (0, 0, minutes) => format!("{minutes}m"),
+        (0, hours, 0) => format!("{hours}h"),
+        (0, hours, minutes) => format!("{hours}h {minutes}m"),
+        // Days carry the rounding: 1d 23h 30m is "2d".
+        (days, 0, 0) => format!("{days}d"),
+        (days, hours, 0) => format!("{days}d {hours}h"),
+        (days, 23, _) => format!("{}d", days + 1),
+        (days, hours, _) => format!("{days}d {}h", hours + 1),
+    };
+    if wake.is_overdue(now) {
+        (format!("overdue {text}").into(), true)
+    } else {
+        (format!("in {text}").into(), false)
+    }
+}
+
+/// A live thread's row status. `wake_armed` is whether the scheduled spool
+/// still holds a row for the thread's inbox (issue 089): it outranks both the
+/// waiting flag and an error, because the flag is cleared by any mail claimed
+/// for the thread while later rows are still armed, and a thread whose last
+/// turn errored but has a wake coming is parked on that wake, not broken.
+fn live_thread_status(thread: &acp_thread::AcpThread, wake_armed: bool) -> AgentThreadStatus {
+    match thread.status() {
+        ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
+        ThreadStatus::Generating => AgentThreadStatus::Running,
+        ThreadStatus::Idle if wake_armed => AgentThreadStatus::Waiting,
+        ThreadStatus::Idle if thread.had_error() => AgentThreadStatus::Error,
+        // Idle with agent-mail outstanding (a reply still owed)
+        ThreadStatus::Idle if thread.is_waiting_for_mail() => AgentThreadStatus::Waiting,
+        ThreadStatus::Idle => AgentThreadStatus::Completed,
+    }
+}
+
+/// The same mapping for a session no panel view owns, from what its poller
+/// published (nothing observes a view-less `AcpThread` directly).
+fn snapshot_thread_status(
+    snapshot: &agent::MailSessionSnapshot,
+    wake_armed: bool,
+) -> AgentThreadStatus {
+    if snapshot.unconfirmed {
+        AgentThreadStatus::Unconfirmed
+    } else if snapshot.generating {
+        AgentThreadStatus::Running
+    } else if wake_armed {
+        AgentThreadStatus::Waiting
+    } else if snapshot.had_error {
+        AgentThreadStatus::Error
+    } else if snapshot.waiting_for_mail {
+        AgentThreadStatus::Waiting
+    } else {
+        AgentThreadStatus::Completed
+    }
+}
+
 fn all_thread_infos_for_workspace(
     workspace: &Entity<Workspace>,
+    mail_inboxes: &agent::MailInboxes,
     cx: &App,
 ) -> impl Iterator<Item = ActiveThreadInfo> {
     let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
         return None.into_iter().flatten();
     };
     let agent_panel = agent_panel.read(cx);
+    let now = Utc::now();
+    let mut viewed_sessions: HashSet<acp::SessionId> = HashSet::default();
     let threads = agent_panel
         .conversation_views()
         .into_iter()
@@ -8799,22 +8950,17 @@ fn all_thread_infos_for_workspace(
                 .as_native_thread(cx)
                 .is_some_and(|native_thread| native_thread.read(cx).is_generating_title());
             let session_id = thread.session_id().clone();
+            viewed_sessions.insert(session_id.clone());
             let is_background = agent_panel.is_retained_thread(&conversation_thread_id);
 
+            let wake = mail_inboxes.scheduled_wake(&session_id);
+            let (waiting_detail, waiting_overdue) = wake
+                .map(|wake| wake_detail(wake, now))
+                .map_or((None, false), |(detail, overdue)| (Some(detail), overdue));
             let status = if has_pending_tool_call {
                 AgentThreadStatus::WaitingForConfirmation
             } else {
-                match thread.status() {
-                    ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
-                    ThreadStatus::Generating => AgentThreadStatus::Running,
-                    ThreadStatus::Idle if thread.had_error() => AgentThreadStatus::Error,
-                    // Idle with agent-mail outstanding (a reply or scheduled
-                    // wake still out): parked waiting, not finished.
-                    ThreadStatus::Idle if thread.is_waiting_for_mail() => {
-                        AgentThreadStatus::Waiting
-                    }
-                    ThreadStatus::Idle => AgentThreadStatus::Completed,
-                }
+                live_thread_status(thread, wake.is_some())
             };
 
             let diff_stats = thread.action_log().read(cx).diff_stats(cx);
@@ -8828,10 +8974,47 @@ fn all_thread_infos_for_workspace(
                 is_background,
                 is_title_generating,
                 diff_stats,
+                waiting_detail,
+                waiting_overdue,
             })
-        });
+        })
+        .collect::<Vec<_>>();
 
-    Some(threads).into_iter().flatten()
+    // Fork (issues 089/092): sessions no panel view owns — a thread kept alive
+    // by a mail pin after its view was evicted or never had one. Their turns
+    // run on an `AcpThread` nothing in the panel holds, so before this the row
+    // fell back to its saved metadata and read as finished while generating.
+    let viewless = native_agent_id_for_workspace(workspace, cx)
+        .map(|native_agent| {
+            mail_inboxes
+                .sessions_of(native_agent)
+                .filter(|snapshot| !viewed_sessions.contains(&snapshot.session_id))
+                .map(|snapshot| {
+                    let wake = mail_inboxes.scheduled_wake(&snapshot.session_id);
+                    let (waiting_detail, waiting_overdue) = wake
+                        .map(|wake| wake_detail(wake, now))
+                        .map_or((None, false), |(detail, overdue)| (Some(detail), overdue));
+                    ActiveThreadInfo {
+                        session_id: snapshot.session_id.clone(),
+                        title: snapshot
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
+                        status: snapshot_thread_status(snapshot, wake.is_some()),
+                        icon: IconName::ZedAgent,
+                        icon_from_external_svg: None,
+                        is_background: true,
+                        is_title_generating: snapshot.title_generating,
+                        diff_stats: DiffStats::default(),
+                        waiting_detail,
+                        waiting_overdue,
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Some(threads.into_iter().chain(viewless)).into_iter().flatten()
 }
 
 pub fn dump_workspace_info(

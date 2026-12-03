@@ -1,5 +1,5 @@
 use super::*;
-use acp_thread::{AcpThread, PermissionOptions, StubAgentConnection};
+use acp_thread::{AgentConnection as _, AcpThread, PermissionOptions, StubAgentConnection};
 use agent::ThreadStore;
 use agent_client_protocol::schema::{v1 as acp_v1, v2 as acp_v2};
 use agent_settings::AgentSettings;
@@ -1572,6 +1572,8 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
+            waiting_detail: None,
+            waiting_overdue: false,
         }))
     };
 
@@ -1667,6 +1669,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                waiting_detail: None,
+                waiting_overdue: false,
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -1697,6 +1701,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                waiting_detail: None,
+                waiting_overdue: false,
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -1727,6 +1733,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                waiting_detail: None,
+                waiting_overdue: false,
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -1758,6 +1766,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                waiting_detail: None,
+                waiting_overdue: false,
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -1789,6 +1799,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                waiting_detail: None,
+                waiting_overdue: false,
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -6601,6 +6613,553 @@ async fn test_waiting_for_mail_thread_sorts_by_recency_not_above_fresh_idle(
         "the parked thread keeps its waiting indicator below the fresh \
          idle thread, got {:?}",
         entries
+    );
+}
+
+/// Publishes `inboxes` to the mail registry the sidebar renders from, the way
+/// a poller would, and lets the resulting observer-driven rebuild run.
+fn publish_mail_inboxes(
+    sidebar: &Entity<Sidebar>,
+    agent: gpui::EntityId,
+    inboxes: agent::AgentInboxes,
+    cx: &mut gpui::VisualTestContext,
+) {
+    cx.update(|_, cx| {
+        if !cx.has_global::<agent::MailInboxes>() {
+            cx.set_global(agent::MailInboxes::default());
+        }
+        cx.update_global::<agent::MailInboxes, ()>(|registry, _| {
+            registry.test_publish(agent, inboxes);
+        })
+    });
+    cx.run_until_parked();
+    // The registry is read during a rebuild, not at render: make sure one ran.
+    sidebar.read_with(cx, |_, _| ());
+}
+
+/// `(status, is_live, waiting detail, overdue)` of the row for `session_id`.
+#[track_caller]
+fn thread_row(
+    sidebar: &Entity<Sidebar>,
+    session_id: &acp::SessionId,
+    cx: &mut gpui::VisualTestContext,
+) -> (AgentThreadStatus, bool, Option<SharedString>, bool) {
+    sidebar.read_with(cx, |sidebar, _| {
+        let thread = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Thread(thread)
+                    if thread.metadata.session_id.as_ref() == Some(session_id) =>
+                {
+                    Some(thread)
+                }
+                _ => None,
+            })
+            .next()
+            .or_else(|| {
+                sidebar
+                    .contents
+                    .hidden_chain_threads
+                    .values()
+                    .find(|thread| thread.metadata.session_id.as_ref() == Some(session_id))
+            })
+            .unwrap_or_else(|| {
+                panic!("no sidebar row for session {session_id:?}")
+            });
+        (
+            thread.status,
+            thread.is_live,
+            thread.waiting_detail.clone(),
+            thread.waiting_overdue,
+        )
+    })
+}
+
+/// The status the row for `session_id` is *drawn* with (a folded chain head
+/// draws its chain's most urgent status, not its own entry's).
+#[track_caller]
+fn displayed_thread_status(
+    sidebar: &Entity<Sidebar>,
+    session_id: &acp::SessionId,
+    cx: &mut gpui::VisualTestContext,
+) -> AgentThreadStatus {
+    sidebar.read_with(cx, |sidebar, _| {
+        let hidden = sidebar
+            .contents
+            .hidden_chain_threads
+            .values()
+            .map(|thread| ListEntry::Thread(thread.clone()))
+            .collect::<Vec<_>>();
+        let thread = sidebar
+            .contents
+            .entries
+            .iter()
+            .chain(hidden.iter())
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread)
+                    if thread.metadata.session_id.as_ref() == Some(session_id) =>
+                {
+                    Some(thread)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no sidebar row for session {session_id:?}"));
+        sidebar.displayed_thread_status(thread)
+    })
+}
+
+/// An open thread's row reads as parked as soon as a wake is armed for its
+/// inbox — with nothing but the registry update to trigger the rebuild — and
+/// stops when the wake leaves the spool (issue 089: the indicator used to
+/// appear only once some unrelated panel event happened to rebuild the list).
+#[gpui::test]
+async fn test_armed_wake_renders_waiting_in_the_live_list_and_clears_when_it_leaves(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let session_id = active_session_id(&panel, cx);
+    connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    cx.run_until_parked();
+    let inbox = agent::native_thread_mail_name(&session_id);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Hello *"],
+        "an idle thread with nothing armed reads as finished"
+    );
+
+    // A wake is armed for the thread's inbox (the CLI lane: the spool changes
+    // and nothing else does).
+    let due = Utc::now() + chrono::Duration::hours(1);
+    publish_mail_inboxes(
+        &sidebar,
+        sidebar.entity_id(),
+        agent::AgentInboxes {
+            scheduled: HashMap::from_iter([(inbox, due)]),
+            ..Default::default()
+        },
+        cx,
+    );
+    let (status, is_live, detail, overdue) = thread_row(&sidebar, &session_id, cx);
+    assert_eq!(status, AgentThreadStatus::Waiting, "{status:?}");
+    assert!(is_live);
+    assert_eq!(detail.as_deref(), Some("in 1h"));
+    assert!(!overdue, "a future wake is not overdue");
+
+    // The wake fires (or is cancelled): the spool no longer holds it.
+    publish_mail_inboxes(&sidebar, sidebar.entity_id(), agent::AgentInboxes::default(), cx);
+    let (status, _, detail, overdue) = thread_row(&sidebar, &session_id, cx);
+    assert_eq!(status, AgentThreadStatus::Completed, "{status:?}");
+    assert_eq!(detail, None);
+    assert!(!overdue);
+}
+
+/// Issue 089/090: a thread that is not live (after a restart, or with its view
+/// gone) can still have a wake armed. The row reads as parked with its due
+/// time, and as overdue — visibly — once the wake is past due with nobody
+/// delivering it.
+#[gpui::test]
+async fn test_armed_wake_for_a_thread_that_is_not_live_reads_as_parked_or_overdue(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let session_id = acp::SessionId::new(Arc::from("parked-on-a-wake"));
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Parked Thread".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    let inbox = agent::native_thread_mail_name(&session_id);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Parked Thread"]
+    );
+
+    publish_mail_inboxes(
+        &sidebar,
+        sidebar.entity_id(),
+        agent::AgentInboxes {
+            scheduled: HashMap::from_iter([(inbox.clone(), Utc::now() + chrono::Duration::hours(3))]),
+            ..Default::default()
+        },
+        cx,
+    );
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Parked Thread (waiting-for-mail)"]
+    );
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).2.as_deref(),
+        Some("in 3h")
+    );
+
+    // Past due with no thread delivering it, for longer than the grace.
+    publish_mail_inboxes(
+        &sidebar,
+        sidebar.entity_id(),
+        agent::AgentInboxes {
+            scheduled: HashMap::from_iter([(inbox.clone(), Utc::now() - chrono::Duration::minutes(5))]),
+            undelivered: HashMap::from_iter([(inbox, Utc::now() - chrono::Duration::minutes(5))]),
+            ..Default::default()
+        },
+        cx,
+    );
+    let (status, is_live, detail, overdue) = thread_row(&sidebar, &session_id, cx);
+    assert_eq!(status, AgentThreadStatus::Waiting, "{status:?}");
+    assert!(!is_live, "the row is still not a live thread");
+    assert_eq!(detail.as_deref(), Some("overdue 5m"));
+    assert!(overdue, "a wake undelivered past the grace is flagged");
+}
+
+/// The real native agent behind the panel's connection store — the agent its
+/// mail poller publishes under, and the one the sidebar looks view-less
+/// sessions up by.
+fn panel_native_agent(panel: &Entity<AgentPanel>, cx: &mut gpui::VisualTestContext) -> Entity<agent::NativeAgent> {
+    // The panel connects asynchronously; let the connection land.
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        let entry = panel
+            .connection_store()
+            .read(cx)
+            .entry(&Agent::NativeAgent)
+            .expect("the test panel connects the native agent")
+            .clone();
+        let AgentConnectionEntry::Connected(state) = entry.read(cx) else {
+            panic!("the native agent connection is not up");
+        };
+        state
+            .connection
+            .clone()
+            .downcast::<agent::NativeAgentConnection>()
+            .expect("the native agent connection")
+            .0
+            .clone()
+    })
+}
+
+/// What a poller publishes for a live session no panel view owns.
+fn view_less_snapshot(
+    session_id: &acp::SessionId,
+    title: &str,
+    state: agent::MailSessionSnapshot,
+) -> agent::MailSessionSnapshot {
+    agent::MailSessionSnapshot {
+        session_id: session_id.clone(),
+        inbox: agent::native_thread_mail_name(session_id),
+        title: Some(title.to_string().into()),
+        title_generating: false,
+        ..state
+    }
+}
+
+fn idle_snapshot() -> agent::MailSessionSnapshot {
+    agent::MailSessionSnapshot {
+        session_id: acp::SessionId::new("placeholder"),
+        inbox: String::new(),
+        title: None,
+        title_generating: false,
+        generating: false,
+        unconfirmed: false,
+        had_error: false,
+        waiting_for_mail: false,
+    }
+}
+
+/// Issue 092: a thread no panel view owns (kept alive by a mail pin after its
+/// view was evicted, or resumed by the poller) runs its turns on an
+/// `AcpThread` nothing in the panel holds, so the row used to read as
+/// finished while it was generating. The mail registry is what carries its
+/// transitions, and they must repaint the row like a view-attached thread's.
+#[gpui::test]
+async fn test_view_less_session_shows_running_then_completed_from_the_mail_registry(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let native_agent = panel_native_agent(&panel, cx);
+    let agent_id = native_agent.entity_id();
+
+    // A session with no view; the test's handle stands in for the mail pin.
+    let acp_thread = cx
+        .update(|_, cx| {
+            Rc::new(agent::NativeAgentConnection(native_agent.clone())).new_session(
+                project.clone(),
+                PathList::new(&[Path::new("/my-project")]),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Background Thread".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    let publish = |state: agent::MailSessionSnapshot, cx: &mut gpui::VisualTestContext| {
+        let snapshot = view_less_snapshot(&session_id, "Background Thread", state);
+        publish_mail_inboxes(
+            &sidebar,
+            agent_id,
+            agent::AgentInboxes {
+                live: HashMap::from_iter([(snapshot.inbox.clone(), snapshot)]),
+                ..Default::default()
+            },
+            cx,
+        );
+    };
+
+    publish(idle_snapshot(), cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Background Thread *"],
+        "a live session without a view is a live row, titled from the session"
+    );
+
+    // A wake starts a turn on the view-less thread: nothing but the registry
+    // says so, and the row must show it.
+    publish(
+        agent::MailSessionSnapshot {
+            generating: true,
+            ..idle_snapshot()
+        },
+        cx,
+    );
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).0,
+        AgentThreadStatus::Running,
+        "a view-less thread that is generating shows the spinner"
+    );
+
+    publish(idle_snapshot(), cx);
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).0,
+        AgentThreadStatus::Completed,
+        "and shows finished again when the turn ends"
+    );
+}
+
+/// Issue 092: an error is how a turn ended, not a permanent state — the next
+/// successful turn clears it, for a view-less thread as for any other.
+#[gpui::test]
+async fn test_view_less_thread_error_clears_on_its_next_turn(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let native_agent = panel_native_agent(&panel, cx);
+    let agent_id = native_agent.entity_id();
+    let acp_thread = cx
+        .update(|_, cx| {
+            Rc::new(agent::NativeAgentConnection(native_agent.clone())).new_session(
+                project.clone(),
+                PathList::new(&[Path::new("/my-project")]),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Flaky Thread".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    let publish = |state: agent::MailSessionSnapshot, cx: &mut gpui::VisualTestContext| {
+        let snapshot = view_less_snapshot(&session_id, "Flaky Thread", state);
+        publish_mail_inboxes(
+            &sidebar,
+            agent_id,
+            agent::AgentInboxes {
+                live: HashMap::from_iter([(snapshot.inbox.clone(), snapshot)]),
+                ..Default::default()
+            },
+            cx,
+        );
+    };
+
+    publish(
+        agent::MailSessionSnapshot {
+            had_error: true,
+            ..idle_snapshot()
+        },
+        cx,
+    );
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).0,
+        AgentThreadStatus::Error,
+        "a failed turn shows the error"
+    );
+    publish(
+        agent::MailSessionSnapshot {
+            generating: true,
+            ..idle_snapshot()
+        },
+        cx,
+    );
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).0,
+        AgentThreadStatus::Running,
+        "the retry's spinner replaces the error"
+    );
+    publish(idle_snapshot(), cx);
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).0,
+        AgentThreadStatus::Completed,
+        "a successful retry leaves no error behind"
+    );
+}
+
+/// Issue 092: an older thread in a folded continuation chain keeps the error
+/// of its last turn forever — it never runs again, its continuation took over.
+/// That error is history and must stay on its own row, not on the head.
+#[gpui::test]
+async fn test_folded_chain_does_not_show_a_hidden_threads_old_error(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    // The older thread: live, and its turn ended with an error.
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let older_session = active_session_id(&panel, cx);
+    connection.end_turn(older_session.clone(), acp_v1::StopReason::MaxTokens);
+    cx.run_until_parked();
+    let older_time = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap();
+    save_thread_metadata(
+        older_session.clone(),
+        Some("Older Thread".into()),
+        older_time,
+        None,
+        None,
+        &project,
+        cx,
+    );
+    // The continuation that took over from it: newer, healthy, not live.
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("continuation")),
+        Some("Newer Thread".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 2, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let continuation_thread_id = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from("continuation")))
+            .expect("saved thread")
+            .thread_id
+    });
+    let older_thread_id = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&older_session)
+            .expect("saved thread")
+            .thread_id
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(continuation_thread_id, older_session.clone(), cx)
+        });
+    });
+    cx.run_until_parked();
+
+    // A chain never folds its active row away, so look at a different thread
+    // (opened, never messaged, so it has no row of its own).
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+    cx.run_until_parked();
+
+    // Folded: the healthy head must not wear its predecessor's error. (The
+    // thread opened to take the active slot has an empty draft row of its own.)
+    let folded = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        folded.contains(&"  Newer Thread".to_string()),
+        "the chain head is listed: {folded:?}"
+    );
+    assert!(
+        !folded.iter().any(|row| row.contains("(error)")),
+        "a hidden thread's historical error must not surface anywhere: {folded:?}"
+    );
+    assert!(
+        !folded.iter().any(|row| row.contains("Hello")),
+        "the errored thread is folded under its continuation: {folded:?}"
+    );
+    // What the head is drawn with: not its hidden predecessor's error.
+    assert_eq!(
+        displayed_thread_status(
+            &sidebar,
+            &acp::SessionId::new(Arc::from("continuation")),
+            cx
+        ),
+        AgentThreadStatus::Completed,
+        "a folded head must not draw its hidden predecessor's error"
+    );
+
+    // Unfolded: the error is still there, on the thread it belongs to.
+    sidebar.update_in(cx, |sidebar, _window, cx| {
+        sidebar
+            .continuation_chain_expanded
+            .insert(older_thread_id, true);
+        sidebar.update_entries(cx);
+    });
+    let unfolded = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(
+        unfolded
+            .iter()
+            .filter(|row| row.contains("(error)"))
+            .collect::<Vec<_>>(),
+        vec!["  Hello * (error)"],
+        "unfolded, the error is on the thread it belongs to: {unfolded:?}"
+    );
+    assert_eq!(
+        displayed_thread_status(&sidebar, &older_session, cx),
+        AgentThreadStatus::Error,
+        "the thread that errored still draws its own error once unfolded"
+    );
+    assert_eq!(
+        displayed_thread_status(
+            &sidebar,
+            &acp::SessionId::new(Arc::from("continuation")),
+            cx
+        ),
+        AgentThreadStatus::Completed,
+        "and the unfolded continuation draws only its own status"
     );
 }
 
@@ -17003,5 +17562,43 @@ fn test_folded_chain_surfaces_the_most_urgent_status() {
     assert_eq!(
         chain_status(AgentThreadStatus::Running, [AgentThreadStatus::Completed]),
         AgentThreadStatus::Running
+    );
+    // Issue 092: a hidden thread's error is how its last turn ended, not work
+    // in flight — an older chain member never runs again, so folding it up
+    // put a permanent red x on a healthy head.
+    assert_eq!(
+        chain_status(AgentThreadStatus::Completed, [AgentThreadStatus::Error]),
+        AgentThreadStatus::Completed
+    );
+    assert_eq!(
+        chain_status(AgentThreadStatus::Waiting, [AgentThreadStatus::Error]),
+        AgentThreadStatus::Waiting
+    );
+    // The head's own error stays (it is the head's row), and work in flight
+    // under the head still outranks it.
+    assert_eq!(
+        chain_status(AgentThreadStatus::Error, [AgentThreadStatus::Completed]),
+        AgentThreadStatus::Error
+    );
+    assert_eq!(
+        chain_status(AgentThreadStatus::Error, [AgentThreadStatus::Running]),
+        AgentThreadStatus::Running
+    );
+    // A hidden thread parked on a wake does surface: on a folded chain, "one
+    // of these is waiting" is worth showing (its sort urgency is zero).
+    assert_eq!(
+        chain_status(AgentThreadStatus::Completed, [AgentThreadStatus::Waiting]),
+        AgentThreadStatus::Waiting
+    );
+    assert_eq!(
+        chain_status(AgentThreadStatus::Running, [AgentThreadStatus::Waiting]),
+        AgentThreadStatus::Running
+    );
+    assert_eq!(
+        chain_status(
+            AgentThreadStatus::Completed,
+            [AgentThreadStatus::WaitingForConfirmation, AgentThreadStatus::Running]
+        ),
+        AgentThreadStatus::WaitingForConfirmation
     );
 }

@@ -23,18 +23,38 @@ pub(crate) enum ContinuationRow {
     Child,
 }
 
+/// How much a thread folded under a chain head must surface on the head:
+/// work in flight, then a thread parked on a wake. An error ranks with
+/// completed — it is how a thread's last turn ended, not work — and an older
+/// chain member never runs another turn (its continuation took over), so
+/// folding it up put a permanent red x on a healthy head (issue 092). Unlike
+/// [`AgentThreadStatus::urgency`] this ranks a parked thread above an idle
+/// one: on a folded chain, "one of these is waiting on a wake" is worth
+/// showing, while in the sort order it must not lift the chain.
+fn rollup_rank(status: AgentThreadStatus) -> u8 {
+    match status {
+        AgentThreadStatus::WaitingForConfirmation => 4,
+        AgentThreadStatus::Running => 3,
+        AgentThreadStatus::Unconfirmed => 2,
+        AgentThreadStatus::Waiting => 1,
+        AgentThreadStatus::Completed | AgentThreadStatus::Error => 0,
+    }
+}
+
 /// The status a collapsed head shows for its whole chain: the head's own,
-/// unless a hidden thread needs attention more (so folding never hides work).
+/// upgraded when a hidden thread has work in flight that needs attention more
+/// (so folding never hides work — but a hidden thread's historical error is
+/// not work, and stays on its own row).
 pub(crate) fn chain_status(
     head: AgentThreadStatus,
     hidden: impl IntoIterator<Item = AgentThreadStatus>,
 ) -> AgentThreadStatus {
-    hidden.into_iter().fold(head, |shown, status| {
-        match status.urgency() > shown.urgency() {
+    hidden
+        .into_iter()
+        .fold(head, |shown, status| match rollup_rank(status) > rollup_rank(shown) {
             true => status,
             false => shown,
-        }
-    })
+        })
 }
 
 /// One continuation chain as a single sortable unit, represented by the

@@ -1837,3 +1837,444 @@ async fn test_spawned_name_resumes_original_thread_after_release(cx: &mut TestAp
     });
     assert!(sender.peek(&["task-foo".to_string()]).unwrap().is_empty());
 }
+
+/// Issue 090: the spool is the source of truth for "this thread is parked on
+/// a wake", published to the process-wide registry the sidebar reads. A wake
+/// scheduled through the CLI lane (never through the send-message tool) must
+/// appear there, carry its due time, and leave again once claimed.
+#[gpui::test]
+async fn test_scheduled_wake_is_published_to_the_registry_and_cleared_when_claimed(
+    cx: &mut TestAppContext,
+) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (home, sender) = enable_agent_mail(agent, cx);
+    let scheduled_wake = |session_id: &acp_v2::SessionId, cx: &mut TestAppContext| {
+        cx.update(|cx| cx.global::<agent_mail_bridge::MailInboxes>().scheduled_wake(session_id))
+    };
+    assert_eq!(scheduled_wake(&thread.session_id, cx), None);
+
+    let expected_due = chrono::Utc::now() + chrono::Duration::hours(1);
+    schedule_mail(
+        &sender,
+        &thread.session_id,
+        "check the long job",
+        chrono::Duration::hours(1),
+        ::agent_mail::MailMode::Queued,
+    );
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+
+    let wake = scheduled_wake(&thread.session_id, cx).expect("an armed wake must be published");
+    assert_eq!(
+        wake.due.signed_duration_since(expected_due).num_seconds().abs(),
+        0,
+        "the published due time is the envelope's"
+    );
+    assert_eq!(wake.overdue_since, None, "a future wake is not overdue");
+
+    // The wake comes due (back-date the parked file's due prefix) and is
+    // claimed: the registry must not keep describing a wake that no longer
+    // exists.
+    let name = agent_mail_bridge::native_thread_mail_name(&thread.session_id);
+    let later = home.path().join("inbox").join(&name).join("later");
+    let parked = std::fs::read_dir(&later)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file_name = parked.file_name().unwrap().to_str().unwrap().to_string();
+    let (_, rest) = file_name.split_once('_').unwrap();
+    std::fs::rename(&parked, later.join(format!("1_{rest}"))).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    assert_eq!(
+        fake.pending_completions_for(&thread.model).len(),
+        1,
+        "the due wake must start the thread's turn"
+    );
+    assert_eq!(
+        scheduled_wake(&thread.session_id, cx),
+        None,
+        "a claimed wake must leave the registry without waiting for the next \
+         spool reconcile"
+    );
+}
+
+/// Issue 089: a thread arming its own wake through `send_message` is known to
+/// the sender at once, so the sidebar must hear of it from the send — not from
+/// the periodic spool sweep, which only runs every few seconds.
+#[gpui::test]
+async fn test_a_wake_sent_by_the_tool_is_published_before_the_next_spool_sweep(
+    cx: &mut TestAppContext,
+) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (_home, _sender) = enable_agent_mail(agent, cx);
+    let name = agent_mail_bridge::native_thread_mail_name(&thread.session_id);
+
+    let turn = setup.send(thread, "Start the long job, then check it later", cx);
+    cx.run_until_parked();
+    let tool_input = json!({
+        "to": format!("{name}@m3"),
+        "message": "check the long job",
+        "deliver_at": "2h",
+    });
+    fake.send_last_event(
+        &thread.model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "wake_1".into(),
+            name: SendMessageTool::NAME.into(),
+            raw_input: tool_input.to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(tool_input),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    fake.end_last(&thread.model);
+    cx.run_until_parked();
+    fake.send_last_text(&thread.model, "Scheduled; going idle.");
+    fake.end_last(&thread.model);
+    assert_eq!(turn.await.unwrap(), acp_v2::StopReason::EndTurn);
+
+    // No clock advance: the only ticks are the ones `run_until_parked` drove,
+    // far short of the spool sweep's cadence.
+    let wake = cx.update(|cx| cx.global::<agent_mail_bridge::MailInboxes>().scheduled_wake(&thread.session_id))
+        .expect("the wake the thread just sent must be published by the send itself");
+    let until_due = wake.due.signed_duration_since(chrono::Utc::now());
+    assert!(
+        until_due > chrono::Duration::minutes(110) && until_due < chrono::Duration::hours(2),
+        "carrying the envelope's due time (about two hours out): {until_due}"
+    );
+}
+
+/// Issue 089/090: the snapshot decides whether a parked thread keeps its pin
+/// and its row. One unreadable row in an inbox's `later/` must not read as
+/// "nothing is armed" — a spool that cannot be parsed keeps what the last good
+/// sweep said instead of unpinning the thread its other rows belong to.
+#[gpui::test]
+async fn test_an_unreadable_spool_row_does_not_disarm_an_armed_wake(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (home, sender) = enable_agent_mail(agent, cx);
+    let name = agent_mail_bridge::native_thread_mail_name(&thread.session_id);
+    let scheduled_wake = |session_id: &acp_v2::SessionId, cx: &mut TestAppContext| {
+        cx.update(|cx| cx.global::<agent_mail_bridge::MailInboxes>().scheduled_wake(session_id))
+    };
+
+    schedule_mail(
+        &sender,
+        &thread.session_id,
+        "check the long job",
+        chrono::Duration::hours(1),
+        ::agent_mail::MailMode::Queued,
+    );
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(scheduled_wake(&thread.session_id, cx).is_some(), "the wake is armed");
+
+    // A row no reader can parse lands in the same inbox's spool. Its due
+    // prefix is far in the future so nothing promotes it out of `later/`.
+    let later = home.path().join("inbox").join(&name).join("later");
+    let torn = later.join("9999999999999_torn-write.json");
+    std::fs::write(&torn, "{ not an envelope").unwrap();
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(
+        scheduled_wake(&thread.session_id, cx).is_some(),
+        "an unreadable row must not erase what the readable ones say"
+    );
+    assert!(
+        agent.read_with(cx, |agent, _| agent
+            .agent_mail
+            .as_ref()
+            .is_some_and(|state| state.waiting_pins.contains_key(&thread.session_id))),
+        "nor unpin the thread those rows park"
+    );
+
+    // The unreadable row goes away and the wake comes due (back-date the real
+    // row's due prefix): it is delivered as if nothing had happened.
+    std::fs::remove_file(&torn).unwrap();
+    let parked = std::fs::read_dir(&later)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file_name = parked.file_name().unwrap().to_str().unwrap().to_string();
+    let (_, rest) = file_name.split_once('_').unwrap();
+    std::fs::rename(&parked, later.join(format!("1_{rest}"))).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        fake.pending_completions_for(&thread.model).len(),
+        1,
+        "the wake still reaches the thread"
+    );
+}
+
+/// Issue 090: a mail-driven pin is a keep-alive for work in flight, not a
+/// lease. Held forever, every resume burned one of `mail_spawn_thread_cap` for
+/// the agent's lifetime, and once the cap was reached every later due wake sat
+/// unclaimed until the user opened the thread by hand — with no log line.
+#[gpui::test]
+async fn test_resume_pins_release_when_idle_so_due_wakes_keep_being_delivered(
+    cx: &mut TestAppContext,
+) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let (_home, sender) = enable_agent_mail(agent, cx);
+    cx.update(|cx| {
+        let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+        settings.fork.mail_spawn_thread_cap = 2;
+        agent_settings::AgentSettings::override_global(settings, cx);
+    });
+    let database = cx
+        .update(|cx| crate::db::ThreadsDatabase::connect(cx))
+        .await
+        .unwrap();
+
+    // One more saved thread than the cap allows to be pinned at once; each
+    // gets its due wake only after the previous one finished its turn.
+    let departed: Vec<(acp_v2::SessionId, String)> = ["11111111", "22222222", "33333333"]
+        .iter()
+        .map(|prefix| {
+            let session_id = acp_v2::SessionId::new(format!("{prefix}-0000-0000-0000-000000000000"));
+            let mail_name = agent_mail_bridge::native_thread_mail_name(&session_id);
+            (session_id, mail_name)
+        })
+        .collect();
+    for (session_id, _) in &departed {
+        database
+            .save_thread(
+                session_id.clone(),
+                make_saved_thread("Departed"),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut pins_held_after_idle = Vec::new();
+    for (index, (session_id, mail_name)) in departed.iter().enumerate() {
+        mail_to_name(&sender, mail_name, "continue where you left off");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        let model = agent.read_with(cx, |agent, cx| {
+            assert!(
+                agent.sessions.contains_key(session_id),
+                "wake #{}: a due wake must resume its saved thread (the resume budget \
+                 must not stay spent after earlier resumes went idle)",
+                index + 1
+            );
+            agent.sessions[session_id]
+                .thread
+                .read(cx)
+                .model()
+                .unwrap()
+                .clone()
+        });
+        assert_eq!(
+            fake.pending_completions_for(&model).len(),
+            1,
+            "wake #{}: the mail must start the resumed thread's turn",
+            index + 1
+        );
+
+        // The turn ends: the thread is idle and expects nothing, so its pin —
+        // and the budget slot it holds — must be given back.
+        fake.send_last_text(&model, "Done.");
+        fake.end_last(&model);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        pins_held_after_idle.push(
+            agent.read_with(cx, |agent, _| agent
+                .agent_mail
+                .as_ref()
+                .is_some_and(|state| !state.pinned_threads.is_empty())),
+        );
+    }
+    assert_eq!(
+        pins_held_after_idle,
+        vec![false; departed.len()],
+        "an idle resumed thread that expects no mail must not keep a mail pin: \
+         each one held is a resume-budget slot nobody gets back"
+    );
+}
+
+/// Issue 089/090: any mail claimed for a thread clears its waiting flag — a
+/// reply, or an earlier wake of the same thread — while later rows are still
+/// armed in the spool. The pin used to be dropped in that gap, releasing a
+/// view-less thread; the spool snapshot now keeps it up until the wake lands.
+#[gpui::test]
+async fn test_waiting_pin_outlives_the_flag_until_the_last_wake_lands(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (home, sender) = enable_agent_mail(agent, cx);
+    let name = agent_mail_bridge::native_thread_mail_name(&thread.session_id);
+    let session_id = thread.session_id.clone();
+    let model = thread.model.clone();
+    let acp_thread_id = thread.acp_thread.entity_id();
+
+    schedule_mail(
+        &sender,
+        &session_id,
+        "check the long job",
+        chrono::Duration::hours(1),
+        ::agent_mail::MailMode::Queued,
+    );
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    let is_pinned = |agent: &Entity<NativeAgent>, cx: &mut TestAppContext| {
+        agent.read_with(cx, |agent, _| {
+            agent
+                .agent_mail
+                .as_ref()
+                .is_some_and(|state| state.waiting_pins.contains_key(&session_id))
+        })
+    };
+    assert!(is_pinned(agent, cx), "the armed wake pins the parked thread");
+
+    // A reply arrives: claiming it clears the flag and starts a turn, and the
+    // turn ends with the thread idle — but the 1h wake is still armed.
+    mail_to(&sender, &session_id, "a reply, not the wake");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(fake.pending_completions_for(&model).len(), 1);
+    fake.send_last_text(&model, "Noted.");
+    fake.end_last(&model);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        !thread
+            .acp_thread
+            .read_with(cx, |thread, _| thread.is_waiting_for_mail()),
+        "the reply cleared the waiting flag"
+    );
+    assert!(
+        is_pinned(agent, cx),
+        "a thread with a wake still armed keeps its pin after a reply"
+    );
+
+    // The view closes: the same session must survive to receive the wake.
+    let MailboxTestSetup {
+        agent,
+        fake,
+        threads,
+        ..
+    } = setup;
+    drop(threads);
+    release_dropped_entities(cx);
+    agent.read_with(cx, |agent, _| {
+        let session = agent
+            .sessions
+            .get(&session_id)
+            .expect("the parked thread's session must survive the view closing");
+        assert_eq!(
+            session.acp_thread.entity_id(),
+            acp_thread_id,
+            "the surviving session is the same thread, not a resume"
+        );
+    });
+
+    let later = home.path().join("inbox").join(&name).join("later");
+    let parked = std::fs::read_dir(&later)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file_name = parked.file_name().unwrap().to_str().unwrap().to_string();
+    let (_, rest) = file_name.split_once('_').unwrap();
+    std::fs::rename(&parked, later.join(format!("1_{rest}"))).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    let pending = fake.pending_completions_for(&model);
+    assert_eq!(
+        pending.len(),
+        1,
+        "the still-armed wake must reach the view-closed thread"
+    );
+    assert!(
+        pending[0]
+            .messages
+            .last()
+            .unwrap()
+            .string_contents()
+            .contains("check the long job"),
+        "and it is the wake, not the reply"
+    );
+}
+
+/// Issue 090: one Zed runs one agent per workspace panel, each with its own
+/// poller, all against one spool. A session live in another agent must not
+/// read as an orphan here — resuming it opened a second copy of the thread to
+/// deliver one wake, and the copy the user was looking at never moved.
+#[gpui::test]
+async fn test_a_session_live_in_another_agent_is_never_resumed_here(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (home, sender) = enable_agent_mail(agent, cx);
+
+    // A second workspace panel: its own agent and poller, same spool.
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({ "b": { "c.md": "Ipsum" } }))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/b").as_ref()], cx).await;
+    let other = cx.update(|cx| {
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let other = NativeAgent::new(thread_store, Templates::new(), fs.clone(), cx);
+        other.update(cx, |agent, cx| {
+            agent.set_mail_home_project(&project);
+            let mailroom = ::agent_mail::Mailroom::new(home.path().to_path_buf());
+            agent.agent_mail = Some(agent_mail_bridge::AgentMailState::start(
+                mailroom,
+                "m3".into(),
+                cx,
+            ));
+        });
+        other
+    });
+    // The other agent has a host (the cold-start project), so its resume path
+    // is open — it must simply never see this inbox as an orphan.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    mail_to_name(
+        &sender,
+        &agent_mail_bridge::native_thread_mail_name(&thread.session_id),
+        "continue where you left off",
+    );
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    assert_eq!(
+        fake.pending_completions_for(&thread.model).len(),
+        1,
+        "the owning agent's poller delivers the wake to the live thread"
+    );
+    other.read_with(cx, |other, _| {
+        assert!(
+            other.sessions.is_empty(),
+            "the other agent must not open a second copy of a live thread: {:?}",
+            other.sessions.keys().collect::<Vec<_>>()
+        );
+    });
+    assert_eq!(
+        sender
+            .peek(&[agent_mail_bridge::native_thread_mail_name(&thread.session_id)])
+            .unwrap()
+            .len(),
+        0,
+        "the wake was claimed exactly once"
+    );
+}
