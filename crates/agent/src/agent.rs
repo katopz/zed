@@ -66,8 +66,8 @@ use gpui::{
     TaskExt, WeakEntity,
 };
 use language_model::{
-    IconOrSvg, LanguageModel, LanguageModelId, LanguageModelProvider, LanguageModelProviderId,
-    LanguageModelRegistry,
+    IconOrSvg, LanguageModel, LanguageModelCompletionError, LanguageModelId,
+    LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry, ProviderErrorCategory,
 };
 use project::{
     AgentId, Project, ProjectItem, ProjectPath, Worktree, WorktreeId,
@@ -91,6 +91,40 @@ const MAXIMUM_RETRY_JITTER_FRACTION: f64 = 0.1;
 pub(crate) fn jitter_retry_delay(delay: Duration) -> Duration {
     let jitter = delay.mul_f64(rand::rng().random_range(0.0..MAXIMUM_RETRY_JITTER_FRACTION));
     delay.checked_add(jitter).unwrap_or(Duration::MAX)
+}
+
+/// A turn that failed because the model provider rate-limited it, with the
+/// provider's reset hint when it gave one. Displays exactly like the original
+/// error.
+#[derive(Debug)]
+pub(crate) struct MailTurnRateLimited {
+    pub(crate) message: String,
+    pub(crate) retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for MailTurnRateLimited {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MailTurnRateLimited {}
+
+/// `Some(hint)` when `error`'s chain holds a provider rate-limit rejection.
+pub(crate) fn rate_limit_retry_after(error: &anyhow::Error) -> Option<Option<Duration>> {
+    error.chain().find_map(|cause| {
+        if let Some(limited) = cause.downcast_ref::<MailTurnRateLimited>() {
+            return Some(limited.retry_after);
+        }
+        match cause.downcast_ref::<LanguageModelCompletionError>()? {
+            LanguageModelCompletionError::ProviderRejection {
+                category: ProviderErrorCategory::RateLimit,
+                retry_after,
+                ..
+            } => Some(*retry_after),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2483,7 +2517,19 @@ impl NativeAgentConnection {
             if submission.await?.is_none() {
                 return Ok(acp_v2::StopReason::Cancelled);
             }
-            completion.await?.map_err(|error| anyhow!("{error:#}"))
+            completion.await?.map_err(|error| {
+                let message = format!("{error:#}");
+                // The shared completion only hands out `Arc<anyhow::Error>`, so
+                // the typed cause cannot be moved out; keep the one fact the
+                // mail bridge's admission backoff needs (issue 097).
+                match rate_limit_retry_after(&error) {
+                    Some(retry_after) => anyhow::Error::new(MailTurnRateLimited {
+                        message,
+                        retry_after,
+                    }),
+                    None => anyhow!(message),
+                }
+            })
         })
     }
 

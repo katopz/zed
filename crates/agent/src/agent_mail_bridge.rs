@@ -12,6 +12,7 @@ use futures::future::Shared;
 use gpui::{BorrowAppContext as _, EntityId, Global, SharedString};
 use settings::{Settings as _, SettingsStore};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use util::paths::home_dir;
 
 /// Same cadence as the Claude Code waiter hook: a directory listing per live
@@ -244,11 +245,65 @@ pub(crate) struct AgentMailState {
     pub(crate) scheduled: HashMap<String, chrono::DateTime<chrono::Utc>>,
     /// Issue 090: due, waking mail no thread delivered, inbox → first seen.
     pub(crate) undelivered: HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Issue 097: closes the resume/spawn budget while the model provider
+    /// is rate-limiting mail-driven turns.
+    pub(crate) admission_backoff: AdmissionBackoff,
     /// Set through [`request_mail_shutdown`]; the poller drops and stops
     /// re-arming pins when it is.
     shutdown_requested: Rc<std::cell::Cell<bool>>,
     _poller: Task<()>,
     _settings: Subscription,
+}
+
+const ADMISSION_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const ADMISSION_BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// Issue 097: admission control for mail-driven turns. A rate-limited turn
+/// ends idle and releases its pin (issue 090), which used to free its slot
+/// for the next due inbox at once — after a restart with hundreds of due
+/// inboxes, every slot cycled through fresh 429s and the provider never got a
+/// quiet window. While closed, no thread is resumed or spawned for mail;
+/// already-live threads still get their mail and retry on their own schedule.
+#[derive(Debug, Default)]
+pub(crate) struct AdmissionBackoff {
+    closed_until: Option<Instant>,
+    consecutive_rate_limits: u32,
+}
+
+impl AdmissionBackoff {
+    fn is_closed(&self, now: Instant) -> bool {
+        self.closed_until.is_some_and(|until| now < until)
+    }
+
+    /// `rate_limit` is `Some(provider hint)` for a rate-limited turn.
+    fn observe(&mut self, rate_limit: Option<Option<Duration>>, succeeded: bool, now: Instant) {
+        match rate_limit {
+            Some(retry_after) => {
+                self.consecutive_rate_limits = self.consecutive_rate_limits.saturating_add(1);
+                let exponent = self.consecutive_rate_limits.saturating_sub(1).min(16);
+                let schedule = ADMISSION_BACKOFF_BASE
+                    .saturating_mul(1u32 << exponent)
+                    .min(ADMISSION_BACKOFF_MAX);
+                let delay = crate::jitter_retry_delay(schedule.max(retry_after.unwrap_or_default()));
+                let until = now + delay;
+                // Several turns fail in the same burst; the latest-reaching
+                // window wins so one short hint cannot reopen the gate early.
+                if self.closed_until.is_none_or(|current| current < until) {
+                    log::warn!(
+                        "agent-mail: [admission] provider rate limit #{}: no mail-driven \
+                         resume/spawn for {delay:?}",
+                        self.consecutive_rate_limits
+                    );
+                    self.closed_until = Some(until);
+                }
+            }
+            None if succeeded => {
+                self.consecutive_rate_limits = 0;
+                self.closed_until = None;
+            }
+            None => {}
+        }
+    }
 }
 
 /// What one poller tick plans, snapshotted from the agent before any mail
@@ -550,6 +605,8 @@ impl AgentMailState {
                             } else if state.pinned_threads.len() >= fork_settings.mail_spawn_thread_cap
                             {
                                 Some("the mail-thread cap is reached")
+                            } else if state.admission_backoff.is_closed(Instant::now()) {
+                                Some("the model provider is rate-limiting mail-driven turns")
                             } else {
                                 None
                             };
@@ -887,7 +944,27 @@ impl AgentMailState {
                         }
                     }
                     for delivery in deliveries {
-                        cx.update(|cx| delivery.start(cx).detach_and_log_err(cx));
+                        let turn = cx.update(|cx| delivery.start(cx));
+                        let this = this.clone();
+                        cx.spawn(async move |cx| {
+                            let result = turn.await;
+                            let rate_limit = match &result {
+                                Ok(_) => None,
+                                Err(error) => {
+                                    log::error!("agent-mail: [deliver] mail turn failed: {error:#}");
+                                    rate_limit_retry_after(error)
+                                }
+                            };
+                            this.update(cx, |agent, _| {
+                                if let Some(state) = agent.agent_mail.as_mut() {
+                                    state
+                                        .admission_backoff
+                                        .observe(rate_limit, result.is_ok(), Instant::now());
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
                     }
                 }
             }
@@ -909,6 +986,7 @@ impl AgentMailState {
             home_project: None,
             scheduled: HashMap::default(),
             undelivered: HashMap::default(),
+            admission_backoff: AdmissionBackoff::default(),
             shutdown_requested,
             _poller: poller,
             _settings: settings,
@@ -2055,5 +2133,69 @@ mod tests {
             "with spawning off every miss backs off"
         );
         assert_eq!(unresolved["zed-dead0000"].misses, 2);
+    }
+
+    #[test]
+    fn admission_backoff_closes_on_rate_limit_and_reopens_on_success() {
+        let start = Instant::now();
+        let mut backoff = AdmissionBackoff::default();
+        assert!(!backoff.is_closed(start));
+
+        backoff.observe(Some(None), false, start);
+        assert!(backoff.is_closed(start), "a rate-limited turn closes admission");
+        assert!(backoff.is_closed(start + ADMISSION_BACKOFF_BASE - Duration::from_millis(1)));
+
+        // A plain failure neither extends nor clears the window.
+        let window = backoff.closed_until;
+        backoff.observe(None, false, start);
+        assert_eq!(backoff.closed_until, window);
+
+        backoff.observe(None, true, start);
+        assert!(!backoff.is_closed(start), "a successful turn reopens admission");
+        assert_eq!(backoff.consecutive_rate_limits, 0);
+    }
+
+    #[test]
+    fn admission_backoff_grows_honors_hints_and_caps() {
+        let start = Instant::now();
+        let mut backoff = AdmissionBackoff::default();
+        backoff.observe(Some(None), false, start);
+        backoff.observe(Some(None), false, start);
+        assert!(
+            backoff.is_closed(start + ADMISSION_BACKOFF_BASE * 2 - Duration::from_millis(1)),
+            "the second consecutive limit doubles the window"
+        );
+
+        let hint = Duration::from_secs(20 * 60);
+        let mut hinted = AdmissionBackoff::default();
+        hinted.observe(Some(Some(hint)), false, start);
+        assert!(hinted.is_closed(start + hint - Duration::from_millis(1)), "a longer provider hint wins");
+
+        let mut capped = AdmissionBackoff::default();
+        for _ in 0..40 {
+            capped.observe(Some(None), false, start);
+        }
+        let limit = crate::maximum_retry_delay_with_jitter(ADMISSION_BACKOFF_MAX);
+        assert!(!capped.is_closed(start + limit + Duration::from_millis(1)), "the window is capped");
+    }
+
+    #[test]
+    fn rate_limit_survives_the_completion_stringification() {
+        let rejection = LanguageModelCompletionError::from_http_status(
+            language_model::LanguageModelProviderName::new("test"),
+            http_client::StatusCode::TOO_MANY_REQUESTS,
+            "Rate limit reached for requests".into(),
+            Some(Duration::from_secs(7)),
+        );
+        let error = anyhow!(rejection).context("turn failed");
+        assert_eq!(crate::rate_limit_retry_after(&error), Some(Some(Duration::from_secs(7))));
+
+        let marked = anyhow::Error::new(crate::MailTurnRateLimited {
+            message: "Rate limit reached for requests".into(),
+            retry_after: None,
+        });
+        assert_eq!(marked.to_string(), "Rate limit reached for requests");
+        assert_eq!(crate::rate_limit_retry_after(&marked), Some(None));
+        assert_eq!(crate::rate_limit_retry_after(&anyhow!("other failure")), None);
     }
 }
