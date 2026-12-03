@@ -768,6 +768,7 @@ impl AcpConnection {
 
     #[cfg(any(test, feature = "test-support"))]
     fn new_for_test(
+        agent_id: AgentId,
         connection: ConnectionTo<Agent>,
         sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
         agent_capabilities: acp::AgentCapabilities,
@@ -779,7 +780,6 @@ impl AcpConnection {
         dispatch_task: Task<()>,
         cx: &mut App,
     ) -> Self {
-        let agent_id = AgentId::new("test");
         let defaults = AcpConnectionDefaults::default();
         let settings_subscription = defaults.observe_settings(agent_id.clone(), cx);
 
@@ -1866,6 +1866,130 @@ pub mod test_support {
     use super::*;
     use futures::StreamExt as _;
 
+    /// A stateful model of an adapter such as `claude-agent-acp` that exposes a
+    /// model as a session config option: `session/new` answers with the option,
+    /// a model pinned in `_meta.claudeCode.options.model` decides what the new
+    /// session's executor runs on, and `session/set_config_option` switches it.
+    ///
+    /// Like the real adapter, the reported option keeps reading the agent's own
+    /// default even when a pin was honoured, so a client that applies its own
+    /// saved defaults on top of the response moves the executor off the pin.
+    #[derive(Default)]
+    pub struct FakeSessionModels {
+        models: Vec<String>,
+        created_sessions: AtomicUsize,
+        active: Mutex<HashMap<String, String>>,
+        new_session_metas: Mutex<Vec<Option<acp::Meta>>>,
+        set_config_requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl FakeSessionModels {
+        fn new_session(&self, meta: Option<acp::Meta>) -> acp::NewSessionResponse {
+            let session_id = acp::SessionId::new(format!(
+                "session-{}",
+                self.created_sessions.fetch_add(1, Ordering::SeqCst)
+            ));
+            let pinned_model = meta
+                .as_ref()
+                .and_then(|meta| meta.get("claudeCode"))
+                .and_then(|claude_code| claude_code.get("options"))
+                .and_then(|options| options.get("model"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            self.new_session_metas
+                .lock()
+                .expect("new session metas lock should not be poisoned")
+                .push(meta);
+            self.active
+                .lock()
+                .expect("active models lock should not be poisoned")
+                .insert(
+                    session_id.0.to_string(),
+                    pinned_model.unwrap_or_else(|| self.default_model().to_owned()),
+                );
+            acp::NewSessionResponse::new(session_id)
+                .config_options(vec![self.config_option(self.default_model())])
+        }
+
+        fn set_config_option(
+            &self,
+            request: acp::SetSessionConfigOptionRequest,
+        ) -> Result<acp::SetSessionConfigOptionResponse, acp::Error> {
+            let mut active = self
+                .active
+                .lock()
+                .expect("active models lock should not be poisoned");
+            self.set_config_requests
+                .lock()
+                .expect("set config requests lock should not be poisoned")
+                .push(serde_json::to_value(&request).expect("serializable request"));
+            if !active.contains_key(request.session_id.0.as_ref()) {
+                return Err(acp::Error::invalid_params().data("unknown session"));
+            }
+            let Some(model) = request
+                .value
+                .as_value_id()
+                .filter(|_| request.config_id.0.as_ref() == "model")
+                .map(|value| value.0.as_ref())
+                .filter(|model| self.models.iter().any(|candidate| candidate == model))
+            else {
+                return Err(acp::Error::invalid_params().data("unsupported config value"));
+            };
+            active.insert(request.session_id.0.to_string(), model.to_owned());
+            Ok(acp::SetSessionConfigOptionResponse::new(vec![
+                self.config_option(model),
+            ]))
+        }
+
+        fn default_model(&self) -> &str {
+            self.models.first().map(String::as_str).unwrap_or("default")
+        }
+
+        fn config_option(&self, current_value: &str) -> acp::SessionConfigOption {
+            acp::SessionConfigOption::select(
+                "model",
+                "Model",
+                current_value.to_owned(),
+                self.models
+                    .iter()
+                    .map(|model| acp::SessionConfigSelectOption::new(model.clone(), model.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        }
+
+        /// The model the given session's executor runs on.
+        pub fn active_model(&self, session_id: &acp_v2::SessionId) -> Option<String> {
+            self.active
+                .lock()
+                .expect("active models lock should not be poisoned")
+                .get(session_id.0.as_ref())
+                .cloned()
+        }
+
+        /// The `_meta` of every `session/new` request, in arrival order.
+        pub fn new_session_metas(&self) -> Vec<Option<acp::Meta>> {
+            self.new_session_metas
+                .lock()
+                .expect("new session metas lock should not be poisoned")
+                .clone()
+        }
+
+        /// The parameters of every `session/set_config_option` request sent to
+        /// the given session, in arrival order.
+        pub fn set_config_requests(
+            &self,
+            session_id: &acp_v2::SessionId,
+        ) -> Vec<serde_json::Value> {
+            self.set_config_requests
+                .lock()
+                .expect("set config requests lock should not be poisoned")
+                .iter()
+                .filter(|request| request["sessionId"].as_str() == Some(session_id.0.as_ref()))
+                .cloned()
+                .collect()
+        }
+    }
+
     #[derive(Clone, Default)]
     pub struct FakeAcpAgentServer {
         load_session_count: Arc<AtomicUsize>,
@@ -1877,11 +2001,36 @@ pub mod test_support {
         auth_elicitation_completion: Arc<Mutex<Option<acp::CompleteElicitationNotification>>>,
         exit_status_sender:
             Arc<std::sync::Mutex<Option<async_channel::Sender<std::process::ExitStatus>>>>,
+        session_models: Option<Arc<FakeSessionModels>>,
+        /// `None` connects with the `"test"` agent id.
+        agent_id: Option<AgentId>,
     }
 
     impl FakeAcpAgentServer {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// Makes the fake expose `models` as a session config option. The first
+        /// model is the one an unpinned session starts on. Returns the record
+        /// through which a test observes what the fake received and runs.
+        pub fn with_session_models(
+            mut self,
+            models: impl IntoIterator<Item = impl Into<String>>,
+        ) -> (Self, Arc<FakeSessionModels>) {
+            let session_models = Arc::new(FakeSessionModels {
+                models: models.into_iter().map(Into::into).collect(),
+                ..Default::default()
+            });
+            self.session_models = Some(session_models.clone());
+            (self, session_models)
+        }
+
+        /// Makes the connected `AcpConnection` report `agent_id`, which also
+        /// selects the agent whose saved default config options apply to it.
+        pub fn with_agent_id(mut self, agent_id: AgentId) -> Self {
+            self.agent_id = Some(agent_id);
+            self
         }
 
         pub fn load_session_count(&self) -> Arc<AtomicUsize> {
@@ -1948,6 +2097,8 @@ pub mod test_support {
             let auth_elicitation_response = self.auth_elicitation_response.clone();
             let auth_elicitation_completion = self.auth_elicitation_completion.clone();
             let exit_status_sender = self.exit_status_sender.clone();
+            let session_models = self.session_models.clone();
+            let agent_id = self.agent_id.clone();
             cx.spawn(async move |cx| {
                 let harness = build_fake_acp_connection(
                     project,
@@ -1957,6 +2108,8 @@ pub mod test_support {
                     auth_elicitation_request,
                     auth_elicitation_response,
                     auth_elicitation_completion,
+                    session_models,
+                    agent_id,
                     cx,
                 )
                 .await?;
@@ -2026,6 +2179,18 @@ pub mod test_support {
             cx: &mut App,
         ) -> Task<Result<Entity<AcpThread>>> {
             self.inner.clone().new_session(project, work_dirs, cx)
+        }
+
+        fn new_session_with_meta(
+            self: Rc<Self>,
+            project: Entity<Project>,
+            work_dirs: PathList,
+            meta: acp_v2::Meta,
+            cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            self.inner
+                .clone()
+                .new_session_with_meta(project, work_dirs, meta, cx)
         }
 
         fn supports_load_session(&self) -> bool {
@@ -2180,6 +2345,8 @@ pub mod test_support {
             Mutex<Option<async_channel::Sender<acp::CreateElicitationResponse>>>,
         >,
         auth_elicitation_completion: Arc<Mutex<Option<acp::CompleteElicitationNotification>>>,
+        session_models: Option<Arc<FakeSessionModels>>,
+        agent_id: Option<AgentId>,
         cx: &mut AsyncApp,
     ) -> Result<FakeAcpConnectionHarness> {
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
@@ -2256,8 +2423,30 @@ pub mod test_support {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |_req: acp::NewSessionRequest, responder, _cx| {
-                    responder.respond(acp::NewSessionResponse::new(acp::SessionId::new("unused")))
+                {
+                    let session_models = session_models.clone();
+                    async move |req: acp::NewSessionRequest, responder, _cx| {
+                        let response = match session_models.as_ref() {
+                            Some(session_models) => session_models.new_session(req.meta),
+                            None => acp::NewSessionResponse::new(acp::SessionId::new("unused")),
+                        };
+                        responder.respond(response)
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
+                    let session_models = session_models.clone();
+                    async move |req: acp::SetSessionConfigOptionRequest, responder, _cx| {
+                        // Without session models the fake has no handler for this
+                        // method, which the SDK answers with method-not-found.
+                        let response = session_models
+                            .as_ref()
+                            .ok_or_else(acp::Error::method_not_found)
+                            .and_then(|session_models| session_models.set_config_option(req));
+                        responder.respond_with_result(response)
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -2364,6 +2553,7 @@ pub mod test_support {
 
         let connection = cx.update(|cx| {
             AcpConnection::new_for_test(
+                agent_id.unwrap_or_else(|| AgentId::new("test")),
                 client_conn,
                 sessions,
                 agent_capabilities,
@@ -2411,10 +2601,47 @@ pub mod test_support {
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
+            None,
+            None,
             &mut cx.to_async(),
         )
         .await
         .expect("failed to initialize ACP connection")
+    }
+
+    /// Connects to a fake that exposes `models` as a session config option
+    /// (see [`FakeAcpAgentServer::with_session_models`]).
+    #[cfg(test)]
+    pub async fn connect_fake_acp_connection_with_session_models(
+        project: Entity<Project>,
+        models: &[&str],
+        cx: &mut gpui::TestAppContext,
+    ) -> (FakeAcpConnectionHarness, Arc<FakeSessionModels>) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+
+        let session_models = Arc::new(FakeSessionModels {
+            models: models.iter().map(|model| model.to_string()).collect(),
+            ..Default::default()
+        });
+        let harness = build_fake_acp_connection(
+            project,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Some(session_models.clone()),
+            None,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("failed to initialize ACP connection");
+
+        (harness, session_models)
     }
 
     #[cfg(test)]
@@ -2440,6 +2667,8 @@ pub mod test_support {
             Arc::new(Mutex::new(Some(request))),
             Arc::new(Mutex::new(Some(response_tx))),
             Arc::new(Mutex::new(None)),
+            None,
+            None,
             &mut cx.to_async(),
         )
         .await
@@ -2472,6 +2701,8 @@ pub mod test_support {
             Arc::new(Mutex::new(Some(request))),
             Arc::new(Mutex::new(Some(response_tx))),
             Arc::new(Mutex::new(Some(completion))),
+            None,
+            None,
             &mut cx.to_async(),
         )
         .await
@@ -6934,6 +7165,177 @@ mod tests {
         assert_eq!(*config_options.config_options.borrow(), expected_options);
     }
 
+    /// The model the given session's config options select, or `None` when the
+    /// response carried no config options at all.
+    fn selected_model(options: &[acp_v2::SessionConfigOption]) -> Option<&str> {
+        options.iter().find_map(|option| match &option.kind {
+            acp_v2::SessionConfigKind::Select(select) if option.config_id.0.as_ref() == "model" => {
+                Some(select.current_value.0.as_ref())
+            }
+            _ => None,
+        })
+    }
+
+    /// Connects to a fake whose `session/new` answers with a model config
+    /// option, and saves `fable` as the user's default model for the agent
+    /// through settings, the way a user's `settings.json` would.
+    async fn connect_session_model_agent(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        test_support::FakeAcpConnectionHarness,
+        Arc<test_support::FakeSessionModels>,
+        Entity<Project>,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({ "a": {} })).await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let (harness, session_models) =
+            test_support::connect_fake_acp_connection_with_session_models(
+                project.clone(),
+                &["default", "sonnet", "fable"],
+                cx,
+            )
+            .await;
+        let connection = harness.connection.clone();
+        cx.update(|cx| {
+            AllAgentServersSettings::override_global(
+                AllAgentServersSettings(HashMap::from_iter([(
+                    "test".to_string(),
+                    settings::CustomAgentServerSettings::Custom {
+                        path: PathBuf::from("test-agent"),
+                        args: Vec::new(),
+                        env: HashMap::default(),
+                        default_mode: None,
+                        default_config_options: HashMap::from_iter([(
+                            "model".to_string(),
+                            AgentConfigOptionValue::from("fable"),
+                        )]),
+                        favorite_config_option_values: HashMap::default(),
+                    }
+                    .into(),
+                )])),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            connection
+                .defaults
+                .config_option("model")
+                .as_ref()
+                .and_then(AgentConfigOptionValue::as_value_id),
+            Some("fable"),
+            "the saved default must reach the connection for this test to mean anything"
+        );
+        (harness, session_models, project)
+    }
+
+    #[gpui::test]
+    async fn pinned_session_skips_saved_default_config_options(cx: &mut gpui::TestAppContext) {
+        let (harness, session_models, project) = connect_session_model_agent(cx).await;
+        let connection = harness.connection.clone();
+        // The shape `verdict_reviewer::advisor_session_meta` pins.
+        let pinned = acp::Meta::from_iter([(
+            "claudeCode".to_string(),
+            serde_json::json!({ "options": { "model": "sonnet" } }),
+        )]);
+
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session_with_meta(
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    pinned.clone(),
+                    cx,
+                )
+            })
+            .await
+            .expect("pinned session");
+        cx.run_until_parked();
+
+        let session_id = thread.read_with(cx, |thread, _cx| thread.session_id().clone());
+        // The pin reached the agent and decided what the executor runs on.
+        assert_eq!(
+            session_models.new_session_metas(),
+            vec![Some(pinned)],
+            "session/new must carry the pinned _meta"
+        );
+        assert_eq!(
+            session_models.active_model(&session_id).as_deref(),
+            Some("sonnet")
+        );
+        // The response did carry a config option, which is what makes Zed apply
+        // saved defaults to a session at all.
+        let options = cx
+            .read(|cx| connection.session_config_options(&session_id, cx))
+            .expect("the fake answers session/new with config options");
+        assert!(
+            selected_model(&options.config_options()).is_some(),
+            "the session has a model config option: {:?}",
+            options.config_options()
+        );
+        assert_eq!(
+            session_models.set_config_requests(&session_id),
+            Vec::<serde_json::Value>::new(),
+            "a pinned session must not receive the saved default model"
+        );
+        assert_eq!(
+            session_models.active_model(&session_id).as_deref(),
+            Some("sonnet"),
+            "the pin must still be the executor model"
+        );
+    }
+
+    #[gpui::test]
+    async fn unpinned_session_applies_saved_default_config_options(cx: &mut gpui::TestAppContext) {
+        let (harness, session_models, project) = connect_session_model_agent(cx).await;
+        let connection = harness.connection.clone();
+
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("unpinned session");
+        cx.run_until_parked();
+
+        let session_id = thread.read_with(cx, |thread, _cx| thread.session_id().clone());
+        assert_eq!(
+            session_models.new_session_metas(),
+            vec![None],
+            "a plain session/new carries no _meta"
+        );
+        assert_eq!(
+            session_models.set_config_requests(&session_id),
+            vec![serde_json::json!({
+                "sessionId": session_id, "configId": "model", "value": "fable"
+            })],
+            "an unpinned session receives the saved default model"
+        );
+        assert_eq!(
+            session_models.active_model(&session_id).as_deref(),
+            Some("fable"),
+            "the saved default moved the executor off the agent's own model"
+        );
+        let options = cx
+            .read(|cx| connection.session_config_options(&session_id, cx))
+            .expect("the fake answers session/new with config options");
+        assert_eq!(
+            selected_model(&options.config_options()),
+            Some("fable"),
+            "the session adopts the saved default: {:?}",
+            options.config_options()
+        );
+    }
+
     #[gpui::test]
     async fn shared_config_values_use_v1_wire_shapes(cx: &mut gpui::TestAppContext) {
         use acp_thread::AgentSessionConfigOptions;
@@ -7088,6 +7490,7 @@ mod tests {
         let connection = cx.update(|cx| {
             let request_elicitations = cx.new(|_| ElicitationStore::default());
             AcpConnection::new_for_test(
+                AgentId::new("test"),
                 client_conn,
                 sessions,
                 acp::AgentCapabilities::default(),
@@ -7858,6 +8261,7 @@ exit 7
 
         let connection = cx.update(|cx| {
             AcpConnection::new_for_test(
+                AgentId::new("test"),
                 client_conn,
                 sessions,
                 agent_capabilities,
