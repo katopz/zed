@@ -1,31 +1,37 @@
-# Issue 095 — `--worktree-mirror repo@sha`: worktree-add the sibling path deps beside the job worktree so the mirror shape works first-class
+# Issue 095 — `--mirror repo@sha` sibling pairs: per-job mirror root so path deps AND `cd <repo>` resolve inside the mirror
 
-**Status:** OPEN — filed 2026-12-03 by zed-38fc5058@amo as the disposition of 093's third bullet (shaping question: "decide or file forward" — filed forward). Unclaimed. Prerequisite: 087 LANDED (`644ddcb2aa`) — job worktrees now sit beside the source repo, so `../<sibling>` already resolves to the real sibling checkouts; what remains is isolation + the `cd <repo>` shape.
+**Status:** OPEN — filed 2026-12-03 by zed-38fc5058@amo as the disposition of 093's third bullet ("decide or file forward"). **DECIDED 2026-12-03 (Claude verdict AGREE round 1, session `1c1f6574`, claude_code+advisor): shape (b) — fully-declared `--mirror repo@sha` pairs** — with the verdict's blocking-point condition: the mirror must change the LAYOUT, not just add worktrees.
+**Claimed:** zed-38fc5058@amo, 1796448000, expires 2026-12-07T12:00:00+00:00 — implementation per the recorded conditions below.
 
-## The gap
+Prerequisite: 087 LANDED (`644ddcb2aa`) — non-mirror job worktrees sit beside the source repo so `../<sibling>` resolves to the real sibling checkouts; the mirror is the isolated exception.
 
-Fleet repos resolve siblings by relative path (`seal-render` → `../../../seal-std`, `../../../riir-shader`, `../../../riir-game-sdk`). With 087's placement, a `--worktree seal-render@sha` job builds against those siblings' LIVE checkouts — including a sibling agent's dirty tree or an off-lineage HEAD, exactly what worktrees exist to avoid (the help text even says "so the job never builds a sibling agent's dirty tree" — today that promise is single-repo only, and the help now says so, but lanes still assume more). The mirror-shaped submit (`cd <repo>` first, as `gate_mirror.py`/seal-land agents know) still dies with `cd: <repo>: No such file or directory` because the worktree root IS the repo tree (documented in `rig run --help` + the `JobSpec` doc comment since `644ddcb2aa`).
+## The verdict's conditions (implementation contract)
 
-## The ask
-
-`rig run --worktree-mirror repo@sha`: the job's repo worktree as today (087 placement), PLUS a `git worktree add` for every sibling the repo's manifest resolves by relative path (`cargo metadata`-style resolution, or the workspace's `[patch]`/path deps — pick one resolution and document it), each at its DEFAULT BRANCH tip (origin/develop when it exists), placed beside the job worktree under their real names so BOTH `cd <repo>` and `../<sibling>` resolve. The mirror siblings get their own `.target` dirs. Any sibling that cannot be worktree-added (dirty, detached, unresolvable) fails the submit LOUDLY at admission (same discipline as `ensure_worktree_resolvable`), naming the sibling and why — never a silent mixed shape.
+1. **Layout is the blocking point:** a NON-mirror job keeps the 087 beside-repo layout (`<repo parent>/<repo>-job-<id8>`). A MIRRORED job puts every worktree — primary AND siblings — under ONE per-job root as `<root>/<repo>`, so `../lib` resolves INSIDE the mirror and the mirror shape `cd <repo>` works from the root. Never mix: with `--mirror`, the primary moves into the root too.
+2. **An undeclared sibling must fail hard** at build time, not fall through to the live checkout — else isolation is a lie again.
+3. **Extend `ensure_worktree_resolvable` (`jobs.rs` ~2291) to a list**; it interpolates `repo`/`sha` into a shell string and does NOT validate `sha` today (unlike `prepare_worktree_under`) — apply the same name + revision validation to every sibling and QUOTE the interpolations. One bounded SSH probe for the whole list, not N probes.
+4. Reject: duplicate siblings, the primary appearing in the sibling list, `--mirror` without `--worktree`; cap the sibling count at 8 unless `--allow-big-mirror`.
+5. **Rollback:** if any sibling worktree add fails, remove the already-added ones; teardown on end/cancel/poison removes all mirror worktrees AND the per-job root (count it in the cleanup line).
+6. **The mirror set joins the `--key` job identity** — two jobs with different sibling shas never share a dedup run.
+7. Rig-local clones only; never ship source to bmo (owner hard rule).
+8. **Tests:** a path-dep fixture — the mirrored sibling is picked up from the mirror root AND an undeclared sibling ERRORS instead of resolving to the live checkout; rollback on partial failure; identity/validation arms; the non-mirror 087 layout stays byte-identical.
+9. Leave shape (a) (execute-time `cargo metadata` resolution) as later sugar if ad-hoc lanes ask — NOT this landing.
 
 ## Constraints
 
-- **Design correction (2026-12-03, zed-38fc5058@amo, pre-claim investigation):** the original submit-time-resolution constraint is NOT workable as written: resolving the sibling set at SUBMIT means reading the repo's manifest AT THE PINNED SHA on the target rig — the target's main clone sits at its own HEAD, so this needs `git show <sha>:Cargo.toml` + TOML parsing (agent_mail is std-only, no toml dep, and hand-parsing workspace/path dep tables is rot-prone) or a throwaway checkout per probe. Two workable shapes instead — pick one before coding:
-  - **(a) Execute-time resolution + submit-time declaration:** the job declares `--needs mirror` (a capability flag, rig-checkable like `cuda`) or an EXPLICIT sibling list `--mirror-siblings lib,render`; `prepare_worktree_under` resolves and worktree-adds exactly those siblings at execute time (after the repo worktree exists, `cargo metadata --no-deps` from it — cargo is already a job-side tool), refusing loudly on dirty/unresolvable siblings. Admission can't verify sibling resolvability, but it couldn't for worktrees either until `ensure_worktree_resolvable` — a lighter probe (does `git show <sha>:Cargo.toml` mention each named sibling as a path dep?) can run at submit ON the target.
-  - **(b) Upfront worktree-add probe:** keep it single-repo by default and make the MIRROR the exception the submitter fully declares (repo@sha pairs for every sibling: `--worktree app@sha --mirror lib@sha2,render@sha3`) — no manifest resolution at all; each sibling is validated like the primary (`ensure_worktree_resolvable` semantics, extended to a list). Deterministic, pin-friendly (gates pin every sibling sha), zero parsing. Probably the GOAT for gates; (a) is friendlier for ad-hoc lanes.
-- Std-only CLI; the sibling set must be validated at SUBMIT on the target rig (in shape (b), trivially — each name@sha is probed like the primary).
-- Cleanup contract as 087: everything removed on end incl. the failure path; clashing names refuse.
-- Cost discipline: a mirror job's sibling worktrees are checkout-sized; the submit-time estimate (--est) guidance should note the extra disk + a bounded sibling count (refuse absurd sets, e.g. > 8 siblings, unless `--allow-big-mirror`).
-- Never resolve a sibling to a dirty/off-lineage checkout silently — report and refuse, or the isolation promise is a lie again.
-- Cargo.lock semantics: sibling worktrees at their own tips may drift from the job repo's lock; document that `--worktree-mirror` jobs should pin sibling SHAs explicitly (shape (b) forces this naturally — another reason it is the GOAT).
+- Std-only CLI; every sibling validated at SUBMIT on the target rig (shape (b): each `name@sha` probed like the primary — one bounded SSH probe for the whole list).
+- Cleanup contract as 087, extended: all mirror worktrees + the per-job root removed on end incl. failure/cancel/poison; clashing names refuse.
+- Cost discipline: mirror siblings are checkout-sized; cap 8 unless `--allow-big-mirror`; the `--est` guidance notes the extra disk.
+- Never resolve a sibling to a dirty/off-lineage checkout silently — report and refuse.
+- Cargo.lock semantics: shape (b) forces explicit sibling SHAs, which is exactly why it is the GOAT for gates (no lock drift by construction).
 
-## Tests
+## Tests (from the verdict's contract)
 
-- Two-repo fixture (app path-deps ../lib): `--worktree-mirror app@sha` worktree-adds lib beside app; `cd app` resolves from the worktree parent; `cargo metadata`-level resolution succeeds from the job cwd.
-- A dirty sibling refuses the submit naming it; a clean one passes.
-- Cleanup removes the mirror siblings too (success + failure path).
-- The single-repo `--worktree` behavior is byte-identical (no mirror unless the flag says so).
+- Two-repo fixture (app path-deps ../lib): `--worktree app@sha --mirror lib@sha2` puts BOTH under a per-job root (`<root>/app`, `<root>/lib`); `cd app` and `../lib` both resolve from inside the mirror; the job cwd is the per-job root per the mirror contract (093's shape question resolved for mirror jobs).
+- An undeclared sibling (fixture with a second path dep NOT in `--mirror`) errors at build instead of resolving to the live checkout.
+- A dirty/unresolvable sibling refuses at submit naming it; duplicate siblings, the primary in the sibling list, and `--mirror` without `--worktree` all refuse; the 8-cap arms.
+- Rollback: a failing sibling add removes the already-added ones; teardown removes everything incl. the root (success + failure path).
+- The mirror set joins the `--key` identity (same key + different mirror shas = distinct runs).
+- The non-mirror 087 layout is byte-identical (no mirror unless the flag says so).
 
-Related: 087 (placement, landed `644ddcb2aa`), 093 (cwd contract disclosure, landed same commit).
+Related: 087 (placement, landed `644ddcb2aa`), 093 (cwd contract disclosure, landed same commit), 088 (job identity/`--key` semantics).
