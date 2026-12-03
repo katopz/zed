@@ -55,7 +55,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-/// The revision charset `jobs::prepare_worktree_under` accepts — one guard
+/// The revision charset `jobs::worktree::prepare_worktree_under` accepts — one guard
 /// for every path that names a revision, so the probe refuses what the add
 /// would refuse.
 pub fn is_valid_revision(revision: &str) -> bool {
