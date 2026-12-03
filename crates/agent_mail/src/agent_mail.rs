@@ -11,6 +11,7 @@ pub mod branch_upkeep;
 pub mod jobs;
 pub mod mirror;
 pub mod rig;
+pub mod session_record;
 pub mod sync;
 pub mod tenant;
 #[cfg(feature = "tui")]
@@ -53,6 +54,10 @@ const OUTBOX_MAX_RETRY: Duration = Duration::from_secs(15 * 60);
 const OUTBOX_FLUSH_EVERY: Duration = Duration::from_secs(60);
 /// A `sending/` claim older than this belongs to a flusher that died mid-send.
 const STALE_SEND: Duration = Duration::from_secs(5 * 60);
+/// Set (to anything) in a headless relaunch run (issue 096 A(ii) item 5):
+/// the Stop hook's `--wait` branch records its sensors and returns instead of
+/// blocking, so the run can exit. Every injecting hook still claims mail.
+pub const HOOK_NO_WAIT_ENV: &str = "AGENT_MAIL_HOOK_NO_WAIT";
 /// A liveness entry older than this is stale (the native poller refreshes its
 /// entries well inside this window; a dead Zed goes stale and `*@rig`
 /// resolution falls back to the shared `_any` inbox).
@@ -1340,11 +1345,32 @@ impl Mailroom {
         if std::env::var_os(watch::ORCHESTRATOR_ENV).is_some() {
             return Ok(HookOutcome::default());
         }
+        let context = HookContext {
+            // A missing HOME used to cost only the session lookup, never
+            // the hook: keep it that way.
+            claude_home: claude_home().ok(),
+            skip_wait: std::env::var_os(HOOK_NO_WAIT_ENV).is_some(),
+        };
+        self.claude_hook_in(input, wait, &context)
+    }
+
+    /// [`Self::claude_hook`] with its environment injected.
+    pub fn claude_hook_in(
+        &self,
+        input: &str,
+        wait: bool,
+        context: &HookContext,
+    ) -> Result<HookOutcome> {
         let input: HookInput = serde_json::from_str(input).context("parsing hook input")?;
         let session = input
             .session_id
             .as_deref()
-            .and_then(|id| find_claude_session(id).ok().flatten());
+            .zip(context.claude_home.as_deref())
+            .and_then(|(id, claude_home)| {
+                find_claude_session(&claude_home.join("sessions"), id)
+                    .ok()
+                    .flatten()
+            });
         let mut names = vec![ANY_NAME.to_string()];
         if let Some(session) = &session {
             names.push(session.name.clone());
@@ -1407,6 +1433,33 @@ impl Mailroom {
         // Stop remembers this session's last paragraph, a SessionStart sends
         // one handoff event carrying the previous thread's.
         if let (Some(session_id), Some(cwd)) = (input.session_id.as_deref(), input.cwd.as_deref()) {
+            let event = match input.hook_event_name.as_deref() {
+                Some("SessionStart") => Some(session_record::SessionEvent::Start),
+                Some("Stop") => Some(session_record::SessionEvent::Stop),
+                _ => None,
+            };
+            if let Some(event) = event {
+                let record_names: Vec<String> = names
+                    .iter()
+                    .filter(|name| name.as_str() != ANY_NAME && name.as_str() != session_id)
+                    .cloned()
+                    .collect();
+                let sighting = session_record::SessionSighting {
+                    session_id,
+                    names: &record_names,
+                    cwd,
+                    entrypoint: session
+                        .as_ref()
+                        .and_then(|session| session.entrypoint.as_deref()),
+                    pid: session.as_ref().map(|session| session.pid),
+                    event,
+                };
+                if let Err(error) = session_record::SessionStore::for_mailroom(self)
+                    .record(&sighting, chrono::Utc::now())
+                {
+                    eprintln!("agent-mail: session record not written: {error:#}");
+                }
+            }
             let event_session = self_name.unwrap_or(session_id).to_string();
             match (input.hook_event_name.as_deref(), &input.transcript_path) {
                 (Some("Stop"), Some(transcript)) => {
@@ -1423,6 +1476,9 @@ impl Mailroom {
                 _ => {}
             }
         }
+        if context.skip_wait {
+            return Ok(HookOutcome::default());
+        }
         let waiter_key = session
             .as_ref()
             .map(|session| session.name.clone())
@@ -1433,8 +1489,9 @@ impl Mailroom {
             .join("waiters")
             .join(format!("{}.lock", validate_name(&waiter_key)?));
         fs::create_dir_all(self.home.join("waiters"))?;
-        // A newer waiter for the same session replaces this one.
-        let token = uuid::Uuid::now_v7().to_string();
+        // A newer waiter for the same session replaces this one. The pid
+        // lets the dead-session probe tell a live waiter from a stale lock.
+        let token = format!("{} {}", uuid::Uuid::now_v7(), std::process::id());
         fs::write(&lock, &token)?;
         // Idle sessions are the rig's steady heartbeat, so their waiters also
         // retry mail parked for unreachable rigs (e.g. replies to a closed m3).
@@ -1690,10 +1747,19 @@ fn claude_home() -> Result<PathBuf> {
     }
 }
 
+/// Where the Claude hook looks things up, injected so tests never read the
+/// real `~/.claude`.
+pub struct HookContext {
+    pub claude_home: Option<PathBuf>,
+    /// [`HOOK_NO_WAIT_ENV`]: skip the `--wait` branch's blocking waiter.
+    pub skip_wait: bool,
+}
+
 struct ClaudeSession {
     name: String,
     pid: u32,
     path: PathBuf,
+    entrypoint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1702,6 +1768,8 @@ struct ClaudeSessionFile {
     #[serde(rename = "sessionId")]
     session_id: String,
     name: Option<String>,
+    #[serde(default)]
+    entrypoint: Option<String>,
 }
 
 fn read_claude_session(path: &Path) -> Result<ClaudeSession> {
@@ -1711,11 +1779,12 @@ fn read_claude_session(path: &Path) -> Result<ClaudeSession> {
         name: validate_name(&name)?.to_string(),
         pid: file.pid,
         path: path.to_path_buf(),
+        entrypoint: file.entrypoint,
     })
 }
 
-fn find_claude_session(session_id: &str) -> Result<Option<ClaudeSession>> {
-    for entry in fs::read_dir(claude_home()?.join("sessions"))?.flatten() {
+fn find_claude_session(sessions_dir: &Path, session_id: &str) -> Result<Option<ClaudeSession>> {
+    for entry in fs::read_dir(sessions_dir)?.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
@@ -1966,7 +2035,11 @@ mod tests {
         fs::create_dir_all(corrupt_later.parent().unwrap()).unwrap();
         fs::write(&corrupt_later, "}{").unwrap();
 
-        assert_eq!(room.peek(&names).len(), 0, "corrupt new/ row is skipped, not an Err");
+        assert_eq!(
+            room.peek(&names).len(),
+            0,
+            "corrupt new/ row is skipped, not an Err"
+        );
         assert_eq!(
             room.scheduled(&names),
             vec![later],
@@ -2562,6 +2635,64 @@ mod tests {
         assert_eq!(outcome.exit_code, 2);
         assert!(outcome.stderr.unwrap().contains("wake"));
         assert!(!dir.path().join("waiters/s1.lock").exists());
+    }
+
+    #[test]
+    fn wait_hook_records_the_session_and_the_no_wait_flag_skips_only_the_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(&dir.path().join("mail"), "m3");
+        let claude_home = dir.path().join("claude");
+        fs::create_dir_all(claude_home.join("sessions")).unwrap();
+        let pid = std::process::id();
+        fs::write(
+            claude_home.join("sessions").join(format!("{pid}.json")),
+            format!(
+                r#"{{"pid":{pid},"sessionId":"sid-hook","name":"zed-hook","entrypoint":"cli"}}"#
+            ),
+        )
+        .unwrap();
+        let context = HookContext {
+            claude_home: Some(claude_home),
+            skip_wait: true,
+        };
+        let start = r#"{"session_id":"sid-hook","hook_event_name":"SessionStart","cwd":"/work/repo","source":"resume"}"#;
+        assert_eq!(
+            room.claude_hook_in(start, true, &context).unwrap(),
+            HookOutcome::default(),
+            "the flag returns before the waiter blocks"
+        );
+        assert!(!room.home().join("waiters").exists(), "no waiter armed");
+        let store = session_record::SessionStore::for_mailroom(&room);
+        let record = store.load("sid-hook").unwrap();
+        assert_eq!(record.names, vec!["zed-hook".to_string()]);
+        assert_eq!(record.cwd, "/work/repo");
+        assert_eq!(record.entrypoint.as_deref(), Some("cli"));
+        assert_eq!(record.pid, Some(pid));
+        assert!(record.last_start_at.is_some() && record.last_stop_at.is_none());
+
+        // The injecting (non-wait) hooks still claim mail under the flag.
+        room.send(
+            &room
+                .compose(
+                    &Address::parse("zed-hook@m3").unwrap(),
+                    "zed-hook@m3",
+                    "scheduled wake".into(),
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let injected = room
+            .claude_hook_in(
+                r#"{"session_id":"sid-hook","hook_event_name":"UserPromptSubmit"}"#,
+                false,
+                &context,
+            )
+            .unwrap();
+        assert!(injected.stdout.unwrap().contains("scheduled wake"));
+        let stop = r#"{"session_id":"sid-hook","hook_event_name":"Stop","cwd":"/work/repo"}"#;
+        room.claude_hook_in(stop, true, &context).unwrap();
+        assert!(store.load("sid-hook").unwrap().last_stop_at.is_some());
     }
 
     #[test]
