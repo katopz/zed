@@ -26,4 +26,4 @@ Regression window `dae531f79f..eb75f975f2` (the previous running build was dae53
 
 - [ ] Rebuild + hot-swap onto the fix (`script/zed-hotswap-mac.sh --execute --wait-quiet 20` via `agent-mail rig run amo --shared`).
 - [ ] Verify on the next restart: `[admission]` lines appear on a 429 burst and turn starts/min drop instead of climbing; then restore the cap to 32.
-- [-] Backlog hygiene: 495 due inboxes are mostly dead sessions' stale wakes — a separate sweep (expire due mail older than N days for sessions with no saved thread) would cut the post-restart load at the source. Deferred: needs its own retention decision.
+- [-] Backlog hygiene (**verdict 2026-12-04, zed-e5: DEFER** — the admission backoff bounds the provider load whatever the backlog size, and deleting due mail risks dropping a live peer's wake; revisit only if the post-deploy restart still shows sustained 429s with the cap at 32): 495 due inboxes are mostly dead sessions' stale wakes — a separate sweep (expire due mail older than N days for sessions with no saved thread) would cut the post-restart load at the source. Deferred: needs its own retention decision.
