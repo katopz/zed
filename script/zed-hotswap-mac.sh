@@ -39,6 +39,7 @@
 set -euo pipefail
 
 APP_NAME="Zed Dev"
+MAIL_HOME="$HOME/.agent-mail"
 EXECUTE=0 FORCE=0 VERDICT_ONLY=0 PROBE_WAIT=120 WAIT_QUIET=0
 PRIORITY="${AGENT_MAIL_HOTSWAP_PRIORITY:-boss,orchestrator}"
 RIG="${AGENT_MAIL_RIG:-amo}"
@@ -93,7 +94,6 @@ fi
 
 APP_DIR="/Applications/${APP_NAME}.app"
 APP_ESC="${APP_NAME//./\\.}"
-MAIL_HOME="$HOME/.agent-mail"
 PROBE_INBOX="hotswap-probe"
 SENDER="${PROBE_INBOX}@${RIG}"
 TS="$(date +%Y%m%d-%H%M%S)"
