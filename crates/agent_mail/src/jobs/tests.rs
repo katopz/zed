@@ -40,6 +40,7 @@ pub(super) fn job(id: &str, lane: Lane, cores: f64) -> JobSpec {
         movable: false,
         moved_from: None,
         tenant: None,
+        env: Default::default(),
         submitted_at: now(),
     }
 }
@@ -396,6 +397,31 @@ fn job_keys_dedupe_and_subscribe() {
         room.claim_key(&second).unwrap(),
         KeyOutcome::Claimed,
         "released keys are free again"
+    );
+}
+
+/// Issue 096 A(ii): `JobSpec.env` reaches the child process — the relaunch
+/// sets the hook no-wait flag this way instead of an `env` argv prefix that
+/// Windows lacks.
+#[cfg(unix)]
+#[test]
+fn a_job_spec_env_reaches_the_child_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let mut spec = job("01job000000000000000000000000096", Lane::Shared, 0.0);
+    spec.argv = vec!["echo env-is-$AGENT_MAIL_TEST_ENV".into()];
+    spec.env
+        .insert("AGENT_MAIL_TEST_ENV".into(), "carried".into());
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+    write_json(&running.join(format!("{}.starting", spec.id)), &spec).unwrap();
+    room.execute_job(&spec.id).unwrap();
+    assert!(
+        room.job_log(&spec.id, 5)
+            .unwrap()
+            .contains("env-is-carried")
     );
 }
 

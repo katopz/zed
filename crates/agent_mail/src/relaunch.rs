@@ -269,8 +269,6 @@ pub fn relaunch_spec(
             short(&envelope.id)
         ),
         argv: vec![
-            "env".to_string(),
-            format!("{HOOK_NO_WAIT_ENV}=1"),
             claude_bin.to_string(),
             "--resume".to_string(),
             record.session_id.clone(),
@@ -297,6 +295,7 @@ pub fn relaunch_spec(
         movable: false,
         moved_from: None,
         tenant: None,
+        env: std::collections::BTreeMap::from([(HOOK_NO_WAIT_ENV.to_string(), "1".to_string())]),
         submitted_at: now.to_rfc3339(),
     }
 }
@@ -617,18 +616,16 @@ mod tests {
         assert_eq!(spec.notify.as_deref(), Some("zed-dead@m3"));
         assert_eq!(spec.notify_mode, MailMode::Fyi);
         assert_eq!(
-            spec.argv[..6],
-            [
-                "env",
-                "AGENT_MAIL_HOOK_NO_WAIT=1",
-                "/test/bin/claude",
-                "--resume",
-                "sid-dead",
-                "-p"
-            ]
+            spec.argv[..4],
+            ["/test/bin/claude", "--resume", "sid-dead", "-p"]
         );
-        assert_eq!(spec.argv.len(), 7);
-        assert!(spec.argv[6].contains(&wake.id) && spec.argv[6].contains("resume the checkpoint"));
+        assert_eq!(spec.argv.len(), 5);
+        assert!(spec.argv[4].contains(&wake.id) && spec.argv[4].contains("resume the checkpoint"));
+        assert_eq!(
+            spec.env.get(HOOK_NO_WAIT_ENV).map(String::as_str),
+            Some("1"),
+            "the no-wait flag rides the spec's env, not an `env` argv prefix"
+        );
         assert_eq!(report.launched.len(), 1);
         assert_eq!(report.launched[0].mail_id, wake.id);
         assert!(report.incidents.is_empty());

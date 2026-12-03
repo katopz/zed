@@ -942,6 +942,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         movable,
         moved_from: None,
         tenant: tenant.clone(),
+        env: Default::default(),
         submitted_at: chrono::Utc::now().to_rfc3339(),
     };
     if notify.is_none() {

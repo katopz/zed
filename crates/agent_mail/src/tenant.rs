@@ -245,6 +245,7 @@ mod tests {
             lane: super::super::jobs::Lane::Shared,
             title: "t".into(),
             argv: vec!["true".into()],
+            env: Default::default(),
             submitted_at: submitted_at.into(),
             tenant: tenant.map(str::to_string),
             payload_declared: Vec::new(),
@@ -328,12 +329,7 @@ mod tests {
             job("q4", None, &submitted(99_999)),
         ];
         let done = ["partner-a", "partner-b", "partner-a"];
-        let rows = census(
-            &running,
-            &queued,
-            done.iter().copied(),
-            now,
-        );
+        let rows = census(&running, &queued, done.iter().copied(), now);
         assert_eq!(rows.len(), 2, "first-party traffic is not a tenant row");
         let partner_a = &rows[0];
         assert_eq!(partner_a.tenant, "partner-a");

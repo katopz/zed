@@ -1222,6 +1222,7 @@ fn sync_job_spec(rigs: &crate::Rigs, rig_name: &str) -> crate::jobs::JobSpec {
         movable: false,
         moved_from: None,
         tenant: None,
+        env: Default::default(),
         submitted_at: chrono::Utc::now().to_rfc3339(),
     }
 }

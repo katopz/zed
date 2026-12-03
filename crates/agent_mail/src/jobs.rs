@@ -228,6 +228,12 @@ pub struct JobSpec {
     /// byte-identical to one written before tenancy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Extra environment for the job process (issue 096 A(ii): the headless
+    /// relaunch sets the hook no-wait flag portably — no `env` binary on
+    /// Windows). Skipped on the wire when empty, so older specs are
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
     pub submitted_at: String,
 }
 
@@ -1493,6 +1499,7 @@ impl Mailroom {
                 command.env("AGENT_MAIL_MIRROR_TARGETS", checkout.target_dirs_env());
             }
         }
+        command.envs(&record.spec.env);
         if let Some(path) = job_path(
             std::env::var_os("PATH").as_deref(),
             cfg!(target_os = "macos"),
@@ -2533,8 +2540,8 @@ impl Mailroom {
         let mut done_tenants: Vec<String> = Vec::new();
         if self.jobs_dir(TENANTS_SEEN).exists() {
             for path in json_files(&self.jobs_dir("done")) {
-                if let Some(tenant) = read_json::<DoneTenant>(&path)
-                    .and_then(|done| done.spec.tenant)
+                if let Some(tenant) =
+                    read_json::<DoneTenant>(&path).and_then(|done| done.spec.tenant)
                 {
                     done_tenants.push(tenant);
                 }
