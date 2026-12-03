@@ -6,6 +6,7 @@
 //! `agent-mail rig zed-wake --once` from your own scheduler (e.g. Task
 //! Scheduler on Windows).
 
+use crate::relaunch::{self, QueueLauncher, RelaunchContext, RelaunchReport};
 use crate::{ALL_NAME, ANY_NAME, MailMode, Mailroom, windows_task};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -38,13 +39,20 @@ pub struct WakeReport {
     /// Inboxes that qualified for a wake, whether or not one was launched.
     pub candidates: Vec<String>,
     pub woke: bool,
+    /// The dead-session relaunch pass (issue 096 A(ii)); `None` when it
+    /// could not run (logged) or was not wired in.
+    pub relaunch: Option<RelaunchReport>,
 }
 
 /// One watcher pass. Wakes only when this rig has no fresh live entry: a
 /// running Zed either claims the mail itself (spawn/resume on) or has the
 /// setting off, and launching it again changes nothing.
 pub fn tick(mailroom: &Mailroom, now: chrono::DateTime<chrono::Utc>) -> Result<WakeReport> {
-    tick_impl(mailroom, now, None)
+    let launcher = QueueLauncher { mailroom };
+    let context = RelaunchContext::from_env(mailroom, &launcher)
+        .map_err(|error| eprintln!("zed-wake: relaunch pass unavailable: {error:#}"))
+        .ok();
+    tick_impl(mailroom, now, None, context.as_ref())
 }
 
 /// Test-only entry: injects the launch outcome (issue 085) without any
@@ -55,18 +63,27 @@ fn tick_with_launch_stub(
     now: chrono::DateTime<chrono::Utc>,
     launch_stub: Option<bool>,
 ) -> Result<WakeReport> {
-    tick_impl(mailroom, now, launch_stub)
+    tick_impl(mailroom, now, launch_stub, None)
 }
 
 fn tick_impl(
     mailroom: &Mailroom,
     now: chrono::DateTime<chrono::Utc>,
     launch_stub: Option<bool>,
+    relaunch_context: Option<&RelaunchContext<'_>>,
 ) -> Result<WakeReport> {
+    // Before the live-Zed early return: external Claude sessions write no
+    // live entry, so a running Zed must never block their relaunch.
+    let relaunch = relaunch_context.and_then(|context| {
+        relaunch::pass(mailroom, context, now)
+            .map_err(|error| eprintln!("zed-wake: relaunch pass failed: {error:#}"))
+            .ok()
+    });
     if !mailroom.live_agents().is_empty() {
         return Ok(WakeReport {
             candidates: Vec::new(),
             woke: false,
+            relaunch,
         });
     }
     let candidates: Vec<String> = mailroom
@@ -84,6 +101,7 @@ fn tick_impl(
         return Ok(WakeReport {
             candidates,
             woke: false,
+            relaunch,
         });
     }
     let state_path = state_path(mailroom);
@@ -101,6 +119,7 @@ fn tick_impl(
         return Ok(WakeReport {
             candidates,
             woke: false,
+            relaunch,
         });
     }
     let launched = match launch(&candidates, launch_stub) {
@@ -126,6 +145,7 @@ fn tick_impl(
     Ok(WakeReport {
         candidates,
         woke: launched,
+        relaunch,
     })
 }
 
@@ -275,7 +295,7 @@ mod tests {
         let now = chrono::Utc::now();
 
         // Fresh mail: a running Zed might still claim it, so hold off.
-        assert!(!tick(&room, now).unwrap().woke);
+        assert!(!tick_with_launch_stub(&room, now, None).unwrap().woke);
         // Past grace with no live Zed: wake. The stub (issue 085) stands in
         // for the resolved launch command, so this holds on every platform
         // and the fixture never spawns a real editor - a box with
@@ -286,7 +306,9 @@ mod tests {
         // The launch arms the cooldown; the next past-grace tick within
         // COOLDOWN suppresses.
         assert_eq!(
-            tick(&room, now + grace() + grace()).unwrap().woke,
+            tick_with_launch_stub(&room, now + grace() + grace(), None)
+                .unwrap()
+                .woke,
             false,
             "the launch did not arm the cooldown"
         );
@@ -318,7 +340,73 @@ mod tests {
         let room = room(dir.path());
         send_mail(&room, "task-foo", "a Zed is running here");
         room.write_live_entry("zed-abcd1234", "idle", "thread");
-        assert!(!tick(&room, chrono::Utc::now() + grace()).unwrap().woke);
+        assert!(
+            !tick_with_launch_stub(&room, chrono::Utc::now() + grace(), None)
+                .unwrap()
+                .woke
+        );
+    }
+
+    struct CountingLauncher(std::cell::Cell<usize>);
+
+    impl crate::relaunch::JobLauncher for CountingLauncher {
+        fn launch(&self, _spec: &crate::jobs::JobSpec) -> Result<crate::relaunch::LaunchOutcome> {
+            self.0.set(self.0.get() + 1);
+            Ok(crate::relaunch::LaunchOutcome::Queued)
+        }
+    }
+
+    #[test]
+    fn relaunch_pass_runs_even_while_a_zed_is_live() {
+        use crate::session_record::{ClaimerProbe, SessionEvent, SessionSighting, SessionStore};
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(&dir.path().join("mail"));
+        room.write_live_entry("zed-abcd1234", "idle", "thread");
+        let cwd = dir.path().display().to_string();
+        let names = vec!["claude-ext".to_string()];
+        SessionStore::for_mailroom(&room)
+            .record(
+                &SessionSighting {
+                    session_id: "sid-ext",
+                    names: &names,
+                    cwd: &cwd,
+                    entrypoint: Some("sdk-ts"),
+                    pid: Some(11),
+                    event: SessionEvent::Stop,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let to = Address::parse("claude-ext@m3").unwrap();
+        let mut wake = room
+            .compose(&to, "claude-ext@m3", "wake up".to_string(), None)
+            .unwrap();
+        wake.deliver_at = Some((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
+        room.send(&wake).unwrap();
+        let launcher = CountingLauncher(std::cell::Cell::new(0));
+        let dead = |_pid: u32| false;
+        let context = RelaunchContext {
+            store: SessionStore::for_mailroom(&room),
+            probe: ClaimerProbe {
+                claude_sessions_dir: dir.path().join("claude-sessions"),
+                waiters_dir: room.home().join("waiters"),
+                process_alive: &dead,
+            },
+            claude_bin: "/test/claude".to_string(),
+            launcher: &launcher,
+            max_per_tick: 2,
+        };
+        let report = tick_impl(&room, chrono::Utc::now(), Some(false), Some(&context)).unwrap();
+        assert!(!report.woke, "a live Zed still suppresses the Zed launch");
+        assert_eq!(
+            launcher.0.get(),
+            1,
+            "but not the external relaunch: {report:?}"
+        );
+        assert_eq!(
+            report.relaunch.map(|relaunch| relaunch.launched.len()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -331,6 +419,10 @@ mod tests {
             .unwrap();
         envelope.mode = MailMode::Fyi;
         room.send(&envelope).unwrap();
-        assert!(!tick(&room, chrono::Utc::now() + grace()).unwrap().woke);
+        assert!(
+            !tick_with_launch_stub(&room, chrono::Utc::now() + grace(), None)
+                .unwrap()
+                .woke
+        );
     }
 }

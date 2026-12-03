@@ -10,6 +10,7 @@ pub mod boss;
 pub mod branch_upkeep;
 pub mod jobs;
 pub mod mirror;
+pub mod relaunch;
 pub mod rig;
 pub mod session_record;
 pub mod sync;

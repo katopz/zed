@@ -1,0 +1,785 @@
+//! Dead-session relaunch (issue 096 A(ii), Claude verdict 2026-12-03): a
+//! self-addressed `deliver_at` wake carries its session's own checkpoint, so
+//! when the session that armed it is dead nobody else can act on it. Each
+//! `zed-wake` tick runs [`pass`] — separately from the Zed launch, which
+//! returns early whenever a Zed is live — and resumes such a session headless
+//! through the rig-run job queue. The race guard is the dead-claimer probe
+//! ([`ClaimerProbe`]): a session with any live claimer is never relaunched.
+
+use crate::jobs::{JobSpec, KeyClaim, KeyOutcome, Lane, Needs};
+use crate::session_record::{ClaimerProbe, SessionRecord, SessionStore};
+use crate::{ALL_NAME, ANY_NAME, Address, Envelope, HOOK_NO_WAIT_ENV, MailMode, Mailroom};
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A wake younger than this past its `deliver_at` is left to a live hook
+/// waiter, which claims it within a poll (500 ms).
+pub const RELAUNCH_GRACE: Duration = Duration::from_secs(2 * 60);
+/// One relaunch per session this often: the job's own timeout, so a second
+/// wake for the same session waits for the first resume to end.
+pub const SESSION_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+pub const MAX_LAUNCHES_PER_TICK: usize = 2;
+pub const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub const RELAUNCH_EST: Duration = Duration::from_secs(10 * 60);
+/// Overrides the `claude` binary the relaunch job runs.
+pub const CLAUDE_BIN_ENV: &str = "AGENT_MAIL_CLAUDE_BIN";
+/// Attempt rows outlive the session records they point at.
+const ATTEMPT_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// The same incident is re-mailed to the boss at most this often.
+const INCIDENT_REMAIL: Duration = Duration::from_secs(24 * 60 * 60);
+const INCIDENTS_KEPT: usize = 50;
+const BOSS_INBOX: &str = "boss";
+const SENDER: &str = "relaunch";
+
+pub fn relaunch_key(session_id: &str) -> String {
+    format!("relaunch-{session_id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelaunchIncident {
+    pub fingerprint: String,
+    pub detail: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Attempt {
+    session_id: String,
+    at: String,
+    outcome: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RelaunchState {
+    /// Keyed by mail id: one launch attempt per wake, ever.
+    #[serde(default)]
+    attempts: BTreeMap<String, Attempt>,
+    #[serde(default)]
+    session_last_launch: BTreeMap<String, String>,
+    /// Fingerprint -> when the boss was last mailed about it.
+    #[serde(default)]
+    reported: BTreeMap<String, String>,
+    #[serde(default)]
+    incidents: VecDeque<RelaunchIncident>,
+}
+
+impl RelaunchState {
+    fn prune(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let keep = |stamp: &str, window: Duration| {
+            parse_stamp(stamp).is_some_and(|at| {
+                chrono::Duration::from_std(window).is_ok_and(|window| now - at < window)
+            })
+        };
+        self.attempts
+            .retain(|_, attempt| keep(&attempt.at, ATTEMPT_RETENTION));
+        self.session_last_launch
+            .retain(|_, at| keep(at, SESSION_COOLDOWN));
+        self.reported.retain(|_, at| keep(at, INCIDENT_REMAIL));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    Queued,
+    /// The `relaunch-<session_id>` key already names a running job: one
+    /// writer per transcript (contract item 6).
+    Duplicate {
+        rig: String,
+        id: String,
+    },
+}
+
+/// Where a relaunch job goes. The production [`QueueLauncher`] claims the
+/// key and enqueues on this rig; tests capture the spec instead.
+pub trait JobLauncher {
+    fn launch(&self, spec: &JobSpec) -> Result<LaunchOutcome>;
+}
+
+/// The `rig run --shared --key ...` submit path, in-process on this rig: the
+/// session's cwd and transcript live here.
+pub struct QueueLauncher<'a> {
+    pub mailroom: &'a Mailroom,
+}
+
+impl JobLauncher for QueueLauncher<'_> {
+    fn launch(&self, spec: &JobSpec) -> Result<LaunchOutcome> {
+        let rigs = self.mailroom.rigs()?;
+        let referee_key = spec.referee_key();
+        if let Some(key) = &referee_key {
+            let claim = KeyClaim {
+                key: key.clone(),
+                rig: rigs.self_rig,
+                id: spec.id.clone(),
+                notify: spec.notify.clone(),
+                tenant: None,
+            };
+            match self.mailroom.claim_key_remote(&claim) {
+                Ok(KeyOutcome::Duplicate { rig, id }) => {
+                    return Ok(LaunchOutcome::Duplicate { rig, id });
+                }
+                Ok(KeyOutcome::CrossTenant { owner, .. }) => bail!(
+                    "key `{key}` belongs to tenant {}",
+                    owner.as_deref().unwrap_or("(first-party)")
+                ),
+                Ok(KeyOutcome::Claimed) => {}
+                Err(error) => eprintln!(
+                    "relaunch: DEDUP-DEGRADED (orchestrator unreachable, key not checked): {error:#}"
+                ),
+            }
+        }
+        if let Err(error) = self.mailroom.enqueue_job(spec) {
+            if let Some(key) = &referee_key {
+                self.mailroom.release_key_after_failed_enqueue(key);
+            }
+            return Err(error);
+        }
+        Ok(LaunchOutcome::Queued)
+    }
+}
+
+pub struct RelaunchContext<'a> {
+    pub store: SessionStore,
+    pub probe: ClaimerProbe<'a>,
+    pub claude_bin: String,
+    pub launcher: &'a dyn JobLauncher,
+    pub max_per_tick: usize,
+}
+
+impl<'a> RelaunchContext<'a> {
+    pub fn from_env(mailroom: &Mailroom, launcher: &'a dyn JobLauncher) -> Result<Self> {
+        Ok(Self {
+            store: SessionStore::for_mailroom(mailroom),
+            probe: ClaimerProbe::from_env(mailroom)?,
+            claude_bin: default_claude_bin(),
+            launcher,
+            max_per_tick: MAX_LAUNCHES_PER_TICK,
+        })
+    }
+}
+
+/// `$AGENT_MAIL_CLAUDE_BIN`, else the installer's usual locations (a job's
+/// PATH may not include `~/.local/bin`), else `claude` from PATH.
+fn default_claude_bin() -> String {
+    if let Ok(bin) = std::env::var(CLAUDE_BIN_ENV)
+        && !bin.trim().is_empty()
+    {
+        return bin;
+    }
+    crate::home_dir()
+        .ok()
+        .into_iter()
+        .flat_map(|home| {
+            [
+                home.join(".local/bin/claude"),
+                home.join(".claude/local/claude"),
+            ]
+        })
+        .find(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "claude".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launched {
+    pub session_id: String,
+    pub mail_id: String,
+    pub job_id: String,
+    pub outcome: LaunchOutcome,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct RelaunchReport {
+    pub launched: Vec<Launched>,
+    /// Mail ids whose session still has a live claimer.
+    pub skipped_live: Vec<String>,
+    /// Mail ids held back by the session cooldown or the per-tick cap.
+    pub deferred: Vec<String>,
+    pub incidents: Vec<RelaunchIncident>,
+}
+
+fn parse_stamp(stamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(stamp)
+        .ok()
+        .map(|stamp| stamp.with_timezone(&chrono::Utc))
+}
+
+fn short(text: &str) -> String {
+    text.chars().take(8).collect()
+}
+
+/// When `envelope` is a non-fyi self-addressed wake sitting in its own
+/// `inbox`, due at least [`RELAUNCH_GRACE`] ago: its `deliver_at`.
+fn due_self_wake(
+    envelope: &Envelope,
+    inbox: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if envelope.mode == MailMode::Fyi || envelope.from != envelope.to {
+        return None;
+    }
+    if Address::parse(&envelope.to).ok()?.name != inbox {
+        return None;
+    }
+    let due = parse_stamp(envelope.deliver_at.as_deref()?)?;
+    let grace = chrono::Duration::from_std(RELAUNCH_GRACE).ok()?;
+    (now - due >= grace).then_some(due)
+}
+
+/// Only Claude Code sessions resume with `claude --resume`: the record
+/// carries an entrypoint exactly when the hook found the session's
+/// `~/.claude/sessions` entry.
+fn is_relaunchable(record: &SessionRecord) -> bool {
+    record
+        .entrypoint
+        .as_deref()
+        .is_some_and(|entrypoint| !entrypoint.trim().is_empty())
+}
+
+fn relaunch_prompt(envelope: &Envelope, inbox: &str) -> String {
+    format!(
+        "agent-mail relaunch (issue 096): your scheduled wake {} fired after this session \
+         had exited, so it was resumed headless to act on it. The wake follows; the mail \
+         hooks may inject it again.\n\n{}",
+        envelope.id,
+        crate::render(std::slice::from_ref(envelope), Some(inbox))
+    )
+}
+
+/// The exact job a relaunch queues: `env AGENT_MAIL_HOOK_NO_WAIT=1 claude
+/// --resume <id> -p <wake>` in the recorded cwd, shared lane, keyed per
+/// session, bounded by the timeout, pinned to this rig.
+pub fn relaunch_spec(
+    record: &SessionRecord,
+    envelope: &Envelope,
+    inbox: &str,
+    claude_bin: &str,
+    self_rig: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> JobSpec {
+    JobSpec {
+        id: uuid::Uuid::now_v7().to_string(),
+        lane: Lane::Shared,
+        title: format!(
+            "relaunch {inbox} ({}) for wake {}",
+            short(&record.session_id),
+            short(&envelope.id)
+        ),
+        argv: vec![
+            "env".to_string(),
+            format!("{HOOK_NO_WAIT_ENV}=1"),
+            claude_bin.to_string(),
+            "--resume".to_string(),
+            record.session_id.clone(),
+            "-p".to_string(),
+            relaunch_prompt(envelope, inbox),
+        ],
+        payload_declared: Vec::new(),
+        cwd: Some(record.cwd.clone()),
+        needs: Needs {
+            cores: 1.0,
+            mem_gb: 1.0,
+            ..Needs::default()
+        },
+        key: Some(relaunch_key(&record.session_id)),
+        notify: Some(format!("{inbox}@{self_rig}")),
+        notify_mode: MailMode::Fyi,
+        timeout_secs: Some(RELAUNCH_TIMEOUT.as_secs()),
+        worktree: None,
+        mirror: None,
+        verify: None,
+        result_path: None,
+        est_secs: Some(RELAUNCH_EST.as_secs()),
+        urgent: false,
+        movable: false,
+        moved_from: None,
+        tenant: None,
+        submitted_at: now.to_rfc3339(),
+    }
+}
+
+fn state_path(mailroom: &Mailroom) -> PathBuf {
+    mailroom.home().join("watch").join("relaunch.json")
+}
+
+fn write_state(path: &Path, state: &RelaunchState) -> Result<()> {
+    fs::create_dir_all(path.parent().context("relaunch state dir")?)?;
+    let staged = path.with_extension("tmp");
+    fs::write(&staged, serde_json::to_vec_pretty(state)?)?;
+    fs::rename(&staged, path)?;
+    Ok(())
+}
+
+/// One relaunch pass over this rig's pending mail.
+pub fn pass(
+    mailroom: &Mailroom,
+    context: &RelaunchContext<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<RelaunchReport> {
+    let rigs = mailroom.rigs()?;
+    let path = state_path(mailroom);
+    let mut state: RelaunchState = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    state.prune(now);
+    let stamp = now.to_rfc3339();
+    let mut report = RelaunchReport::default();
+    let incident = |report: &mut RelaunchReport, fingerprint: String, detail: String| {
+        report.incidents.push(RelaunchIncident {
+            fingerprint,
+            detail,
+            at: stamp.clone(),
+        });
+    };
+    let mut launches = 0;
+    let mut cap_reported = false;
+    for inbox in mailroom.pending_names() {
+        if inbox == ANY_NAME || inbox == ALL_NAME || crate::boss::is_system_inbox(&inbox) {
+            continue;
+        }
+        for envelope in mailroom.peek(std::slice::from_ref(&inbox)) {
+            let Some(due) = due_self_wake(&envelope, &inbox, now) else {
+                continue;
+            };
+            if state.attempts.contains_key(&envelope.id) {
+                continue;
+            }
+            let Some(record) = context.store.find_by_inbox(&inbox) else {
+                incident(
+                    &mut report,
+                    format!("relaunch:no-record:{}", envelope.id),
+                    format!(
+                        "self-addressed wake {} in {inbox} fired at {} but no session record \
+                         names the inbox — its session cannot be judged dead or resumed",
+                        envelope.id,
+                        due.to_rfc3339()
+                    ),
+                );
+                continue;
+            };
+            if context.probe.live_claimer(&record, now).is_some() {
+                report.skipped_live.push(envelope.id.clone());
+                continue;
+            }
+            if !is_relaunchable(&record) {
+                incident(
+                    &mut report,
+                    format!("relaunch:not-claude:{}", envelope.id),
+                    format!(
+                        "wake {} in {inbox}: session {} is dead but its record has no Claude \
+                         entrypoint, so `claude --resume` cannot pick it up",
+                        envelope.id, record.session_id
+                    ),
+                );
+                continue;
+            }
+            if !Path::new(&record.cwd).is_dir() {
+                incident(
+                    &mut report,
+                    format!("relaunch:no-cwd:{}", envelope.id),
+                    format!(
+                        "wake {} in {inbox}: session {} is dead but its recorded cwd {} is gone",
+                        envelope.id, record.session_id, record.cwd
+                    ),
+                );
+                continue;
+            }
+            if state.session_last_launch.contains_key(&record.session_id) {
+                report.deferred.push(envelope.id.clone());
+                continue;
+            }
+            if launches >= context.max_per_tick {
+                report.deferred.push(envelope.id.clone());
+                if !cap_reported {
+                    cap_reported = true;
+                    incident(
+                        &mut report,
+                        "relaunch:cap".to_string(),
+                        format!(
+                            "relaunch cap hit: {} dead-session wake(s) launched this tick; the \
+                             rest wait for the next tick",
+                            context.max_per_tick
+                        ),
+                    );
+                }
+                continue;
+            }
+            launches += 1;
+            let spec = relaunch_spec(
+                &record,
+                &envelope,
+                &inbox,
+                &context.claude_bin,
+                &rigs.self_rig,
+                now,
+            );
+            let outcome = context.launcher.launch(&spec);
+            state.attempts.insert(
+                envelope.id.clone(),
+                Attempt {
+                    session_id: record.session_id.clone(),
+                    at: stamp.clone(),
+                    outcome: match &outcome {
+                        Ok(LaunchOutcome::Queued) => format!("queued {}", spec.id),
+                        Ok(LaunchOutcome::Duplicate { rig, id }) => {
+                            format!("duplicate of {id} on {rig}")
+                        }
+                        Err(error) => format!("failed: {error:#}"),
+                    },
+                },
+            );
+            state
+                .session_last_launch
+                .insert(record.session_id.clone(), stamp.clone());
+            match outcome {
+                Ok(outcome) => report.launched.push(Launched {
+                    session_id: record.session_id.clone(),
+                    mail_id: envelope.id.clone(),
+                    job_id: spec.id.clone(),
+                    outcome,
+                }),
+                Err(error) => incident(
+                    &mut report,
+                    format!("relaunch:failed:{}", envelope.id),
+                    format!(
+                        "wake {} in {inbox}: relaunching dead session {} failed: {error:#}",
+                        envelope.id, record.session_id
+                    ),
+                ),
+            }
+        }
+    }
+    let boss = rigs.orchestrator.as_deref().unwrap_or(&rigs.self_rig);
+    for raised in &report.incidents {
+        if state.reported.contains_key(&raised.fingerprint) {
+            continue;
+        }
+        state
+            .reported
+            .insert(raised.fingerprint.clone(), stamp.clone());
+        state.incidents.push_back(raised.clone());
+        while state.incidents.len() > INCIDENTS_KEPT {
+            state.incidents.pop_front();
+        }
+        eprintln!(
+            "relaunch: incident {}: {}",
+            raised.fingerprint, raised.detail
+        );
+        let sent = Address::parse(&format!("{BOSS_INBOX}@{boss}"))
+            .and_then(|to| {
+                mailroom.compose(
+                    &to,
+                    SENDER,
+                    format!("[relaunch incident] {}", raised.detail),
+                    None,
+                )
+            })
+            .and_then(|envelope| mailroom.send(&envelope));
+        if let Err(error) = sent {
+            eprintln!("relaunch: mailing the boss failed: {error:#}");
+        }
+    }
+    write_state(&path, &state)?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_record::{SessionEvent, SessionSighting};
+    use std::cell::RefCell;
+
+    struct CapturingLauncher {
+        specs: RefCell<Vec<JobSpec>>,
+        fail: bool,
+    }
+
+    impl CapturingLauncher {
+        fn new(fail: bool) -> Self {
+            Self {
+                specs: RefCell::new(Vec::new()),
+                fail,
+            }
+        }
+    }
+
+    impl JobLauncher for CapturingLauncher {
+        fn launch(&self, spec: &JobSpec) -> Result<LaunchOutcome> {
+            self.specs.borrow_mut().push(spec.clone());
+            match self.fail {
+                true => bail!("injected launch failure"),
+                false => Ok(LaunchOutcome::Queued),
+            }
+        }
+    }
+
+    const DEAD_PID: u32 = 11;
+    const LIVE_PID: u32 = 22;
+
+    fn alive(pid: u32) -> bool {
+        pid == LIVE_PID
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        room: Mailroom,
+        cwd: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let room = Mailroom::new(dir.path().join("mail"));
+            room.init("m3").unwrap();
+            let cwd = dir.path().join("work");
+            fs::create_dir_all(&cwd).unwrap();
+            Self { dir, room, cwd }
+        }
+
+        fn context<'a>(&self, launcher: &'a dyn JobLauncher) -> RelaunchContext<'a> {
+            RelaunchContext {
+                store: SessionStore::for_mailroom(&self.room),
+                probe: ClaimerProbe {
+                    claude_sessions_dir: self.dir.path().join("claude").join("sessions"),
+                    waiters_dir: self.room.home().join("waiters"),
+                    process_alive: &alive,
+                },
+                claude_bin: "/test/bin/claude".to_string(),
+                launcher,
+                max_per_tick: MAX_LAUNCHES_PER_TICK,
+            }
+        }
+
+        fn record_session(&self, session_id: &str, name: &str, pid: u32, entrypoint: Option<&str>) {
+            let names = vec![name.to_string()];
+            let cwd = self.cwd.display().to_string();
+            SessionStore::for_mailroom(&self.room)
+                .record(
+                    &SessionSighting {
+                        session_id,
+                        names: &names,
+                        cwd: &cwd,
+                        entrypoint,
+                        pid: Some(pid),
+                        event: SessionEvent::Stop,
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+        }
+
+        /// A self-addressed wake for `name`, already due `due_minutes_ago`.
+        fn wake(&self, name: &str, due_minutes_ago: i64, mode: MailMode) -> Envelope {
+            let to = Address::parse(&format!("{name}@m3")).unwrap();
+            let mut envelope = self
+                .room
+                .compose(
+                    &to,
+                    &format!("{name}@m3"),
+                    "resume the checkpoint".into(),
+                    None,
+                )
+                .unwrap();
+            envelope.deliver_at = Some(
+                (chrono::Utc::now() - chrono::Duration::minutes(due_minutes_ago)).to_rfc3339(),
+            );
+            envelope.mode = mode;
+            self.room.send(&envelope).unwrap();
+            envelope
+        }
+
+        fn boss_mail(&self) -> Vec<Envelope> {
+            self.room.peek(&[BOSS_INBOX.to_string()])
+        }
+    }
+
+    #[test]
+    fn launches_the_exact_rig_run_job_for_a_dead_session() {
+        let fixture = Fixture::new();
+        fixture.record_session("sid-dead", "zed-dead", DEAD_PID, Some("cli"));
+        let wake = fixture.wake("zed-dead", 5, MailMode::Queued);
+        let launcher = CapturingLauncher::new(false);
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        let specs = launcher.specs.borrow();
+        assert_eq!(specs.len(), 1, "{report:?}");
+        let spec = &specs[0];
+        assert_eq!(spec.key.as_deref(), Some("relaunch-sid-dead"));
+        assert_eq!(spec.timeout_secs, Some(30 * 60));
+        assert_eq!(spec.est_secs, Some(10 * 60));
+        assert_eq!(spec.lane, Lane::Shared);
+        assert!(!spec.movable, "the transcript lives on this rig");
+        assert_eq!(spec.cwd.as_deref(), Some(fixture.cwd.to_str().unwrap()));
+        assert_eq!(spec.notify.as_deref(), Some("zed-dead@m3"));
+        assert_eq!(spec.notify_mode, MailMode::Fyi);
+        assert_eq!(
+            spec.argv[..6],
+            [
+                "env",
+                "AGENT_MAIL_HOOK_NO_WAIT=1",
+                "/test/bin/claude",
+                "--resume",
+                "sid-dead",
+                "-p"
+            ]
+        );
+        assert_eq!(spec.argv.len(), 7);
+        assert!(spec.argv[6].contains(&wake.id) && spec.argv[6].contains("resume the checkpoint"));
+        assert_eq!(report.launched.len(), 1);
+        assert_eq!(report.launched[0].mail_id, wake.id);
+        assert!(report.incidents.is_empty());
+        assert_eq!(
+            fixture.room.peek(&["zed-dead".to_string()]).len(),
+            1,
+            "never claimed"
+        );
+    }
+
+    #[test]
+    fn a_live_session_is_never_relaunched() {
+        let fixture = Fixture::new();
+        let launcher = CapturingLauncher::new(false);
+        // Each live-claimer arm on its own: recorded pid, a ~/.claude/sessions
+        // entry, a live waiter lock.
+        fixture.record_session("sid-pid", "zed-pid", LIVE_PID, Some("cli"));
+        fixture.wake("zed-pid", 10, MailMode::Queued);
+        fixture.record_session("sid-file", "zed-file", DEAD_PID, Some("cli"));
+        fixture.wake("zed-file", 10, MailMode::Queued);
+        let sessions = fixture.dir.path().join("claude").join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("5.json"),
+            r#"{"pid":5,"sessionId":"sid-file"}"#,
+        )
+        .unwrap();
+        fixture.record_session("sid-lock", "zed-lock", DEAD_PID, Some("cli"));
+        fixture.wake("zed-lock", 10, MailMode::Queued);
+        let waiters = fixture.room.home().join("waiters");
+        fs::create_dir_all(&waiters).unwrap();
+        fs::write(waiters.join("zed-lock.lock"), format!("token {LIVE_PID}")).unwrap();
+
+        let report = pass(
+            &fixture.room,
+            &fixture.context(&launcher),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert!(launcher.specs.borrow().is_empty(), "{report:?}");
+        assert_eq!(report.skipped_live.len(), 3);
+        assert!(report.incidents.is_empty());
+    }
+
+    #[test]
+    fn grace_fyi_and_peer_mail_are_skipped() {
+        let fixture = Fixture::new();
+        fixture.record_session("sid-dead", "zed-dead", DEAD_PID, Some("cli"));
+        fixture.wake("zed-dead", 1, MailMode::Queued);
+        fixture.wake("zed-dead", 10, MailMode::Fyi);
+        let to = Address::parse("zed-dead@m3").unwrap();
+        let mut peer = fixture
+            .room
+            .compose(&to, "peer@m3", "a reply".into(), None)
+            .unwrap();
+        peer.deliver_at = Some((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+        fixture.room.send(&peer).unwrap();
+        let launcher = CapturingLauncher::new(false);
+        let report = pass(
+            &fixture.room,
+            &fixture.context(&launcher),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert!(launcher.specs.borrow().is_empty(), "{report:?}");
+        assert!(report.incidents.is_empty());
+        // Past the grace the queued wake qualifies.
+        let later = chrono::Utc::now() + chrono::Duration::minutes(2);
+        let report = pass(&fixture.room, &fixture.context(&launcher), later).unwrap();
+        assert_eq!(launcher.specs.borrow().len(), 1, "{report:?}");
+    }
+
+    #[test]
+    fn one_attempt_per_mail_cooldown_per_session_and_cap_per_tick() {
+        let fixture = Fixture::new();
+        let launcher = CapturingLauncher::new(false);
+        fixture.record_session("sid-a", "zed-a", DEAD_PID, Some("cli"));
+        let first = fixture.wake("zed-a", 10, MailMode::Queued);
+        let now = chrono::Utc::now();
+        pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert_eq!(launcher.specs.borrow().len(), 1, "one attempt per mail id");
+
+        let second = fixture.wake("zed-a", 5, MailMode::Queued);
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert_eq!(
+            launcher.specs.borrow().len(),
+            1,
+            "inside the session cooldown"
+        );
+        assert_eq!(report.deferred, vec![second.id.clone()]);
+        let after = now + chrono::Duration::minutes(31);
+        let report = pass(&fixture.room, &fixture.context(&launcher), after).unwrap();
+        assert_eq!(launcher.specs.borrow().len(), 2, "{report:?}");
+        assert_eq!(report.launched[0].mail_id, second.id);
+        assert_ne!(first.id, second.id);
+
+        for (session, name) in [("sid-b", "zed-b"), ("sid-c", "zed-c"), ("sid-d", "zed-d")] {
+            fixture.record_session(session, name, DEAD_PID, Some("cli"));
+            fixture.wake(name, 10, MailMode::Queued);
+        }
+        let report = pass(&fixture.room, &fixture.context(&launcher), after).unwrap();
+        assert_eq!(report.launched.len(), MAX_LAUNCHES_PER_TICK);
+        assert_eq!(report.deferred.len(), 1);
+        assert_eq!(
+            report
+                .incidents
+                .iter()
+                .map(|incident| incident.fingerprint.as_str())
+                .collect::<Vec<_>>(),
+            vec!["relaunch:cap"]
+        );
+        let report = pass(&fixture.room, &fixture.context(&launcher), after).unwrap();
+        assert_eq!(report.launched.len(), 1, "the capped wake goes next tick");
+        assert_eq!(launcher.specs.borrow().len(), 5);
+    }
+
+    #[test]
+    fn missing_record_failed_launch_and_ineligible_sessions_raise_boss_incidents() {
+        let fixture = Fixture::new();
+        let failing = CapturingLauncher::new(true);
+        fixture.wake("zed-ghost", 10, MailMode::Queued);
+        fixture.record_session("sid-fail", "zed-fail", DEAD_PID, Some("cli"));
+        fixture.wake("zed-fail", 10, MailMode::Queued);
+        fixture.record_session("sid-other", "zed-other", DEAD_PID, None);
+        fixture.wake("zed-other", 10, MailMode::Queued);
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&failing), now).unwrap();
+        let mut fingerprints: Vec<&str> = report
+            .incidents
+            .iter()
+            .map(|incident| incident.fingerprint.split(':').nth(1).unwrap_or_default())
+            .collect();
+        fingerprints.sort_unstable();
+        assert_eq!(fingerprints, vec!["failed", "no-record", "not-claude"]);
+        assert_eq!(
+            failing.specs.borrow().len(),
+            1,
+            "only the eligible session launched"
+        );
+        assert_eq!(fixture.boss_mail().len(), 3, "each incident mails the boss");
+
+        // The failed launch is not retried for the same mail, and the
+        // standing incidents are not re-mailed inside the remail window.
+        let report = pass(&fixture.room, &fixture.context(&failing), now).unwrap();
+        assert_eq!(failing.specs.borrow().len(), 1);
+        assert_eq!(
+            report.incidents.len(),
+            2,
+            "no-record and not-claude still stand"
+        );
+        assert_eq!(fixture.boss_mail().len(), 3);
+    }
+}

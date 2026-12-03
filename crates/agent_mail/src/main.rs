@@ -602,6 +602,20 @@ fn run(args: Vec<String>) -> Result<i32> {
                     }
                 }
                 let report = agent_mail::zed_wake::tick(&room, chrono::Utc::now())?;
+                if let Some(relaunch) = &report.relaunch {
+                    for launched in &relaunch.launched {
+                        println!(
+                            "zed-wake: relaunch of dead session {} for wake {}: {:?} (job {})",
+                            launched.session_id,
+                            launched.mail_id,
+                            launched.outcome,
+                            launched.job_id
+                        );
+                    }
+                    for incident in &relaunch.incidents {
+                        println!("zed-wake: relaunch incident: {}", incident.detail);
+                    }
+                }
                 if report.woke {
                     println!(
                         "zed-wake: launched Zed for {}",
