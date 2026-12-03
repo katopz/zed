@@ -10,6 +10,7 @@
 //! `*@rig` mail with a bounded housekeeping contract, not an LLM digest.
 
 use crate::rig::{OWNER_INBOX, RigProbe};
+use crate::session_record::{SessionLiveness, WakeOwner};
 use crate::watch::{Incident, open_item};
 use crate::{MailMode, Mailroom, validate_name};
 use serde::{Deserialize, Serialize};
@@ -305,15 +306,19 @@ pub fn is_system_inbox(name: &str) -> bool {
 /// (reply sinks and misaddressed placeholders), every live agent's
 /// inbox, and self-addressed scheduled wake mail (an inbox's own alarm
 /// clocks — after they fire, "the owner hasn't woken yet" is a normal state
-/// for hours, and draining one destroys the checkpoint it carries).
-/// Scheduled mail ages from `deliver_at` — it was not readable
-/// before then. Newest-oldest first.
+/// for hours, and draining one destroys the checkpoint it carries) — unless
+/// `wake_sessions` shows the session that owns the inbox is dead (issue 096
+/// A(ii) item 7): then nobody will ever read the alarm, and it ages like any
+/// other mail. A live owner or no session record keeps the exclusion (the
+/// relaunch pass reports a missing record). Scheduled mail ages from
+/// `deliver_at` — it was not readable before then. Newest-oldest first.
 pub fn stale_mail(
     mailroom: &Mailroom,
     now: chrono::DateTime<chrono::Utc>,
     grace: Duration,
     live_names: &BTreeSet<String>,
     exclude_inboxes: &BTreeSet<String>,
+    wake_sessions: Option<&SessionLiveness<'_>>,
 ) -> Vec<StaleMail> {
     let local_user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
@@ -329,12 +334,20 @@ pub fn stale_mail(
             continue;
         }
         let envelopes = mailroom.peek(std::slice::from_ref(&name));
+        let owner_dead = std::cell::OnceCell::new();
         let oldest = envelopes
             .iter()
             // A self-addressed scheduled mail is the inbox owner's own alarm
             // clock, not incoming correspondence: never age it into an
-            // incident, no matter how long ago it fired.
-            .filter(|envelope| !(envelope.from == envelope.to && envelope.deliver_at.is_some()))
+            // incident while its owner can still wake to it.
+            .filter(|envelope| {
+                !(envelope.from == envelope.to && envelope.deliver_at.is_some())
+                    || *owner_dead.get_or_init(|| {
+                        wake_sessions.is_some_and(|sessions| {
+                            matches!(sessions.wake_owner(&name, now), WakeOwner::Dead(_))
+                        })
+                    })
+            })
             // fyi mail is sent with "no reply expected; read at the next
             // natural turn boundary" — a sleeping lane is normal for hours,
             // so it gets a longer grace than actionable mail.
@@ -909,7 +922,7 @@ mod tests {
             .boss_exclude_inboxes
             .into_iter()
             .collect();
-        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude);
+        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude, None);
         assert_eq!(
             mail,
             vec![StaleMail {
@@ -926,7 +939,7 @@ mod tests {
         age_mail(&room, "orchestrator", 90);
         send_mail(&room, "boss", "work order for the boss");
         age_mail(&room, "boss", 90);
-        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude);
+        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude, None);
         assert!(mail.iter().all(|mail| mail.inbox != "orchestrator"));
         assert!(
             mail.iter().any(|mail| mail.inbox == "boss"),
@@ -961,7 +974,7 @@ mod tests {
             envelope["deliver_at"] = serde_json::Value::String(fired.clone());
             fs::write(file.path(), serde_json::to_vec(&envelope).unwrap()).unwrap();
         }
-        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude);
+        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude, None);
         assert!(
             mail.iter().any(|mail| mail.inbox == "zed-sched"),
             "peer-addressed fired scheduled mail past grace is stale"
@@ -985,7 +998,7 @@ mod tests {
             envelope["mode"] = serde_json::Value::String("fyi".into());
             fs::write(file.path(), serde_json::to_vec(&envelope).unwrap()).unwrap();
         }
-        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude);
+        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude, None);
         assert!(
             mail.iter().all(|mail| mail.inbox != "zed-fyi-lane"),
             "fyi 2h past delivery is still inside its boundary grace"
@@ -997,7 +1010,7 @@ mod tests {
             envelope["sent_at"] = serde_json::Value::String(fyi_old.clone());
             fs::write(file.path(), serde_json::to_vec(&envelope).unwrap()).unwrap();
         }
-        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude);
+        let mail = stale_mail(&room, now, MAIL_GRACE, &live, &exclude, None);
         assert!(
             mail.iter().any(|mail| mail.inbox == "zed-fyi-lane"),
             "fyi 4h past delivery (boundary never came) is stale"
@@ -1012,6 +1025,81 @@ mod tests {
         };
         assert_eq!(incident(true).unwrap().min_ticks, BOSS_MAIL_TICKS);
         assert!(incident(false).is_none());
+    }
+
+    /// Plants a fired self-addressed wake in `name`'s inbox, due `hours` ago.
+    fn plant_fired_self_wake(room: &Mailroom, name: &str, hours: i64) {
+        send_mail(room, name, "WAKE — resume the checkpoint");
+        let fired = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+        let new = room.home().join("inbox").join(name).join("new");
+        for file in fs::read_dir(&new).unwrap().flatten() {
+            let mut envelope: serde_json::Value =
+                serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+            envelope["from"] = serde_json::Value::String(format!("{name}@amo"));
+            envelope["to"] = serde_json::Value::String(format!("{name}@amo"));
+            envelope["deliver_at"] = serde_json::Value::String(fired.clone());
+            fs::write(file.path(), serde_json::to_vec(&envelope).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_mail_ages_self_wakes_only_when_their_session_is_dead() {
+        use crate::session_record::{
+            ClaimerProbe, SessionEvent, SessionLiveness, SessionSighting, SessionStore,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(&dir.path().join("mail"));
+        let now = chrono::Utc::now();
+        let store = SessionStore::for_mailroom(&room);
+        for (session_id, name, pid) in [("sid-dead", "zed-dead", 11), ("sid-live", "zed-live", 22)]
+        {
+            let names = vec![name.to_string()];
+            store
+                .record(
+                    &SessionSighting {
+                        session_id,
+                        names: &names,
+                        cwd: "/work",
+                        entrypoint: Some("cli"),
+                        pid: Some(pid),
+                        event: SessionEvent::Stop,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        plant_fired_self_wake(&room, "zed-dead", 3);
+        plant_fired_self_wake(&room, "zed-live", 3);
+        plant_fired_self_wake(&room, "zed-norecord", 3);
+        let alive = |pid: u32| pid == 22;
+        let sessions = SessionLiveness {
+            store,
+            probe: ClaimerProbe {
+                claude_sessions_dir: dir.path().join("claude-sessions"),
+                waiters_dir: room.home().join("waiters"),
+                process_alive: &alive,
+            },
+        };
+        let live = BTreeSet::new();
+        let exclude = BTreeSet::new();
+        let inboxes =
+            |mail: Vec<StaleMail>| mail.into_iter().map(|mail| mail.inbox).collect::<Vec<_>>();
+        assert_eq!(
+            inboxes(stale_mail(
+                &room,
+                now,
+                MAIL_GRACE,
+                &live,
+                &exclude,
+                Some(&sessions)
+            )),
+            vec!["zed-dead".to_string()],
+            "a dead session's alarm ages; live and record-less alarms stay excluded"
+        );
+        assert!(
+            inboxes(stale_mail(&room, now, MAIL_GRACE, &live, &exclude, None)).is_empty(),
+            "without liveness every self-wake stays an alarm clock"
+        );
     }
 
     #[test]

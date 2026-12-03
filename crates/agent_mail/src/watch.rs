@@ -896,12 +896,16 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             .flat_map(|probe| probe.agents.iter().map(|agent| agent.name.clone()))
             .chain(live.iter().map(|agent| agent.name.clone()))
             .collect();
+        let wake_sessions = crate::session_record::SessionLiveness::from_env(mailroom)
+            .map_err(|error| eprintln!("[watch] session liveness unavailable: {error:#}"))
+            .ok();
         let mail = crate::boss::stale_mail(
             mailroom,
             chrono::Utc::now(),
             crate::boss::MAIL_GRACE,
             &live_names,
             &exclude_inboxes,
+            wake_sessions.as_ref(),
         );
         let online: Vec<(&str, &RigProbe)> = results
             .iter()
@@ -2427,8 +2431,14 @@ mod tests {
             .collect();
         let live = BTreeSet::from(["zed-lane".to_string()]);
         let scan_at = chrono::Utc::now() + chrono::Duration::hours(2);
-        let stale =
-            crate::boss::stale_mail(&room, scan_at, crate::boss::MAIL_GRACE, &live, &exclude);
+        let stale = crate::boss::stale_mail(
+            &room,
+            scan_at,
+            crate::boss::MAIL_GRACE,
+            &live,
+            &exclude,
+            None,
+        );
         assert!(
             stale.iter().any(|mail| mail.inbox == "boss"),
             "the work order ages into a drain incident"
@@ -2476,8 +2486,14 @@ mod tests {
 
         // Converged: the consumed boss inbox and the sink-bound reply must
         // not produce another unread-mail incident.
-        let stale =
-            crate::boss::stale_mail(&room, scan_at, crate::boss::MAIL_GRACE, &live, &exclude);
+        let stale = crate::boss::stale_mail(
+            &room,
+            scan_at,
+            crate::boss::MAIL_GRACE,
+            &live,
+            &exclude,
+            None,
+        );
         assert!(
             stale.iter().all(|mail| mail.inbox != "boss"),
             "consumed mail must not re-fire the drain"
