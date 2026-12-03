@@ -63,6 +63,13 @@ USAGE:
                                    forces exclusive, refuses the producing rig, reads the
                                    result file it names, and posts a ratio-to-baseline row
                                    to the orchestrator's verify ledger (issue 055)
+                                   --worktree repo@sha: cwd is the worktree ROOT (the repo
+                                   tree itself) — do not `cd <repo>`; `--cwd DIR` joins inside
+                                   it; CARGO_TARGET_DIR is preset to <worktree>.target (an
+                                   in-script export overrides). The worktree sits beside the
+                                   source repo so `../<sibling>` path deps resolve to the real
+                                   sibling checkouts; single-repo scope — only the named repo
+                                   is worktree-added (issues 087/093)
   agent-mail rig cancel <RIG> <ID> | rig log <RIG> <ID> [LINES]
   agent-mail rig set <RIG> <ID> [--est 30m] [--urgent|--deurgent]
                                    re-tier a queued job in place: new order without a

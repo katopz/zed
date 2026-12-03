@@ -150,8 +150,16 @@ pub struct JobSpec {
     pub notify_mode: MailMode,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// `repo@sha`: run in a fresh worktree of `~/git/<repo>` at `sha`, with its
-    /// own target dir, so the job never builds a sibling agent's dirty tree.
+    /// `repo@sha`: run in a fresh worktree of `~/git/<repo>` at `sha`, placed
+    /// BESIDE the source repo (`<repo parent>/<repo>-job-<id8>`) so `../<sibling>`
+    /// relative path deps resolve to the real sibling checkouts (issue 087),
+    /// with its own target dir, so the job never builds a sibling agent's dirty
+    /// tree. The job's cwd is the worktree ROOT — the repo tree itself: do not
+    /// `cd <repo>` in the script; pass `--cwd DIR` (joined INSIDE the worktree)
+    /// to reach a subdirectory. `CARGO_TARGET_DIR` is pre-set to
+    /// `<worktree>.target` (an in-script export overrides it). Single-repo
+    /// scope: only the named repo is worktree-added, so `cd <repo>` never
+    /// resolves and sibling trees are the live checkouts (issue 093).
     #[serde(default)]
     pub worktree: Option<String>,
     /// Set on verifier-lane runs (issue 055): a re-measurement of another
@@ -250,9 +258,25 @@ pub struct JobRecord {
 }
 
 /// A job's private checkout and the repo it belongs to.
+#[derive(Debug)]
 struct Worktree {
     repo: PathBuf,
     path: PathBuf,
+}
+
+impl Worktree {
+    // An explicit suffix, not `Path::with_extension`: repo names may carry
+    // dots (`validate_name` allows them) and with_extension would rewrite
+    // everything after the last one instead of appending.
+    fn target_dir(&self) -> PathBuf {
+        let mut path = self.path.clone();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        path.set_file_name(format!("{name}.target"));
+        path
+    }
 }
 
 /// One line of `rig status` for a managed job. `text` is the preformatted
@@ -1260,6 +1284,26 @@ impl Mailroom {
                     None => "unchanged".to_string(),
                 }
             );
+            // Issue 093: the run context is the log's first line because a
+            // contract violation (`cd <repo>` inside a worktree whose root IS
+            // the repo tree) died opaquely — the log named neither the cwd nor
+            // the worktree, and the worktree is gone by the time anyone reads.
+            let _ = writeln!(log, "# cwd: {}", effective_cwd(cwd.as_deref()));
+            if let Some(worktree) = &worktree {
+                let _ = writeln!(
+                    log,
+                    "# worktree: {} (repo {} @ {})",
+                    worktree.path.display(),
+                    worktree.repo.display(),
+                    record
+                        .spec
+                        .worktree
+                        .as_deref()
+                        .and_then(|target| target.split_once('@'))
+                        .map(|(_, sha)| sha)
+                        .unwrap_or_default(),
+                );
+            }
         }
         command
             .stdin(Stdio::null())
@@ -1269,7 +1313,7 @@ impl Mailroom {
             command.current_dir(cwd);
         }
         if let Some(worktree) = &worktree {
-            command.env("CARGO_TARGET_DIR", worktree.path.with_extension("target"));
+            command.env("CARGO_TARGET_DIR", worktree.target_dir());
         }
         #[cfg(unix)]
         {
@@ -1798,6 +1842,35 @@ impl Mailroom {
         let Some(target) = &spec.worktree else {
             return Ok((spec.cwd.clone().map(PathBuf::from), None));
         };
+        let (repo, _sha) = target
+            .split_once('@')
+            .context("--worktree needs repo@sha")?;
+        validate_name(repo)?;
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .context("no home directory")?;
+        self.prepare_worktree_under(
+            spec,
+            &[
+                PathBuf::from(&home).join("git"),
+                PathBuf::from("E:/git"),
+            ],
+        )
+    }
+
+    // The roots parameter exists for tests: real lookup reads $HOME, and
+    // process-global env mutation under a parallel harness is not allowed.
+    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+    #[allow(clippy::disallowed_methods)]
+    fn prepare_worktree_under(
+        &self,
+        spec: &JobSpec,
+        roots: &[PathBuf],
+    ) -> Result<(Option<PathBuf>, Option<Worktree>)> {
+        let target = spec
+            .worktree
+            .as_deref()
+            .context("--worktree needs repo@sha")?;
         let (repo, sha) = target
             .split_once('@')
             .context("--worktree needs repo@sha")?;
@@ -1808,18 +1881,32 @@ impl Mailroom {
                     || matches!(byte, b'-' | b'_' | b'.' | b'/')),
             "invalid revision {sha:?}"
         );
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .context("no home directory")?;
-        let repo_path = [
-            PathBuf::from(&home).join("git").join(repo),
-            PathBuf::from("E:/git").join(repo),
-        ]
-        .into_iter()
-        .find(|path| path.join(".git").exists())
-        .with_context(|| format!("repo {repo} not found under ~/git"))?;
-        let worktree = std::env::temp_dir().join("agent-mail-jobs").join(&spec.id);
-        fs::create_dir_all(worktree.parent().context("temp dir")?)?;
+        let repo_path = roots
+            .iter()
+            .map(|root| root.join(repo))
+            .find(|path| path.join(".git").exists())
+            .with_context(|| format!("repo {repo} not found under the git roots"))?;
+        // Issue 087: fleet repos resolve siblings by relative path
+        // (`../seal-std`, `../../riir-shader`), which resolve against the
+        // worktree's location — under the temp dir there are no siblings.
+        // Beside the source repo, `../<sibling>` reaches the real checkouts.
+        let id8: String = spec.id.chars().take(8).collect();
+        let worktree = repo_path
+            .parent()
+            .context("repo parent")?
+            .join(format!(
+                "{}-job-{}",
+                repo_path
+                    .file_name()
+                    .context("repo name")?
+                    .to_string_lossy(),
+                id8
+            ));
+        anyhow::ensure!(
+            !worktree.exists(),
+            "worktree path {} already exists; remove it (or a crashed job's debris) and retry",
+            worktree.display()
+        );
         // The 2026-11-15 bmo lesson: a job queued at a just-pushed sha fails
         // `git worktree add` when this clone has not fetched since the push.
         // Fetch (shallow-quiet, best-effort) before the add; a repo whose
@@ -1879,7 +1966,7 @@ impl Mailroom {
             .status()
             .ok();
         fs::remove_dir_all(&worktree.path).ok();
-        fs::remove_dir_all(worktree.path.with_extension("target")).ok();
+        fs::remove_dir_all(worktree.target_dir()).ok();
         crate::command("git")
             .arg("-C")
             .arg(&worktree.repo)
@@ -2637,6 +2724,18 @@ fn raise_nofile() -> Option<(u64, u64)> {
     None
 }
 
+/// What to print in the job log's `# cwd:` line (issue 093): the job's own
+/// cwd when set, otherwise the executor's — the directory a bare relative
+/// path in the script would resolve against.
+fn effective_cwd(job_cwd: Option<&std::path::Path>) -> String {
+    match job_cwd {
+        Some(cwd) => cwd.display().to_string(),
+        None => std::env::current_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|_| "(unknown)".to_string()),
+    }
+}
+
 /// Whether a first argv element only means something to a shell: whitespace
 /// (sprint!058's pre-split compound) or an unexpanded `$VAR` / leading `~`.
 /// A direct spawn passes those bytes literally and ENOENTs (2026-12-01:
@@ -3301,6 +3400,118 @@ mod tests {
             room.job_log(&spec.id, 5)
                 .unwrap()
                 .contains("hello-from-job")
+        );
+        // Issue 093: every job log discloses where the child ran, before any
+        // script output — a contract violation reads in seconds, not source.
+        let log = room.job_log(&spec.id, 5).unwrap();
+        assert!(log.contains("# cwd: "), "log missing the cwd line: {log}");
+        assert!(
+            !log.contains("# worktree:"),
+            "plain job must not claim a worktree: {log}"
+        );
+    }
+
+    // ── Issue 087: the job worktree lives beside its repo ───────
+
+    fn git(repo: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@test")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@test")
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn worktree_repo_fixture(root: &std::path::Path) -> (String, std::path::PathBuf) {
+        let app = root.join("app");
+        let lib = root.join("lib");
+        fs::create_dir_all(app.join(".git")).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+        git(&app, &["init", "--quiet"]);
+        fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        git(&app, &["add", "."]);
+        git(&app, &["commit", "--quiet", "-m", "init"]);
+        let sha = git(&app, &["rev-parse", "HEAD"]);
+        (sha, lib)
+    }
+
+    #[test]
+    fn a_job_worktree_lands_beside_its_repo_so_sibling_path_deps_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        fs::create_dir_all(&git_root).unwrap();
+        let (sha, lib) = worktree_repo_fixture(&git_root);
+        let mut spec = job("01wtr000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{sha}"));
+
+        let (cwd, worktree) = room.prepare_worktree_under(&spec, &[git_root.clone()]).unwrap();
+        let worktree = worktree.expect("worktree prepared");
+        assert_eq!(worktree.path.parent().unwrap(), git_root);
+        assert_eq!(
+            worktree.path.file_name().unwrap().to_string_lossy(),
+            format!("app-job-{}", spec.id.chars().take(8).collect::<String>())
+        );
+        // The sibling-safe property: `../lib` FROM the worktree resolves to
+        // the real checkout — the two-repo shape the %TEMP% placement broke.
+        assert_eq!(
+            std::fs::canonicalize(worktree.path.join("../lib")).unwrap(),
+            std::fs::canonicalize(&lib).unwrap()
+        );
+        assert_eq!(cwd.as_deref(), Some(worktree.path.as_path()));
+        // The dot-safety of the target dir: appended, not extension-rewritten.
+        assert_eq!(
+            worktree.target_dir(),
+            git_root.join(format!(
+                "app-job-{}.target",
+                spec.id.chars().take(8).collect::<String>()
+            ))
+        );
+        // Cleanup contract: the worktree and its target dir are gone.
+        room.cleanup_worktree(Some(&worktree));
+        assert!(!worktree.path.exists());
+        assert!(!worktree.target_dir().exists());
+    }
+
+    #[test]
+    fn a_worktree_path_clash_refuses_instead_of_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        fs::create_dir_all(&git_root).unwrap();
+        let (sha, _lib) = worktree_repo_fixture(&git_root);
+        let mut spec = job("01clh000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{sha}"));
+        // Debris from a crashed run occupies the spot this job would take.
+        fs::create_dir_all(git_root.join("app-job-01clh000")).unwrap();
+        let error = room
+            .prepare_worktree_under(&spec, &[git_root.clone()])
+            .expect_err("a clash must refuse");
+        assert!(
+            error.to_string().contains("already exists"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn worktree_target_dir_survives_dotted_repo_names() {
+        let worktree = Worktree {
+            repo: PathBuf::from("/roots/weird.dot").join("app.pkg"),
+            path: PathBuf::from("/roots/weird.dot").join("app.pkg-job-01ab"),
+        };
+        assert_eq!(
+            worktree.target_dir(),
+            PathBuf::from("/roots/weird.dot").join("app.pkg-job-01ab.target")
         );
     }
 
