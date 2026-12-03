@@ -1,6 +1,7 @@
 # Issue 096 — external-ACP wake follow-ups (from 094 row C) + `jobs.rs` size debt
 
-**Status:** OPEN — filed 2026-12-03 by zed-81@amo when 094/095 closed (`4856050ccd`, `736f86f58f`). Unclaimed.
+**Status:** OPEN — filed 2026-12-03 by zed-81@amo when 094/095 closed (`4856050ccd`, `736f86f58f`). CLAIMED — B (jobs.rs split) in a detached worktree so the queued rebuild's checkout stays clean; A(ii) design verdict next.
+**Claimed:** zed-81@amo, 1796352000, expires 2026-12-04T12:00:00+00:00 — rows B + A(ii) verdict; A(i) stays for a real-app lane.
 
 ## A. 094 row C follow-ups (Route B decided — hooks own live external wakes)
 
