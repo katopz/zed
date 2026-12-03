@@ -29,6 +29,9 @@
 #   script/zed-hotswap-mac.sh --execute          # do the hot swap
 #   script/zed-hotswap-mac.sh --verdict-only     # re-print the latest verdict
 #     --force              proceed even with generating threads
+#     --wait-quiet MINS    queued use: poll until no thread is generating
+#                          (bounded by MINS), THEN census/quit — a detached
+#                          run starts while its submitter is mid-turn
 #     --probe-wait <secs>  reply wait per wave (default 120)
 #     --priority <names>   comma list pinged first (default boss,orchestrator)
 #     --app <name>         app to restart (default "Zed Dev")
@@ -36,7 +39,7 @@
 set -euo pipefail
 
 APP_NAME="Zed Dev"
-EXECUTE=0 FORCE=0 VERDICT_ONLY=0 PROBE_WAIT=120
+EXECUTE=0 FORCE=0 VERDICT_ONLY=0 PROBE_WAIT=120 WAIT_QUIET=0
 PRIORITY="${AGENT_MAIL_HOTSWAP_PRIORITY:-boss,orchestrator}"
 RIG="${AGENT_MAIL_RIG:-amo}"
 while [[ $# -gt 0 ]]; do
@@ -44,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --execute) EXECUTE=1; shift ;;
     --force) FORCE=1; shift ;;
     --verdict-only) VERDICT_ONLY=1; shift ;;
+    --wait-quiet) WAIT_QUIET="$2"; shift 2 ;;
     --probe-wait) PROBE_WAIT="$2"; shift 2 ;;
     --priority) PRIORITY="$2"; shift 2 ;;
     --app) APP_NAME="$2"; shift 2 ;;
@@ -51,6 +55,41 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+# Wait for the box to go quiet before ANY census work: a queued/detached run
+# starts while its submitter is still mid-turn, so the generating-thread
+# refusal would refuse every immediate attempt (issue 065 acceptance).
+# Polls the same live registry the census reads; SIGTERM-safe via default
+# traps (a killed waiter never proceeds to the quit). Never --force past it.
+quiet_poll() {
+  python3 - "$MAIL_HOME" <<'PYEOF'
+import glob, json, os, sys
+home = sys.argv[1]
+gen = 0
+for f in glob.glob(os.path.join(home, "live", "*.json")):
+    try:
+        d = json.load(open(f))
+    except Exception:
+        continue
+    name = d.get("name", "")
+    if not name or name.startswith("_"):
+        continue
+    if d.get("status") == "generating":
+        gen += 1
+print(gen)
+PYEOF
+}
+if [[ "$EXECUTE" == 1 && "$WAIT_QUIET" -gt 0 ]]; then
+  deadline=$(( $(date +%s) + WAIT_QUIET * 60 ))
+  while [[ "$(quiet_poll)" -gt 0 ]]; do
+    if [[ "$(date +%s)" -ge "$deadline" ]]; then
+      echo "REFUSING: still generating after --wait-quiet $WAIT_QUIET min." >&2
+      exit 1
+    fi
+    sleep 20
+  done
+  echo "quiet after waiting ($(( WAIT_QUIET * 60 - deadline + $(date +%s) ))s) — proceeding."
+fi
 
 APP_DIR="/Applications/${APP_NAME}.app"
 APP_ESC="${APP_NAME//./\\.}"
