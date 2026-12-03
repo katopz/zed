@@ -1,5 +1,5 @@
 # 063 — amo Zed: mail-spawned `[M]` threads (plan 053) never fire — running binary predates the plan-053 build; restart required
-Status: open (2026-11-13) — verdict AGREE round 1 (`<session f6591d04>`); owner-timed restart (kills 14 live fleet threads, so not fired autonomously mid-work); unclaimed until a quiet window
+Status: open (2026-11-13) — verdict AGREE round 1 (`<session f6591d04>`); owner-timed restart; the restart is QUEUED: this lane verified 2026-12-03 that the running amo binary is still the stale inode (pid 30097 maps inode 159205415 from the `.prev-dae531f79f` backup while `/Applications/Zed Dev.app` is `cedc1dbfd4` — the Dec-2 swap completed but the process never restarted), and queued the 065 hot-swap `--execute --wait-quiet` (detached, refuses while any thread generates). On resume: confirm the probe mail claim (`task-probe`), then remove this file per its own instruction.
 
 **Question that found this:** can others mail `boss@amo` and have the boss spawn a new thread prompted with the task itself? Answer: the machinery exists (plan 053) and is enabled, but amo's running Zed cannot execute it.
 

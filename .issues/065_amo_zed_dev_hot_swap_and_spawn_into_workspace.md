@@ -1,6 +1,6 @@
 # 065 — amo: one-command zed dev hot-swap (census → rebuild → snapshot → kill → swap → relaunch → resume native+claude+boss) + spawn threads into a chosen workspace
 
-Status: open (2026-11-14) — owner-directed ("currently we do this manually, i think we can automated this"); routed `boss@amo`; unclaimed; executing lanes fresh-context only (never a near-limit lane)
+Status: open (2026-11-14) — lanes 1+2+3 LANDED (fab21a0613, 780f89f248 + the settings_ui ripple); the first `--execute` run is QUEUED 2026-12-03 as the detached `agent-mail rig run amo --shared --est 30m --timeout 1h -- script/zed-hotswap-mac.sh --execute --wait-quiet 90` (the new --wait-quiet polls until no thread generates — measured: the 2026-12-02 04:45 run refused on 5 live generators, which is why the restart never happened). After it: the acceptance round-trip below on the resumed session, then remove this file.
 **Lease closed:** zed-amo-i065-hotswap, 1796156514, was expires 2026-12-03T20:21:54+00:00 — lane 1 (the hot-swap tooling) LANDED same session. Session: zed-amo-i065-hotswap@amo.
 **Lease closed:** zed-amo-i065-lanes23@amo, 1796158312, was expires 2026-12-03T20:51:52+00:00 — lanes 2+3 LANDED same session (780f89f248); what remains is the first --execute run + the acceptance round-trip, both quiet-window fresh-context lanes (below). Session: zed-amo-i065-lanes23@amo.
 
