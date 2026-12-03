@@ -1210,6 +1210,7 @@ fn sync_job_spec(rigs: &crate::Rigs, rig_name: &str) -> crate::jobs::JobSpec {
         notify_mode: crate::MailMode::Queued,
         timeout_secs: Some(15 * 60),
         worktree: None,
+        mirror: None,
         verify: None,
         result_path: None,
         est_secs: Some(120),

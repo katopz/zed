@@ -41,7 +41,8 @@ USAGE:
                                    work — the benchmark-cleanliness signal)
   agent-mail rig run <RIG|auto> [--shared|--exclusive] [--key K] [--title T] [--cores N]
                 [--mem GB] [--gpu-mem GB] [--needs cuda,metal] [--timeout 2h]
-                [--est 30m] [--urgent] [--worktree repo@sha] [--cwd DIR]
+                [--est 30m] [--urgent] [--worktree repo@sha] [--mirror lib@sha2,...]
+                [--allow-big-mirror] [--cwd DIR]
                 [--notify name@rig] [--notify-mode M] [--verify-manifest FILE]
                 [--movable|--pin] [--tenant NAME] -- <command>
                                    queue a job: shared jobs run when resources fit, an
@@ -70,6 +71,23 @@ USAGE:
                                    source repo so `../<sibling>` path deps resolve to the real
                                    sibling checkouts; single-repo scope — only the named repo
                                    is worktree-added (issues 087/093)
+                                   --mirror lib@sha2,render@sha3 (issue 095; needs --worktree): pin
+                                   the siblings too. The primary AND each sibling are worktree-
+                                   added under ONE per-job root as <root>/<repo>, so `../lib`
+                                   resolves to the MIRRORED lib, never a live checkout. This
+                                   changes the cwd: it is the ROOT — `cd <repo>` from it works
+                                   (the shape gate scripts know); `--cwd DIR` joins under the
+                                   root. CARGO_TARGET_DIR is the primary's <worktree>.target;
+                                   each worktree has its own, listed space-separated as
+                                   repo=<dir> in AGENT_MAIL_MIRROR_TARGETS (root in
+                                   AGENT_MAIL_MIRROR_ROOT). Every repo@sha is probed on the
+                                   target at submit — one bounded probe — and an unresolvable
+                                   one refuses naming it. A path dep in the primary's Cargo.toml
+                                   that leaves the mirror, or names an undeclared sibling, fails
+                                   the job at start. The mirror set joins the --key identity.
+                                   Refused: duplicate siblings, the primary listed as a sibling,
+                                   more than 8 siblings without --allow-big-mirror (each is a
+                                   checkout-sized clone — mind the disk, and say so in --est).
                                    --tenant NAME (issue 088): who the job runs for. Unset = your
                                    own first-party traffic (no quota, no fairness rank, no join
                                    restriction). A tenant job is accounted per rig against that
@@ -678,6 +696,8 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     };
     let (mut key, mut title, mut cwd, mut notify, mut timeout, mut worktree) =
         (None, None, None, None, None, None);
+    // Issue 095: `--mirror lib@sha2,...` pins the primary's siblings too.
+    let (mut mirror, mut allow_big_mirror) = (None, false);
     let mut notify_mode = agent_mail::MailMode::Queued;
     let mut argv = Vec::new();
     let mut payload_declared = Vec::new();
@@ -704,6 +724,8 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                 notify_mode = agent_mail::MailMode::parse(&value("--notify-mode")?)?;
             }
             "--worktree" => worktree = Some(value("--worktree")?),
+            "--mirror" => mirror = Some(value("--mirror")?),
+            "--allow-big-mirror" => allow_big_mirror = true,
             "--timeout" => {
                 timeout = Some(agent_mail::jobs::parse_duration(&value("--timeout")?)?.as_secs())
             }
@@ -778,6 +800,20 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         !argv.is_empty(),
         "no command: pass the command after `--`, or use --verify-manifest"
     );
+    // Issue 095: the mirror refusals fire here, before any rig is probed —
+    // a malformed list, a duplicate, the primary as its own sibling, a mirror
+    // without a worktree, and the sibling cap (unless --allow-big-mirror).
+    if let Some(mirror) = &mirror {
+        agent_mail::mirror::validate(worktree.as_deref(), mirror, allow_big_mirror)?;
+    }
+    // Issue 093: a plain worktree job's cwd is the worktree ROOT, so a
+    // relative `cd <repo>` in its command is an instant, opaque death on the
+    // rig. Refused here, where the fix is one flag away.
+    if let Some(refusal) =
+        agent_mail::jobs::dead_relative_cd_refusal(&argv, worktree.as_deref(), mirror.as_deref())
+    {
+        bail!("refusing to queue: {refusal}");
+    }
     // sprint!058: a first argv element holding whitespace can never start a
     // process - the rig's executor spawns `argv` directly, so a shell
     // compound the terminal pre-split (`ARMS="p1 p2" bash x.sh` arriving
@@ -847,6 +883,18 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         .filter(|cap| !rig.caps.iter().any(|own| own == cap))
         .collect();
     anyhow::ensure!(missing.is_empty(), "rig {rig_name} lacks {missing:?}");
+    // Issue 095: a mirrored job is only queued where EVERY repo it names
+    // resolves at its sha — one bounded probe for the whole list, so an
+    // unresolvable sibling refuses at submit, naming it, instead of failing
+    // on the rig after the key was claimed.
+    if let Some(mirror) = &mirror {
+        room.ensure_worktree_resolvable(
+            &rig_name,
+            worktree.as_deref().context("--mirror needs --worktree")?,
+            Some(mirror),
+        )
+        .context("not queued")?;
+    }
     let title = title.unwrap_or_else(|| argv.join(" ").chars().take(80).collect());
     ensure_urgent_title(urgent, &title)?;
     let movable = movable.unwrap_or_else(|| {
@@ -872,6 +920,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         notify_mode,
         timeout_secs: timeout,
         worktree,
+        mirror,
         verify: verify.clone(),
         result_path,
         est_secs,
@@ -893,8 +942,11 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         );
     }
     if let Some(key) = &key {
+        // The mirror set joins the key's identity (issue 095): two jobs that
+        // differ only in a sibling sha are two runs.
+        let referee_key = spec.referee_key().context("--key without a key")?;
         let claim = KeyClaim {
-            key: key.clone(),
+            key: referee_key,
             rig: rig_name.clone(),
             id: spec.id.clone(),
             notify: notify.clone(),
@@ -943,8 +995,8 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         }
     };
     if let Err(error) = queued {
-        if let Some(key) = &key {
-            room.release_key_after_failed_enqueue(key);
+        if let Some(key) = spec.referee_key() {
+            room.release_key_after_failed_enqueue(&key);
         }
         return Err(error.context(format!("could not queue on {rig_name}")));
     }
@@ -1231,6 +1283,272 @@ mod tests {
 
     fn dir_has_inbox(room: &Mailroom, name: &str) -> bool {
         room.home().join("inbox").join(name).exists()
+    }
+
+    /// Issue 095: a mirrored submit's refusals fire in `rig run`, before any
+    /// rig is probed, and a refused submit never queues.
+    #[test]
+    fn mirror_submit_refusals_fire_before_anything_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        let run = |args: &[&str]| rig_run(&room, args.iter().map(|arg| arg.to_string()).collect());
+        // `--mirror` without `--worktree`.
+        let error =
+            run(&["bmo", "--mirror", "lib@b", "--", "true"]).expect_err("mirror without worktree");
+        assert!(
+            format!("{error:#}").contains("--mirror needs --worktree"),
+            "{error:#}"
+        );
+        // Duplicate siblings.
+        let error = run(&[
+            "bmo",
+            "--worktree",
+            "app@a",
+            "--mirror",
+            "lib@b,lib@c",
+            "--",
+            "true",
+        ])
+        .expect_err("duplicate siblings");
+        assert!(
+            format!("{error:#}").contains("duplicate mirror sibling lib"),
+            "{error:#}"
+        );
+        // The primary listed as its own sibling.
+        let error = run(&[
+            "bmo",
+            "--worktree",
+            "app@a",
+            "--mirror",
+            "lib@b,app@a",
+            "--",
+            "true",
+        ])
+        .expect_err("primary in the list");
+        assert!(
+            format!("{error:#}").contains("is the primary repo"),
+            "{error:#}"
+        );
+        // A malformed sibling (an unquoted shell metachar would once have been
+        // interpolated straight into the probe's command string).
+        let error = run(&[
+            "bmo",
+            "--worktree",
+            "app@a",
+            "--mirror",
+            "lib@b;id",
+            "--",
+            "true",
+        ])
+        .expect_err("malformed revision");
+        assert!(
+            format!("{error:#}").contains("invalid revision"),
+            "{error:#}"
+        );
+        // A missing value is a usage error, not an empty mirror.
+        assert!(run(&["bmo", "--worktree", "app@a", "--mirror", "--", "true"]).is_err());
+        // Nothing reached the queue on any refusal.
+        let queue = room.home().join("jobs/queue");
+        assert!(
+            !queue.exists() || std::fs::read_dir(&queue).unwrap().next().is_none(),
+            "a refused submit never queues"
+        );
+    }
+
+    #[test]
+    fn the_sibling_cap_arms_at_submit_unless_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        let run = |args: &[&str]| rig_run(&room, args.iter().map(|arg| arg.to_string()).collect());
+        let nine: Vec<String> = (0..9).map(|index| format!("s{index}@sha")).collect();
+        let nine = nine.join(",");
+        let mut over = vec!["no-such-rig", "--worktree", "app@a", "--mirror", &nine];
+        over.extend(["--", "true"]);
+        let error = run(&over).expect_err("nine siblings without the override");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("9 siblings; the cap is 8") && message.contains("--allow-big-mirror"),
+            "{message}"
+        );
+        // With the override the cap is behind us: the submit proceeds to the
+        // rig lookup and fails THERE, exactly like a flag-less unknown-rig run.
+        let mut allowed = vec![
+            "no-such-rig",
+            "--worktree",
+            "app@a",
+            "--mirror",
+            &nine,
+            "--allow-big-mirror",
+        ];
+        allowed.extend(["--", "true"]);
+        let error = run(&allowed).expect_err("unknown rig");
+        assert!(format!("{error:#}").contains("unknown rig"), "{error:#}");
+    }
+
+    /// A mirrored submit is probed on the target before it queues. On this rig
+    /// the fixture repos are not under `$HOME/git`, so the probe refuses and
+    /// names what it could not resolve — which is what proves the probe is
+    /// wired into submit, and that nothing was queued behind its back.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirrored_submit_probes_the_target_before_queueing() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        // `init` names this rig but leaves the rig map empty; a real rigs.json
+        // lists every rig, self included. No route is needed: the self-rig
+        // probe runs locally.
+        std::fs::write(
+            dir.path().join("rigs.json"),
+            r#"{"self":"bmo","orchestrator":"bmo","rigs":{"bmo":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        // A repo name no rig keeps, so the outcome does not depend on what
+        // happens to be checked out on the box running the test.
+        let error = rig_run(
+            &room,
+            vec![
+                "bmo".into(),
+                "--worktree".into(),
+                "zz-i095-no-such-repo@a".into(),
+                "--mirror".into(),
+                "zz-i095-no-such-lib@b".into(),
+                "--".into(),
+                "true".into(),
+            ],
+        )
+        .expect_err("the probe must refuse");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("rig bmo cannot resolve")
+                && message.contains("zz-i095-no-such-repo@a")
+                && message.contains("zz-i095-no-such-lib@b"),
+            "{message}"
+        );
+        assert!(message.contains("not queued"), "{message}");
+        let queue = room.home().join("jobs/queue");
+        assert!(
+            !queue.exists() || std::fs::read_dir(&queue).unwrap().next().is_none(),
+            "a refused submit never queues"
+        );
+    }
+
+    /// Issue 093 at the submit door: a plain `--worktree` job whose cwd is the
+    /// worktree root cannot `cd <repo>` — refused at submit, never queued.
+    #[test]
+    fn a_plain_worktree_job_that_cds_into_its_repo_refuses_at_submit() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        let run = |args: &[&str]| rig_run(&room, args.iter().map(|arg| arg.to_string()).collect());
+        for command in [
+            "cd app",
+            "cd app; cargo test",
+            "cd app && cargo test",
+            "cd app/crates && cargo test",
+        ] {
+            let error = run(&["bmo", "--worktree", "app@abc", "--", command])
+                .expect_err("a dead `cd <repo>` must refuse at submit");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("cwd is the worktree root (the app tree itself)"),
+                "{command:?}: {message}"
+            );
+            assert!(
+                message.contains("--cwd") && message.contains("--mirror"),
+                "{message}"
+            );
+        }
+        // The same death spelled as a shell the argv runs directly.
+        let error = run(&[
+            "bmo",
+            "--worktree",
+            "app@abc",
+            "--",
+            "bash",
+            "-lc",
+            "cd app && cargo test",
+        ])
+        .expect_err("bash -lc 'cd app' must refuse too");
+        assert!(
+            format!("{error:#}").contains("cwd is the worktree root"),
+            "{error:#}"
+        );
+        // Nothing reached the queue on any refusal.
+        let queue = room.home().join("jobs/queue");
+        assert!(
+            !queue.exists() || std::fs::read_dir(&queue).unwrap().next().is_none(),
+            "a refused submit never queues"
+        );
+        // The healthy neighbours are not caught by the same door: they get
+        // past it and fail later, on the rig lookup (this room has no rigs).
+        for command in [
+            "echo \"cd app\"",
+            "cd application && cargo test",
+            "cargo test",
+        ] {
+            let error = run(&["no-such-rig", "--worktree", "app@abc", "--", command])
+                .expect_err("unknown rig downstream");
+            let message = format!("{error:#}");
+            assert!(message.contains("unknown rig"), "{command:?}: {message}");
+            assert!(
+                !message.contains("cwd is the worktree root"),
+                "{command:?} was mistaken for the dead cd: {message}"
+            );
+        }
+    }
+
+    /// The silent arm: under `--mirror` the cwd is the mirror ROOT and
+    /// `cd <repo>` is exactly right, so the same command sails past this door.
+    /// It then stops at the NEXT door — the resolvability probe — which is what
+    /// shows the cd check stayed silent.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirrored_job_may_cd_into_its_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        std::fs::write(
+            dir.path().join("rigs.json"),
+            r#"{"self":"bmo","orchestrator":"bmo","rigs":{"bmo":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        let error = rig_run(
+            &room,
+            vec![
+                "bmo".into(),
+                "--worktree".into(),
+                "zz-i095-no-such-repo@a".into(),
+                "--mirror".into(),
+                "zz-i095-no-such-lib@b".into(),
+                "--".into(),
+                "cd zz-i095-no-such-repo && cargo test".into(),
+            ],
+        )
+        .expect_err("stopped at the probe, not at the cd check");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("rig bmo cannot resolve"),
+            "expected the probe's refusal: {message}"
+        );
+        assert!(
+            !message.contains("cwd is the worktree root"),
+            "a mirrored job tripped the cd check: {message}"
+        );
+    }
+
+    #[test]
+    fn usage_documents_the_mirror_surface() {
+        for flag in [
+            "--mirror lib@sha2,render@sha3",
+            "--allow-big-mirror",
+            "AGENT_MAIL_MIRROR_TARGETS",
+            "AGENT_MAIL_MIRROR_ROOT",
+        ] {
+            assert!(USAGE.contains(flag), "USAGE is missing {flag:?}");
+        }
     }
 
     // MailMode is re-exported through this module's scope for readability.

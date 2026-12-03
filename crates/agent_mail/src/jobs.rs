@@ -9,6 +9,7 @@
 //! then holds it alone. Once an exclusive job is first in line nothing starts
 //! behind it, so benchmarks cannot be starved by a stream of builds.
 
+use crate::mirror;
 use crate::rig::{self, Contention};
 use crate::verify::{
     RunEnvironment, VerifyLedgerRow, VerifyOutcome, VerifySpec, read_result_file,
@@ -164,8 +165,24 @@ pub struct JobSpec {
     /// `<worktree>.target` (an in-script export overrides it). Single-repo
     /// scope: only the named repo is worktree-added, so `cd <repo>` never
     /// resolves and sibling trees are the live checkouts (issue 093).
+    ///
+    /// With [`Self::mirror`] (issue 095) the layout CHANGES: see that field.
     #[serde(default)]
     pub worktree: Option<String>,
+    /// `lib@sha2,render@sha3` (issue 095): pin every sibling the primary's
+    /// path deps reach, instead of building against their live checkouts.
+    /// Needs `worktree`. The primary AND each sibling are worktree-added under
+    /// ONE per-job root as `<root>/<repo>` (`<repo parent>/.agent-mail-mirror-<id8>`),
+    /// so `../lib` resolves to the mirrored `lib`, never to a live tree. The
+    /// job's cwd is the ROOT: `cd <repo>` works from it, and `--cwd DIR` joins
+    /// under the root. `CARGO_TARGET_DIR` is the primary's `<worktree>.target`;
+    /// every worktree has its own, listed in `AGENT_MAIL_MIRROR_TARGETS`
+    /// (`repo=<dir>` pairs, primary first) beside `AGENT_MAIL_MIRROR_ROOT`.
+    /// A path dep that leaves the root, or names an undeclared sibling, fails
+    /// the job at start. Skipped on the wire when unset, so a plain spec is
+    /// byte-identical to one written before mirrors existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
     /// Set on verifier-lane runs (issue 055): a re-measurement of another
     /// rig's claimed gain, forced exclusive, refused on the producing rig.
     #[serde(default)]
@@ -206,6 +223,38 @@ pub struct JobSpec {
     pub tenant: Option<String>,
     pub submitted_at: String,
 }
+
+impl JobSpec {
+    /// The `--key` the referee files this job under. Without a mirror it is
+    /// the key verbatim; with one, the mirror set is folded in (issue 095's
+    /// condition 6) so two jobs that differ only in a sibling sha never share
+    /// a dedup run. Every referee touchpoint — claim, release, cancel, re-home
+    /// — derives the key from here; going around it orphans the record.
+    pub fn referee_key(&self) -> Option<String> {
+        let key = self.key.as_deref()?;
+        // No mirror: the key verbatim — byte-identical to a pre-095 job, so
+        // records already claimed by older builds still match.
+        let Some(mirror) = self.mirror.as_deref() else {
+            return Some(key.to_string());
+        };
+        match crate::mirror::referee_suffix(mirror) {
+            Ok(suffix) => {
+                // The referee's file name keeps 120 chars; reserve room for
+                // the suffix so it is the KEY that gives way, never the digest
+                // that tells two mirror sets apart.
+                let key: String = key.chars().take(REFEREE_KEY_CHARS).collect();
+                Some(format!("{key}{suffix}"))
+            }
+            // An unparseable mirror never passes submit; if one is on the queue
+            // anyway, dedup on the bare key rather than inventing an identity.
+            Err(_) => Some(key.to_string()),
+        }
+    }
+}
+
+/// Chars of a user key kept ahead of a mirror suffix: `key_file_name` keeps
+/// 120 and the suffix (`|mirror:` + 16 hex) is 24.
+const REFEREE_KEY_CHARS: usize = 96;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Poison {
@@ -274,6 +323,196 @@ struct Worktree {
     path: PathBuf,
 }
 
+impl Worktree {
+    // An explicit suffix, not `Path::with_extension`: repo names may carry
+    // dots (`validate_name` allows them) and with_extension would rewrite
+    // everything after the last one instead of appending.
+    fn target_dir(&self) -> PathBuf {
+        worktree_target_dir(&self.path)
+    }
+}
+
+fn worktree_target_dir(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.set_file_name(format!("{name}.target"));
+    path
+}
+
+/// The `rig status` suffix for a mirrored job, appended to its title: `, mirror:
+/// 2 siblings`. Empty without a mirror, so a plain line is byte-identical.
+fn mirror_column(mirror: Option<&str>) -> String {
+    let count = mirror.map_or(0, |mirror| {
+        mirror
+            .split(',')
+            .filter(|entry| !entry.trim().is_empty())
+            .count()
+    });
+    match count {
+        0 => String::new(),
+        1 => ", mirror: 1 sibling".to_string(),
+        count => format!(", mirror: {count} siblings"),
+    }
+}
+
+/// Everything a job's worktree flag bought it: the primary checkout, the
+/// sibling checkouts a `--mirror` pinned beside it, and — for a mirror — the
+/// per-job root they all live under. The primary's `repo`/`path` sit directly
+/// on the handle because every consumer (cwd, target dir, log line) wants the
+/// primary and only cleanup walks the siblings.
+#[derive(Debug)]
+struct Checkout {
+    repo: PathBuf,
+    path: PathBuf,
+    /// Mirrored siblings in declared order: what was asked, and where it landed.
+    siblings: Vec<(mirror::Target, Worktree)>,
+    /// The per-job mirror root, which is also the job's cwd. `None` is the
+    /// issue-087 beside-repo layout.
+    root: Option<PathBuf>,
+}
+
+impl Checkout {
+    /// Every worktree this job owns, primary first. The primary is
+    /// materialized from this handle's own `repo`/`path` (two path clones,
+    /// once per cleanup) because the handle keeps them flattened.
+    fn worktrees(&self) -> impl Iterator<Item = Worktree> + '_ {
+        std::iter::once(Worktree {
+            repo: self.repo.clone(),
+            path: self.path.clone(),
+        })
+        .chain(self.siblings.iter().map(|(_, worktree)| Worktree {
+            repo: worktree.repo.clone(),
+            path: worktree.path.clone(),
+        }))
+    }
+
+    /// `CARGO_TARGET_DIR` for a build in the primary.
+    fn target_dir(&self) -> PathBuf {
+        worktree_target_dir(&self.path)
+    }
+
+    /// `<repo>=<target dir>` per worktree, primary first — how a gate script
+    /// finds a sibling's own target dir when it builds inside that sibling.
+    fn target_dirs(&self) -> Vec<(String, PathBuf)> {
+        let primary_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        std::iter::once((primary_name, self.target_dir()))
+            .chain(
+                self.siblings
+                    .iter()
+                    .map(|(target, worktree)| (target.repo.clone(), worktree.target_dir())),
+            )
+            .collect()
+    }
+
+    /// [`Self::target_dirs`] as one `repo=<dir>` line, space-separated.
+    fn target_dirs_env(&self) -> String {
+        self.target_dirs()
+            .into_iter()
+            .map(|(repo, dir)| format!("{repo}={}", dir.display()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Fetches (best-effort) then adds a detached worktree of `repo_path` at
+/// `path`, checked out at `sha`.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn add_worktree(repo_path: &Path, path: &Path, sha: &str) -> Result<()> {
+    // The 2026-11-15 bmo lesson: a job queued at a just-pushed sha fails
+    // `git worktree add` when this clone has not fetched since the push.
+    // A repo whose remote is down still works for the shas it already has.
+    crate::command("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["fetch", "--quiet", "origin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+    let status = crate::command("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["worktree", "add", "--detach"])
+        .arg(path)
+        .arg(sha)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "git worktree add {sha} failed in {}",
+        repo_path.display()
+    );
+    Ok(())
+}
+
+/// Removes each worktree from its repo's registry and disk, with its target
+/// dir. Best-effort throughout: a cleanup failure must not mask the job's
+/// own outcome, and leftover debris is refused by name on the next clash.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn remove_worktrees(worktrees: impl IntoIterator<Item = Worktree>) {
+    for worktree in worktrees {
+        let git = |args: &[&str]| {
+            let mut command = crate::command("git");
+            command
+                .arg("-C")
+                .arg(&worktree.repo)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        };
+        // Run inside the source repo: outside it git refuses, and the
+        // worktree stays registered after its folder is gone.
+        git(&["worktree", "remove", "--force"])
+            .arg(&worktree.path)
+            .status()
+            .ok();
+        fs::remove_dir_all(&worktree.path).ok();
+        fs::remove_dir_all(worktree.target_dir()).ok();
+        git(&["worktree", "prune"]).status().ok();
+    }
+}
+
+/// The isolation guarantee (issue 095, condition 2): inside a mirror, every
+/// `path` dep the primary's manifest names must stay in the mirror. Without a
+/// root (a plain 087 worktree) there is no mirror to leave, so it passes.
+fn ensure_isolated(
+    root: Option<&Path>,
+    primary_path: &Path,
+    primary_repo: &str,
+    siblings: &[mirror::Target],
+) -> Result<()> {
+    if root.is_none() {
+        return Ok(());
+    }
+    // A repo without a Cargo.toml (not Rust) has no path deps to check.
+    let manifest = match fs::read_to_string(primary_path.join("Cargo.toml")) {
+        Ok(manifest) => manifest,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("reading the primary's Cargo.toml"),
+    };
+    match mirror::undeclared_path_dep(&manifest, primary_repo, siblings) {
+        None => Ok(()),
+        Some(name) => bail!(
+            "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that leaves the \
+             mirror — add {name}@<sha> to --mirror (issue 095)",
+            primary_path.display()
+        ),
+    }
+}
+
 /// The one field the tenant census reads from a finished job's record. A
 /// projection, not [`JobRecord`]: deserializing the whole record costs ~7x
 /// more, and the census only needs who the job ran for.
@@ -286,21 +525,6 @@ struct DoneTenant {
 struct DoneTenantSpec {
     #[serde(default)]
     tenant: Option<String>,
-}
-
-impl Worktree {
-    // An explicit suffix, not `Path::with_extension`: repo names may carry
-    // dots (`validate_name` allows them) and with_extension would rewrite
-    // everything after the last one instead of appending.
-    fn target_dir(&self) -> PathBuf {
-        let mut path = self.path.clone();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        path.set_file_name(format!("{name}.target"));
-        path
-    }
 }
 
 /// One line of `rig status` for a managed job. `text` is the preformatted
@@ -991,6 +1215,20 @@ impl Mailroom {
             bail!("rig {} takes no jobs", rigs.self_rig);
         }
         anyhow::ensure!(!spec.argv.is_empty(), "empty command");
+        // Issue 095: the same door for `rig enqueue` payloads. The sibling cap
+        // is deliberately NOT re-applied here — `--allow-big-mirror` is a
+        // submit-side decision that does not travel on the wire.
+        if let Some(mirror) = &spec.mirror {
+            mirror::validate(spec.worktree.as_deref(), mirror, true)
+                .context("refusing the job: malformed --mirror")?;
+        }
+        // The same door for the sprint!320 residual: a payload that reached
+        // this rig from a submitter without the check is still refused here.
+        if let Some(refusal) =
+            dead_relative_cd_refusal(&spec.argv, spec.worktree.as_deref(), spec.mirror.as_deref())
+        {
+            bail!("refusing the job: {refusal}");
+        }
         let queue = self.jobs_dir("queue");
         fs::create_dir_all(&queue)?;
         write_json(&queue.join(format!("{}.json", spec.id)), spec)?;
@@ -1364,7 +1602,7 @@ impl Mailroom {
             ),
         );
 
-        let (cwd, worktree) = match self.prepare_worktree(&record.spec) {
+        let (cwd, checkout) = match self.prepare_worktree(&record.spec) {
             Ok(prepared) => prepared,
             Err(error) => {
                 let log_path = self.jobs_dir("logs").join(format!("{id}.log"));
@@ -1395,12 +1633,12 @@ impl Mailroom {
             // the repo tree) died opaquely — the log named neither the cwd nor
             // the worktree, and the worktree is gone by the time anyone reads.
             let _ = writeln!(log, "# cwd: {}", effective_cwd(cwd.as_deref()));
-            if let Some(worktree) = &worktree {
+            if let Some(checkout) = &checkout {
                 let _ = writeln!(
                     log,
                     "# worktree: {} (repo {} @ {})",
-                    worktree.path.display(),
-                    worktree.repo.display(),
+                    checkout.path.display(),
+                    checkout.repo.display(),
                     record
                         .spec
                         .worktree
@@ -1409,6 +1647,26 @@ impl Mailroom {
                         .map(|(_, sha)| sha)
                         .unwrap_or_default(),
                 );
+                // A mirror is a different shape (cwd = the root, `cd <repo>`
+                // from there); the log says so before the worktrees are gone.
+                if let Some(root) = &checkout.root {
+                    let _ = writeln!(
+                        log,
+                        "# mirror: {} ({} sibling(s); cwd is this root — `cd <repo>` from here)",
+                        root.display(),
+                        checkout.siblings.len(),
+                    );
+                    for (target, worktree) in &checkout.siblings {
+                        let _ = writeln!(
+                            log,
+                            "# mirror sibling: {} (repo {} @ {})",
+                            worktree.path.display(),
+                            worktree.repo.display(),
+                            target.sha
+                        );
+                    }
+                    let _ = writeln!(log, "# mirror targets: {}", checkout.target_dirs_env());
+                }
             }
         }
         command
@@ -1418,8 +1676,12 @@ impl Mailroom {
         if let Some(cwd) = &cwd {
             command.current_dir(cwd);
         }
-        if let Some(worktree) = &worktree {
-            command.env("CARGO_TARGET_DIR", worktree.target_dir());
+        if let Some(checkout) = &checkout {
+            command.env("CARGO_TARGET_DIR", checkout.target_dir());
+            if let Some(root) = &checkout.root {
+                command.env("AGENT_MAIL_MIRROR_ROOT", root);
+                command.env("AGENT_MAIL_MIRROR_TARGETS", checkout.target_dirs_env());
+            }
         }
         if let Some(path) = job_path(
             std::env::var_os("PATH").as_deref(),
@@ -1436,7 +1698,7 @@ impl Mailroom {
             Ok(child) => child,
             Err(error) => {
                 fs::write(&log_path, format!("could not start: {error}\n")).ok();
-                self.cleanup_worktree(worktree.as_ref());
+                self.cleanup_worktree(checkout.as_ref());
                 self.finish(record, "failed", None, &record_path);
                 return Ok(());
             }
@@ -1582,7 +1844,7 @@ impl Mailroom {
             record.measured = read_result_file(&cwd, result_path);
             write_json(&record_path, &record)?;
         }
-        self.cleanup_worktree(worktree.as_ref());
+        self.cleanup_worktree(checkout.as_ref());
         if record.spec.lane == Lane::Exclusive {
             fs::write(self.jobs_dir("last_exclusive_end"), now()).ok();
         }
@@ -1752,8 +2014,8 @@ impl Mailroom {
             log_tail(&log_path)
         );
         self.job_mail(&record.spec, summary.clone());
-        if let Some(key) = &record.spec.key {
-            self.release_key_remote(key, &summary).ok();
+        if let Some(key) = record.spec.referee_key() {
+            self.release_key_remote(&key, &summary).ok();
         }
     }
 
@@ -1951,7 +2213,7 @@ impl Mailroom {
 
     // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
     #[allow(clippy::disallowed_methods)]
-    fn prepare_worktree(&self, spec: &JobSpec) -> Result<(Option<PathBuf>, Option<Worktree>)> {
+    fn prepare_worktree(&self, spec: &JobSpec) -> Result<(Option<PathBuf>, Option<Checkout>)> {
         let Some(target) = &spec.worktree else {
             return Ok((spec.cwd.clone().map(PathBuf::from), None));
         };
@@ -1976,112 +2238,138 @@ impl Mailroom {
         &self,
         spec: &JobSpec,
         roots: &[PathBuf],
-    ) -> Result<(Option<PathBuf>, Option<Worktree>)> {
-        let target = spec
+    ) -> Result<(Option<PathBuf>, Option<Checkout>)> {
+        let worktree = spec
             .worktree
             .as_deref()
             .context("--worktree needs repo@sha")?;
-        let (repo, sha) = target
-            .split_once('@')
-            .context("--worktree needs repo@sha")?;
-        validate_name(repo)?;
-        anyhow::ensure!(
-            sha.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'-' | b'_' | b'.' | b'/')),
-            "invalid revision {sha:?}"
-        );
-        let repo_path = roots
-            .iter()
-            .map(|root| root.join(repo))
-            .find(|path| path.join(".git").exists())
-            .with_context(|| format!("repo {repo} not found under the git roots"))?;
+        let primary = mirror::Target::parse(worktree).context("--worktree needs repo@sha")?;
+        let repo = primary.repo.as_str();
+        // The sibling cap is a submit-side gate (`--allow-big-mirror` is not on
+        // the wire); everything structural is re-checked here, because a spec
+        // can arrive from any build.
+        let siblings = match &spec.mirror {
+            Some(mirror) => {
+                mirror::validate(Some(worktree), mirror, true).context("preparing the worktree")?
+            }
+            None => Vec::new(),
+        };
+        let find_repo = |name: &str| {
+            roots
+                .iter()
+                .map(|root| root.join(name))
+                .find(|path| path.join(".git").exists())
+                .with_context(|| format!("repo {name} not found under the git roots"))
+        };
+        let repo_path = find_repo(repo)?;
+        let id8: String = spec.id.chars().take(8).collect();
         // Issue 087: fleet repos resolve siblings by relative path
         // (`../seal-std`, `../../riir-shader`), which resolve against the
         // worktree's location — under the temp dir there are no siblings.
         // Beside the source repo, `../<sibling>` reaches the real checkouts.
-        let id8: String = spec.id.chars().take(8).collect();
-        let worktree = repo_path.parent().context("repo parent")?.join(format!(
-            "{}-job-{}",
-            repo_path
-                .file_name()
-                .context("repo name")?
-                .to_string_lossy(),
-            id8
-        ));
-        anyhow::ensure!(
-            !worktree.exists(),
-            "worktree path {} already exists; remove it (or a crashed job's debris) and retry",
-            worktree.display()
-        );
-        // The 2026-11-15 bmo lesson: a job queued at a just-pushed sha fails
-        // `git worktree add` when this clone has not fetched since the push.
-        // Fetch (shallow-quiet, best-effort) before the add; a repo whose
-        // remote is down still works for shas it already has.
-        crate::command("git")
-            .arg("-C")
-            .arg(&repo_path)
-            .args(["fetch", "--quiet", "origin"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok();
-        let status = crate::command("git")
-            .arg("-C")
-            .arg(&repo_path)
-            .args(["worktree", "add", "--detach"])
-            .arg(&worktree)
-            .arg(sha)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        anyhow::ensure!(
-            status.success(),
-            "git worktree add {sha} failed in {}",
-            repo_path.display()
-        );
-        let cwd = match &spec.cwd {
-            Some(sub) => worktree.join(sub),
-            None => worktree.clone(),
+        //
+        // Issue 095: a MIRROR changes that layout instead of adding to it.
+        // Primary and siblings all go under one per-job root as `<root>/<repo>`,
+        // so `../lib` from the primary lands on the mirrored `lib` — and a dep
+        // that climbs further (`../../live`) is caught below, never resolved.
+        let repo_parent = repo_path.parent().context("repo parent")?;
+        let root = match siblings.is_empty() {
+            true => None,
+            false => Some(repo_parent.join(format!(".agent-mail-mirror-{id8}"))),
         };
-        Ok((
-            Some(cwd),
-            Some(Worktree {
+        let worktree_path = |name: &str| match &root {
+            Some(root) => root.join(name),
+            None => repo_parent.join(format!("{name}-job-{id8}")),
+        };
+        let primary_path = worktree_path(repo);
+        anyhow::ensure!(
+            !primary_path.exists(),
+            "worktree path {} already exists; remove it (or a crashed job's debris) and retry",
+            primary_path.display()
+        );
+        // A mirror's worktrees are all inside its root, so one check on the
+        // root is what keeps a crashed job's mirror from being built into.
+        if let Some(root) = &root {
+            anyhow::ensure!(
+                !root.exists(),
+                "mirror root {} already exists; remove it (or a crashed job's debris) and retry",
+                root.display()
+            );
+        }
+
+        // Primary first, then each sibling in declared order. Every worktree
+        // that lands is recorded, so whatever fails later takes them all back.
+        let mut added: Vec<Worktree> = Vec::new();
+        let mut mirrored: Vec<(mirror::Target, Worktree)> = Vec::new();
+        let built = add_worktree(&repo_path, &primary_path, &primary.sha)
+            .map(|_| {
+                added.push(Worktree {
+                    repo: repo_path.clone(),
+                    path: primary_path.clone(),
+                })
+            })
+            .and_then(|_| {
+                siblings.iter().try_for_each(|target| {
+                    let sibling_repo = find_repo(&target.repo)?;
+                    let path = worktree_path(&target.repo);
+                    add_worktree(&sibling_repo, &path, &target.sha)?;
+                    added.push(Worktree {
+                        repo: sibling_repo.clone(),
+                        path: path.clone(),
+                    });
+                    mirrored.push((
+                        target.clone(),
+                        Worktree {
+                            repo: sibling_repo,
+                            path,
+                        },
+                    ));
+                    Ok(())
+                })
+            });
+        // The isolation guarantee (condition 2), asked only once the whole
+        // mirror exists: nothing the primary's manifest names may point out
+        // of it. A plain worktree has no mirror to stay inside.
+        let outcome = built
+            .and_then(|_| ensure_isolated(root.as_deref(), &primary_path, repo, &siblings))
+            .map(|_| Checkout {
                 repo: repo_path,
-                path: worktree,
-            }),
-        ))
+                path: primary_path.clone(),
+                siblings: mirrored,
+                root: root.clone(),
+            });
+        let checkout = match outcome {
+            Ok(checkout) => checkout,
+            Err(error) => {
+                // Rollback (condition 5): whatever landed goes away, root last.
+                remove_worktrees(added.drain(..));
+                if let Some(root) = &root {
+                    fs::remove_dir_all(root).ok();
+                }
+                return Err(error);
+            }
+        };
+        // A mirror's cwd is its ROOT — `cd <repo>` works from there; a plain
+        // worktree's cwd is the worktree itself (issue 093).
+        let cwd_base = root.unwrap_or_else(|| primary_path.clone());
+        let cwd = match &spec.cwd {
+            Some(sub) => cwd_base.join(sub),
+            None => cwd_base,
+        };
+        Ok((Some(cwd), Some(checkout)))
     }
 
     // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
     #[allow(clippy::disallowed_methods)]
-    fn cleanup_worktree(&self, worktree: Option<&Worktree>) {
-        let Some(worktree) = worktree else {
+    fn cleanup_worktree(&self, worktree: Option<&Checkout>) {
+        let Some(checkout) = worktree else {
             return;
         };
-        // Run inside the source repo: outside it git refuses, and the
-        // worktree stays registered after its folder is gone.
-        crate::command("git")
-            .arg("-C")
-            .arg(&worktree.repo)
-            .args(["worktree", "remove", "--force"])
-            .arg(&worktree.path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok();
-        fs::remove_dir_all(&worktree.path).ok();
-        fs::remove_dir_all(worktree.target_dir()).ok();
-        crate::command("git")
-            .arg("-C")
-            .arg(&worktree.repo)
-            .args(["worktree", "prune"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok();
+        remove_worktrees(checkout.worktrees());
+        // The mirror root goes last: it is the cwd, and holds every `.target`.
+        if let Some(root) = &checkout.root {
+            fs::remove_dir_all(root).ok();
+        }
     }
 
     /// Re-tiers a queued job in place (`rig set`): rewrites its estimate
@@ -2209,9 +2497,11 @@ impl Mailroom {
                 name.to_string()
             }
         };
-        // A worktree job runs only where the repo resolves at its sha.
-        if let Some(spec_worktree) = &spec.worktree {
-            self.ensure_worktree_resolvable(&resolved, spec_worktree)?;
+        // A worktree job runs only where every repo it names — the primary and
+        // each `--mirror` sibling — resolves at its sha (issue 095).
+        if let Some(worktree) = &spec.worktree {
+            self.ensure_worktree_resolvable(&resolved, worktree, spec.mirror.as_deref())
+                .context("no move")?;
         }
         self.rehome(id, &spec, &source, &resolved, |spec| {
             self.enqueue_on_rig(&resolved, spec)
@@ -2273,8 +2563,8 @@ impl Mailroom {
         // learns the new rig; subscribers survive. A stale rig field would
         // only confuse a later duplicate report, so this failure is reported,
         // never rolled back.
-        let key_note = if let Some(key) = &spec.key {
-            match self.move_key_remote(key, id, resolved) {
+        let key_note = if let Some(key) = spec.referee_key() {
+            match self.move_key_remote(&key, id, resolved) {
                 Ok(()) => String::new(),
                 Err(error) => format!(
                     " (warning: the key `{key}` still names {source} on the referee — {error:#})"
@@ -2291,32 +2581,57 @@ impl Mailroom {
         ))
     }
 
-    /// A worktree job may only run where `~/git/<repo>` resolves its sha.
-    /// Asked ON the target over SSH — a local answer proves nothing about
-    /// the box that will run the command.
-    fn ensure_worktree_resolvable(&self, target: &str, spec_worktree: &str) -> Result<()> {
-        let Some((repo, sha)) = spec_worktree.split_once('@') else {
-            anyhow::bail!("worktree spec {spec_worktree:?} is not repo@sha");
-        };
-        anyhow::ensure!(
-            validate_name(repo).is_ok(),
-            "worktree repo {repo:?} is not a name"
-        );
+    /// A worktree job may only run where `~/git/<repo>` resolves each of its
+    /// revisions. Asked ON the target — over SSH, or locally when the target
+    /// is this rig — in ONE bounded probe for the whole list (primary first,
+    /// then every `--mirror` sibling), so a refusal names the entry that
+    /// failed. Every name and revision is validated before it is interpolated
+    /// and quoted after (issue 095: the probe used to interpolate unquoted and
+    /// never check the sha at all).
+    pub fn ensure_worktree_resolvable(
+        &self,
+        target: &str,
+        worktree: &str,
+        mirror: Option<&str>,
+    ) -> Result<()> {
+        self.probe_resolvable_with(target, worktree, mirror, mirror::REMOTE_GIT_ROOT)
+    }
+
+    /// [`Self::ensure_worktree_resolvable`] against a chosen git root: the
+    /// root is a shell expression evaluated where the probe runs, which lets
+    /// tests point the local lane at a fixture instead of `$HOME/git`.
+    fn probe_resolvable_with(
+        &self,
+        target: &str,
+        worktree: &str,
+        mirror: Option<&str>,
+        git_root: &str,
+    ) -> Result<()> {
+        let targets = mirror::resolve_targets(worktree, mirror)?;
+        let command = mirror::probe_command(&targets, git_root)?;
         let rigs = self.rigs()?;
         let rig = rigs.rigs.get(target).context("unknown target rig")?;
-        let command = format!(
-            "test -d $HOME/git/{repo} && git -C $HOME/git/{repo} cat-file -e {sha} && echo WT-OK"
-        );
-        for route in &rig.ssh {
-            if let Ok(lines) = self.ssh_lines(route, &command, "WT-OK") {
-                anyhow::ensure!(
-                    lines.iter().any(|line| line.contains("WT-OK")),
-                    "rig {target} cannot resolve {spec_worktree} (repo or sha missing) — no move"
-                );
-                return Ok(());
+        let lines = if target == rigs.self_rig {
+            // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+            #[allow(clippy::disallowed_methods)]
+            let output = shell(&command).output()?;
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        } else {
+            let mut lines = Err(anyhow!("rig {target} has no ssh route"));
+            for route in &rig.ssh {
+                lines = self.ssh_lines(route, &command, mirror::PROBE_END);
+                if lines.is_ok() {
+                    break;
+                }
             }
-        }
-        anyhow::bail!("rig {target} is unreachable — cannot verify {spec_worktree} there, no move")
+            lines.context(format!(
+                "rig {target} is unreachable — cannot verify the worktree there"
+            ))?
+        };
+        mirror::probe_verdict(&lines, &targets, target)
     }
 
     /// The key referee learns a job's new rig (issue 085's move). The record
@@ -2352,9 +2667,9 @@ impl Mailroom {
         let queued = self.jobs_dir("queue").join(format!("{id}.json"));
         if let Some(spec) = read_json::<JobSpec>(&queued) {
             fs::remove_file(&queued)?;
-            if let Some(key) = &spec.key {
+            if let Some(key) = spec.referee_key() {
                 self.release_key_remote(
-                    key,
+                    &key,
                     &format!("job {} cancelled before it started", short(id)),
                 )
                 .ok();
@@ -2390,14 +2705,12 @@ impl Mailroom {
             }
             let spec = read_json::<JobSpec>(&starting);
             fs::remove_file(&starting)?;
-            if let Some(spec) = spec {
-                if let Some(key) = &spec.key {
-                    self.release_key_remote(
-                        key,
-                        &format!("job {} cancelled before it started", short(id)),
-                    )
-                    .ok();
-                }
+            if let Some(key) = spec.as_ref().and_then(JobSpec::referee_key) {
+                self.release_key_remote(
+                    &key,
+                    &format!("job {} cancelled before it started", short(id)),
+                )
+                .ok();
             }
             return Ok(format!(
                 "cancelled stranded job {id} (its executor never started)"
@@ -2521,12 +2834,13 @@ impl Mailroom {
             summary.running.push(JobLine {
                 id: record.spec.id.clone(),
                 text: format!(
-                    "{} {:?} {} min{} · {} · for {}{}",
+                    "{} {:?} {} min{} · {}{} · for {}{}",
                     short(&record.spec.id),
                     record.spec.lane,
                     elapsed,
                     crate::tenant::column(record.spec.tenant.as_deref()),
                     record.spec.title,
+                    mirror_column(record.spec.mirror.as_deref()),
                     record.spec.notify.as_deref().unwrap_or("-"),
                     poison_tag(
                         record.poisoned.len(),
@@ -2586,7 +2900,7 @@ impl Mailroom {
             summary.queued.push(JobLine {
                 id: spec.id.clone(),
                 text: format!(
-                    "#{} {} {:?}{} · {}{} · est {} · {} · for {}{}",
+                    "#{} {} {:?}{} · {}{} · est {} · {}{} · for {}{}",
                     position + 1,
                     short(&spec.id),
                     spec.lane,
@@ -2595,6 +2909,7 @@ impl Mailroom {
                     tier.as_str(),
                     est,
                     spec.title,
+                    mirror_column(spec.mirror.as_deref()),
                     spec.notify.as_deref().unwrap_or("-"),
                     head_tag,
                 ),
@@ -2976,6 +3291,267 @@ fn shell_command(argv: &[String]) -> Command {
     }
 }
 
+/// The refusal for a plain `--worktree` job whose command does a relative
+/// `cd <repo>` (issue 093's cwd contract; the sprint!320 residual). Its cwd IS
+/// the worktree root — the repo tree itself — so `cd <repo>` cannot resolve and
+/// the job dies on the rig, opaquely, seconds after starting. `None` when the
+/// job is fine: no worktree, nothing matched, or a mirror is set (there the cwd
+/// is the mirror ROOT and `cd <repo>` is exactly right).
+pub fn dead_relative_cd_refusal(
+    argv: &[String],
+    worktree: Option<&str>,
+    mirror: Option<&str>,
+) -> Option<String> {
+    if mirror.is_some() {
+        return None;
+    }
+    let repo = mirror::Target::parse(worktree?).ok()?.repo;
+    let target = dead_relative_cd(argv, &repo)?;
+    Some(format!(
+        "cwd is the worktree root (the {repo} tree itself), so `cd {target}` cannot resolve — \
+         the job would die on the rig the moment it starts. Drop `cd {target}` (pass --cwd DIR \
+         to reach a subdirectory), or pin the siblings and `cd <repo>` from the mirror root \
+         with --mirror"
+    ))
+}
+
+/// One word of a shell script: its text with quotes removed, and whether it
+/// sits at a command position — where a builtin such as `cd` could be written.
+struct ScriptWord {
+    text: String,
+    at_command: bool,
+}
+
+/// The operators that end a command in a POSIX shell.
+const OPERATORS: [char; 7] = [';', '&', '|', '(', ')', '{', '}'];
+
+/// Splits `script` into the words a POSIX shell would see — a quoted run is one
+/// word, even across spaces — and marks the words that begin a command: at the
+/// start, after an operator or a newline, or after a keyword, assignment, or
+/// `!`. A `cd` inside quotes or a comment is therefore never a command.
+///
+/// A scanner, not a parser: a heredoc body and a `case` pattern are read as
+/// ordinary lines, which can only err toward refusing.
+fn script_words(script: &str) -> Vec<ScriptWord> {
+    let mut words = Vec::new();
+    let mut rest = script;
+    let mut at_command = true;
+    while let Some(character) = rest.chars().next() {
+        if character.is_whitespace() || OPERATORS.contains(&character) {
+            at_command |= character == '\n' || OPERATORS.contains(&character);
+            rest = &rest[character.len_utf8()..];
+        } else if character == '#' {
+            // A comment runs to the end of its line.
+            match rest.find('\n') {
+                Some(newline) => {
+                    at_command = true;
+                    rest = &rest[newline + 1..];
+                }
+                None => break,
+            }
+        } else {
+            let (text, after) = quoted_word(rest);
+            words.push(ScriptWord { at_command, text });
+            at_command = is_command_prefix(&words.last().map_or("", |word| word.text.as_str()));
+            rest = after;
+        }
+    }
+    words
+}
+
+/// Reads one word from the head of `rest`: up to unquoted whitespace or an
+/// operator, quotes removed and `\` escapes honored. Returns it and the rest
+/// of the script.
+fn quoted_word(rest: &str) -> (String, &str) {
+    fn advance(text: &mut String, rest: &mut &str, character: char) {
+        text.push(character);
+        *rest = &rest[character.len_utf8()..];
+    }
+    let mut text = String::new();
+    let mut rest = rest;
+    while let Some(character) = rest.chars().next() {
+        match character {
+            '\'' | '"' => {
+                rest = &rest[1..];
+                while let Some(inner) = rest.chars().next() {
+                    if inner == character {
+                        rest = &rest[1..];
+                        break;
+                    }
+                    if inner == '\\' && character == '"' {
+                        rest = &rest[1..];
+                        if let Some(escaped) = rest.chars().next() {
+                            advance(&mut text, &mut rest, escaped);
+                        }
+                    } else {
+                        advance(&mut text, &mut rest, inner);
+                    }
+                }
+            }
+            '\\' => {
+                rest = &rest[1..];
+                if let Some(escaped) = rest.chars().next() {
+                    advance(&mut text, &mut rest, escaped);
+                }
+            }
+            character if character.is_whitespace() || OPERATORS.contains(&character) => break,
+            character => advance(&mut text, &mut rest, character),
+        }
+    }
+    (text, rest)
+}
+
+/// Whether a command may still follow this word: a keyword or prefix that takes
+/// one (`then`, `!`, `sudo`, `env`, …), or an environment assignment.
+fn is_command_prefix(word: &str) -> bool {
+    const PREFIXES: [&str; 12] = [
+        "then", "do", "else", "!", "time", "command", "builtin", "env", "sudo", "nice", "nohup",
+        "exec",
+    ];
+    PREFIXES.contains(&word)
+        || word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.starts_with(|character: char| character.is_ascii_digit())
+                && name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        })
+}
+
+/// A POSIX shell, by the last path component (`sh`, `/bin/bash`, …).
+fn is_shell(word: &str) -> bool {
+    matches!(
+        word.rsplit('/').next(),
+        Some("sh" | "bash" | "dash" | "zsh" | "ksh" | "ash")
+    )
+}
+
+/// A shell's short-flag cluster carrying `c` (`-c`, `-lc`): the next word is a
+/// script. Long options (`--norc`) and non-`c` clusters are not.
+fn is_command_flag(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.starts_with('-')
+            && flags.contains('c')
+            && flags
+                .chars()
+                .all(|character| character.is_ascii_alphabetic())
+    })
+}
+
+/// A short flag without `c` (`-l`, `-e`), skipped on the way to `-c`.
+fn is_plain_flag(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.is_empty()
+            && !flags.starts_with('-')
+            && flags
+                .chars()
+                .all(|character| character.is_ascii_alphabetic())
+    }) && !is_command_flag(word)
+}
+
+/// The script a shell word at `index` runs with `-c`, when there is one.
+fn shell_script(words: &[ScriptWord], index: usize) -> Option<String> {
+    let mut flag = index + 1;
+    while words.get(flag).is_some_and(|next| !next.at_command) {
+        let candidate = words[flag].text.as_str();
+        if is_command_flag(candidate) {
+            return words
+                .get(flag + 1)
+                .filter(|next| !next.at_command)
+                .map(|next| next.text.clone());
+        }
+        if !is_plain_flag(candidate) {
+            return None;
+        }
+        flag += 1;
+    }
+    None
+}
+
+/// The `cd <target>` in `argv` that would run into `repo` from a directory
+/// that already IS `repo`'s tree, if there is one.
+///
+/// Deliberately incomplete, and only ever in the safe direction: what it
+/// misses dies on the rig exactly as it does today, while what it catches
+/// would have. Not seen: a shell behind a wrapper's option ARGUMENT (`nice -n
+/// 5 sh -c …`), a shell running a FILE, backtick substitution, `pushd`, and
+/// a `cd` guarded by `if`/`while` (not instant death).
+fn dead_relative_cd(argv: &[String], repo: &str) -> Option<String> {
+    // What the executor hands to a shell, per `shell_command`: the single
+    // element, the joined line, or — for a direct spawn — the `-c` script of a
+    // shell named in the argv (`bash -lc "cd app && …"`). An argv with no shell
+    // in it can never run `cd`, so its other words are not read as script.
+    let words = match argv {
+        [single] if needs_shell(single) => script_words(single),
+        [first, rest @ ..] if needs_shell(first) => {
+            let joined = std::iter::once(first.as_str())
+                .chain(rest.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            script_words(&joined)
+        }
+        _ => {
+            // Each element is one word. A wrapper (`env`, `sudo`) or an
+            // assignment hands the command position on to what follows.
+            let mut words = Vec::new();
+            let mut at_command = true;
+            for text in argv {
+                words.push(ScriptWord {
+                    text: text.clone(),
+                    at_command,
+                });
+                at_command = is_command_prefix(text);
+            }
+            words
+        }
+    };
+    dead_relative_cd_in(&words, repo, 0)
+}
+
+/// Nesting is bounded only against pathological input: each level scans a
+/// strict substring, so it ends on its own.
+const MAX_SCRIPT_DEPTH: usize = 4;
+
+fn dead_relative_cd_in(words: &[ScriptWord], repo: &str, depth: usize) -> Option<String> {
+    if depth > MAX_SCRIPT_DEPTH {
+        return None;
+    }
+    for (index, word) in words.iter().enumerate() {
+        if !word.at_command {
+            continue;
+        }
+        if is_shell(&word.text)
+            && let Some(script) = shell_script(words, index)
+            && let Some(hit) = dead_relative_cd_in(&script_words(&script), repo, depth + 1)
+        {
+            return Some(hit);
+        }
+        if word.text != "cd" {
+            continue;
+        }
+        // Options (`-L`, `--`) are skipped; a bare `-` is an operand (the
+        // previous directory), not an option.
+        let mut operand = index + 1;
+        while words
+            .get(operand)
+            .is_some_and(|next| !next.at_command && next.text.starts_with('-') && next.text != "-")
+        {
+            operand += 1;
+        }
+        let Some(target) = words
+            .get(operand)
+            .filter(|next| !next.at_command)
+            .map(|next| next.text.trim_start_matches("./"))
+        else {
+            continue;
+        };
+        if target == repo || target.starts_with(&format!("{repo}/")) {
+            return Some(target.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn shell(line: &str) -> Command {
     use std::os::windows::process::CommandExt as _;
@@ -3252,6 +3828,7 @@ mod tests {
             notify_mode: MailMode::Queued,
             timeout_secs: None,
             worktree: None,
+            mirror: None,
             verify: None,
             result_path: None,
             est_secs: None,
@@ -3769,6 +4346,794 @@ mod tests {
             worktree.target_dir(),
             PathBuf::from("/roots/weird.dot").join("app.pkg-job-01ab.target")
         );
+    }
+
+    // ── Issue 095: `--mirror` pins the siblings under one per-job root ──
+
+    /// One committed file in a fresh repo at `path`, returning its sha.
+    fn committed_repo(path: &std::path::Path, manifest: &str) -> String {
+        fs::create_dir_all(path.join(".git")).unwrap();
+        git(path, &["init", "--quiet"]);
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+        git(path, &["add", "."]);
+        git(path, &["commit", "--quiet", "-m", "init"]);
+        git(path, &["rev-parse", "HEAD"])
+    }
+
+    struct MirrorFixture {
+        app_sha: String,
+        lib_sha: String,
+        render_sha: String,
+        /// The LIVE `lib` checkout — what a non-mirror build would resolve to.
+        live_lib: PathBuf,
+    }
+
+    /// `gitroot/{app,lib,render}`, each a real repo. `app` path-deps
+    /// `../lib`; `extra_deps` adds further `path = "…"` lines to its manifest.
+    fn mirror_repo_fixture(root: &std::path::Path, extra_deps: &str) -> MirrorFixture {
+        let app_manifest = format!(
+            "[package]\nname = \"app\"\n\n[dependencies]\nlib = {{ path = \"../lib\" }}\n{extra_deps}"
+        );
+        MirrorFixture {
+            app_sha: committed_repo(&root.join("app"), &app_manifest),
+            lib_sha: committed_repo(&root.join("lib"), "[package]\nname = \"lib\"\n"),
+            render_sha: committed_repo(&root.join("render"), "[package]\nname = \"render\"\n"),
+            live_lib: root.join("lib"),
+        }
+    }
+
+    /// The worktrees git still registers for `repo` (main checkout included).
+    fn registered_worktrees(repo: &std::path::Path) -> Vec<String> {
+        git(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .map(|line| line["worktree ".len()..].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_mirrored_job_puts_primary_and_siblings_under_one_per_job_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01mir000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let id8: String = spec.id.chars().take(8).collect();
+        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+
+        let (cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        // The layout: ONE per-job root beside the source repo, `<root>/<repo>`
+        // for the primary AND the sibling. Never mixed with the 087 shape.
+        assert_eq!(checkout.root.as_deref(), Some(root.as_path()));
+        assert_eq!(checkout.path, root.join("app"));
+        assert_eq!(checkout.repo, git_root.join("app"));
+        assert_eq!(checkout.siblings.len(), 1);
+        let (declared, sibling) = &checkout.siblings[0];
+        assert_eq!(declared.to_string(), format!("lib@{}", fixture.lib_sha));
+        assert_eq!(sibling.path, root.join("lib"));
+        assert_eq!(sibling.repo, git_root.join("lib"));
+        assert!(
+            !git_root.join("app-job-01mir000").exists(),
+            "no beside-repo worktree"
+        );
+        // The isolation property: `../lib` FROM the primary resolves to the
+        // MIRRORED lib, not the live checkout an 087 worktree would reach.
+        assert_eq!(
+            std::fs::canonicalize(checkout.path.join("../lib")).unwrap(),
+            std::fs::canonicalize(&root.join("lib")).unwrap()
+        );
+        assert_ne!(
+            std::fs::canonicalize(checkout.path.join("../lib")).unwrap(),
+            std::fs::canonicalize(&fixture.live_lib).unwrap()
+        );
+        // The mirror shape: cwd is the ROOT, so `cd app` resolves from it.
+        assert_eq!(cwd.as_deref(), Some(root.as_path()));
+        assert!(root.join("app").is_dir() && root.join("lib").is_dir());
+        // Each worktree has its own `.target`, dot-safe, all inside the root.
+        assert_eq!(checkout.target_dir(), root.join("app.target"));
+        assert_eq!(sibling.target_dir(), root.join("lib.target"));
+        assert_eq!(
+            checkout.target_dirs(),
+            vec![
+                ("app".into(), root.join("app.target")),
+                ("lib".into(), root.join("lib.target"))
+            ]
+        );
+        // Both repos registered exactly one extra worktree each.
+        assert_eq!(registered_worktrees(&checkout.repo).len(), 2);
+        assert_eq!(registered_worktrees(&sibling.repo).len(), 2);
+
+        // Teardown: primary + sibling + the root, and the registries are clean.
+        let primary_repo = checkout.repo.clone();
+        let sibling_repo = sibling.repo.clone();
+        room.cleanup_worktree(Some(&checkout));
+        assert!(!root.exists(), "the per-job root is gone, targets with it");
+        assert_eq!(registered_worktrees(&primary_repo).len(), 1);
+        assert_eq!(registered_worktrees(&sibling_repo).len(), 1);
+        // The live checkouts were never touched.
+        assert!(fixture.live_lib.join(".git").is_dir());
+    }
+
+    #[test]
+    fn a_mirror_joins_cwd_under_the_root_like_the_gate_scripts_expect() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01cwd000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        spec.cwd = Some("app/crates".into());
+        let (cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        // `--cwd DIR` joins under the ROOT (the mirrored shape), and the
+        // primary's manifest is still what the isolation check reads.
+        assert_eq!(
+            cwd,
+            checkout.root.as_ref().map(|root| root.join("app/crates"))
+        );
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    #[test]
+    fn an_undeclared_path_dep_fails_the_mirror_and_rolls_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        // A SECOND path dep (`../render`) that --mirror does not declare.
+        let fixture = mirror_repo_fixture(&git_root, "render = { path = \"../render\" }\n");
+        let mut spec = job("01und000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let id8: String = spec.id.chars().take(8).collect();
+        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("an undeclared sibling must fail hard");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("undeclared sibling \"render\""),
+            "the failure must name it: {message}"
+        );
+        assert!(message.contains("--mirror"), "{message}");
+        // Nothing survives the refusal — no root, no registered worktrees.
+        assert!(!root.exists(), "rolled back");
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("lib")).len(), 1);
+        assert!(git_root.join("render").is_dir(), "the live checkout stays");
+
+        // The same job with `render` declared passes: the gate is the list.
+        spec.mirror = Some(format!(
+            "lib@{},render@{}",
+            fixture.lib_sha, fixture.render_sha
+        ));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        room.cleanup_worktree(checkout.as_ref());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_path_dep_that_climbs_past_the_mirror_fails_even_when_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        // `../../lib` from `<root>/app` leaves the root for the LIVE lib.
+        let fixture = mirror_repo_fixture(&git_root, "live = { path = \"../../lib\" }\n");
+        let mut spec = job("01esc000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("an escape to a live checkout must fail");
+        assert!(
+            format!("{error:#}").contains("undeclared sibling \"lib\""),
+            "{error:#}"
+        );
+        assert!(
+            !git_root.join(".agent-mail-mirror-01esc0000").exists(),
+            "rolled back"
+        );
+    }
+
+    #[test]
+    fn a_failing_sibling_add_rolls_back_the_worktrees_already_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01rbk000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        // `lib` resolves; `render` is a repo whose sha is not there, so the
+        // SECOND sibling add fails after app and lib already landed.
+        spec.mirror = Some(format!(
+            "lib@{},render@{}",
+            fixture.lib_sha, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        ));
+        let id8: String = spec.id.chars().take(8).collect();
+        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a failing sibling add must fail the job");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("git worktree add") && message.contains("render"),
+            "names the sibling that failed: {message}"
+        );
+        // Rollback: app and lib are unregistered, the root is gone.
+        assert!(!root.exists(), "the root and every worktree in it are gone");
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("lib")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("render")).len(), 1);
+        // The retry is not blocked by debris.
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        room.cleanup_worktree(checkout.as_ref());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_mirror_root_clash_refuses_instead_of_building_into_debris() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01mcl000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        // Debris from a crashed run occupies the root this job would take.
+        fs::create_dir_all(git_root.join(".agent-mail-mirror-01mcl000")).unwrap();
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a clash must refuse");
+        assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+        // Nothing was added to any repo.
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+    }
+
+    #[test]
+    fn a_mirror_without_a_worktree_refuses_to_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        // A hand-built spec that never passed `rig run`: the queue door and
+        // the executor both refuse it.
+        let mut spec = job("01now000000000000000000000000001", Lane::Shared, 0.0);
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        spec.worktree = None;
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("--mirror needs --worktree");
+        assert!(format!("{error:#}").contains("--worktree"), "{error:#}");
+        assert!(
+            room.enqueue_job(&spec).is_err(),
+            "refused at the queue door too"
+        );
+        assert!(
+            !room
+                .jobs_dir("queue")
+                .join(format!("{}.json", spec.id))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn enqueue_refuses_a_structurally_bad_mirror_but_not_a_large_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        // Duplicate siblings: refused at the queue door, never admitted.
+        let mut spec = job("01dup000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some("app@a".into());
+        spec.mirror = Some("lib@b,lib@c".into());
+        let error = room.enqueue_job(&spec).expect_err("duplicate siblings");
+        assert!(
+            format!("{error:#}").contains("duplicate mirror sibling lib"),
+            "{error:#}"
+        );
+        assert!(
+            !room
+                .jobs_dir("queue")
+                .join(format!("{}.json", spec.id))
+                .exists()
+        );
+        // The cap is a submit-side decision (--allow-big-mirror is not on the
+        // wire): nine siblings are admitted here, refused only in `rig run`.
+        let nine: Vec<String> = (0..9).map(|index| format!("s{index}@sha")).collect();
+        let mut big = job("01big000000000000000000000000001", Lane::Shared, 0.0);
+        big.worktree = Some("app@a".into());
+        big.mirror = Some(nine.join(","));
+        // The queue file is written before the scheduler runs; on this embedded
+        // test host only the START is refused, which says nothing about the
+        // mirror. A mirror refusal here would name the cap.
+        if let Err(error) = room.enqueue_job(&big) {
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains("mirror") && !message.contains("cap"),
+                "the cap must not be re-applied at the queue door: {message}"
+            );
+        }
+        assert!(
+            room.jobs_dir("queue")
+                .join(format!("{}.json", big.id))
+                .exists(),
+            "a large mirror is queued; the cap is submit-side"
+        );
+    }
+
+    // ── Issue 095: the mirror set joins the key identity ──
+
+    #[test]
+    fn the_mirror_set_joins_the_key_identity_through_the_referee() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        let mut first = job("01ka00000000000000000000000000001", Lane::Shared, 0.0);
+        first.key = Some("bench".into());
+        first.worktree = Some("app@a".into());
+        first.mirror = Some("lib@b,render@d".into());
+        // Same --key, one sibling sha different: another run, never a shared one.
+        let mut second = first.clone();
+        second.id = "01kb00000000000000000000000000001".into();
+        second.mirror = Some("lib@c,render@d".into());
+        // Same set, reverse order: the SAME run (a mirror is a set).
+        let mut third = first.clone();
+        third.id = "01kc00000000000000000000000000001".into();
+        third.mirror = Some("render@d,lib@b".into());
+        let key = first.referee_key().expect("a keyed job");
+        let claim = |spec: &JobSpec| KeyClaim {
+            key: spec.referee_key().expect("a keyed job"),
+            rig: "amo".into(),
+            id: spec.id.clone(),
+            notify: None,
+            tenant: None,
+        };
+        assert_eq!(room.claim_key(&claim(&first)).unwrap(), KeyOutcome::Claimed);
+        assert_eq!(
+            room.claim_key(&claim(&second)).unwrap(),
+            KeyOutcome::Claimed,
+            "same --key, different mirror: two runs"
+        );
+        assert_eq!(
+            room.claim_key(&claim(&third)).unwrap(),
+            KeyOutcome::Duplicate {
+                rig: "amo".into(),
+                id: first.id.clone()
+            }
+        );
+        // The user's key is untouched on the spec — mail still says `bench`.
+        assert_eq!(first.key.as_deref(), Some("bench"));
+        assert!(key.starts_with("bench|mirror:"));
+    }
+
+    #[test]
+    fn a_plain_keyed_job_keeps_its_key_verbatim_and_still_releases_it() {
+        // The regression this pins: folding the mirror into the referee key
+        // once made a NON-mirror job's key resolve to None, so finish/cancel
+        // silently stopped releasing it and a resubmit read DUPLICATE for
+        // two days.
+        let (_dir, room) = rehome_room();
+        let mut spec = job("01plk000000000000000000000000001", Lane::Shared, 0.0);
+        spec.key = Some("bench-plain".into());
+        spec.worktree = Some("app@a".into());
+        assert_eq!(spec.referee_key().as_deref(), Some("bench-plain"));
+        let mut bare = spec.clone();
+        bare.worktree = None;
+        assert_eq!(bare.referee_key().as_deref(), Some("bench-plain"));
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        write_json(
+            &room.jobs_dir("queue").join(format!("{}.json", spec.id)),
+            &spec,
+        )
+        .unwrap();
+        let key = spec.referee_key().unwrap();
+        room.claim_key(&KeyClaim {
+            key: key.clone(),
+            rig: "bmo".into(),
+            id: spec.id.clone(),
+            notify: None,
+            tenant: None,
+        })
+        .unwrap();
+        // Cancelling the queued job frees the key again.
+        room.cancel_job(&spec.id).unwrap();
+        assert!(
+            !room
+                .jobs_dir("keys")
+                .join(format!("{}.json", key_file_name(&key)))
+                .exists(),
+            "a plain keyed job releases its key on cancel"
+        );
+    }
+
+    // ── Issue 095: surfaces ──
+
+    #[test]
+    fn unset_mirror_records_serialize_byte_identically_and_a_mirror_survives_the_wire() {
+        let plain = job("01byi000000000000000000000000001", Lane::Shared, 1.0);
+        let bytes = String::from_utf8(serde_json::to_vec(&plain).unwrap()).unwrap();
+        assert!(!bytes.contains("mirror"), "{bytes}");
+        // A spec written before mirrors existed still decodes.
+        let decoded: JobSpec = serde_json::from_str(
+            r#"{"id":"x","lane":"shared","title":"t","argv":["true"],"notify_mode":"queued","submitted_at":"t"}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.mirror, None);
+        // A mirrored spec round-trips through `rig enqueue`'s payload.
+        let mut mirrored = plain.clone();
+        mirrored.worktree = Some("app@a".into());
+        mirrored.mirror = Some("lib@b,render@c".into());
+        let wire = encode_spec(&mirrored).unwrap();
+        let back: JobSpec = decode(&wire).unwrap();
+        assert_eq!(back.mirror.as_deref(), Some("lib@b,render@c"));
+        assert_eq!(back.worktree.as_deref(), Some("app@a"));
+        // The 087 layout is pinned separately and untouched: no mirror, no
+        // root, and the serialized form carries no mirror key at all.
+        assert_eq!(plain.mirror, None);
+    }
+
+    #[test]
+    fn rig_status_lines_carry_the_mirror_sibling_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let queued_dir = dir.path().join("jobs/queue");
+        fs::create_dir_all(&queued_dir).unwrap();
+        let mut mirrored = job("01sta000000000000000000000000001", Lane::Shared, 1.0);
+        mirrored.title = "gate".into();
+        mirrored.worktree = Some("app@a".into());
+        mirrored.mirror = Some("lib@b,render@c".into());
+        write_json(&queued_dir.join(format!("{}.json", mirrored.id)), &mirrored).unwrap();
+        let mut single = job("01stb000000000000000000000000001", Lane::Shared, 1.0);
+        single.title = "one".into();
+        single.mirror = Some("lib@b".into());
+        write_json(&queued_dir.join(format!("{}.json", single.id)), &single).unwrap();
+        let mut plain = job("01stp000000000000000000000000001", Lane::Shared, 1.0);
+        plain.title = "plain".into();
+        write_json(&queued_dir.join(format!("{}.json", plain.id)), &plain).unwrap();
+
+        let summary = room.job_summary();
+        let line = |id: &str| {
+            summary
+                .queued
+                .iter()
+                .find(|line| line.id == id)
+                .expect("queued line")
+                .text
+                .clone()
+        };
+        // Position is the queue's business (tier, then submission); the
+        // mirror column is what this pins.
+        assert!(
+            line(&mirrored.id)
+                .ends_with("Shared · hours · est - · gate, mirror: 2 siblings · for -"),
+            "{}",
+            line(&mirrored.id)
+        );
+        assert!(
+            line(&single.id).ends_with("Shared · hours · est - · one, mirror: 1 sibling · for -"),
+            "{}",
+            line(&single.id)
+        );
+        // A plain job's line is byte-identical to the old format.
+        assert!(
+            line(&plain.id).ends_with("Shared · hours · est - · plain · for -"),
+            "{}",
+            line(&plain.id)
+        );
+        assert!(!line(&plain.id).contains("mirror"), "{}", line(&plain.id));
+        assert_eq!(mirror_column(None), "");
+        assert_eq!(mirror_column(Some("a@b")), ", mirror: 1 sibling");
+        assert_eq!(mirror_column(Some("a@b,c@d")), ", mirror: 2 siblings");
+    }
+
+    // ── Issue 095: one bounded resolvability probe for the whole list ──
+
+    #[test]
+    fn the_probe_runs_the_whole_list_in_one_command_on_this_rig() {
+        let (dir, room) = rehome_room();
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let worktree = format!("app@{}", fixture.app_sha);
+        // Every target resolves: one local probe, no ssh route involved.
+        room.probe_resolvable_with(
+            "bmo",
+            &worktree,
+            Some(&format!("lib@{}", fixture.lib_sha)),
+            &git_root.display().to_string(),
+        )
+        .unwrap();
+        // The sha-validation fix: a revision the probe would have
+        // interpolated unchecked now refuses before anything runs.
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                &format!("app@{};id", fixture.app_sha),
+                None,
+                &git_root.display().to_string(),
+            )
+            .expect_err("a bad revision must refuse");
+        assert!(
+            format!("{error:#}").contains("invalid revision"),
+            "{error:#}"
+        );
+        // An unresolvable sibling is named by the probe itself.
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                &worktree,
+                Some("lib@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                &git_root.display().to_string(),
+            )
+            .expect_err("a missing sha must refuse");
+        assert!(
+            format!("{error:#}")
+                .contains("rig bmo cannot resolve lib@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            "{error:#}"
+        );
+        // A repo that is not on the rig at all.
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                &worktree,
+                Some("nope@abc"),
+                &git_root.display().to_string(),
+            )
+            .expect_err("a missing repo must refuse");
+        assert!(
+            format!("{error:#}").contains("rig bmo cannot resolve nope@abc"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_probe_refuses_a_mirror_sibling_a_move_would_need() {
+        // `move_job_local` re-validates resolvability on the target through
+        // this probe before its atomic re-home. The move itself needs live
+        // rig routes (`rig::status`), so what is pinned here is the refusal
+        // the move surfaces: the whole list, naming the sibling that fails.
+        let (dir, room) = rehome_room();
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01prb000000000000000000000000001", Lane::Shared, 0.0);
+        spec.movable = true;
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        // `render` exists on this rig, but not at that sha.
+        spec.mirror = Some(format!(
+            "lib@{},render@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            fixture.lib_sha
+        ));
+        fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+        write_json(
+            &room.jobs_dir("queue").join(format!("{}.json", spec.id)),
+            &spec,
+        )
+        .unwrap();
+        let error = room
+            .probe_resolvable_with(
+                "bmo",
+                spec.worktree.as_deref().unwrap(),
+                spec.mirror.as_deref(),
+                &git_root.display().to_string(),
+            )
+            .expect_err("the move must refuse");
+        assert!(
+            format!("{error:#}").contains("cannot resolve render@deadbeef"),
+            "{error:#}"
+        );
+        // The queue still holds the spec, untouched.
+        assert!(
+            room.jobs_dir("queue")
+                .join(format!("{}.json", spec.id))
+                .exists()
+        );
+    }
+
+    // ── Issue 093 at the submit door: no relative `cd <repo>` from the worktree root ──
+
+    #[test]
+    fn a_relative_cd_into_the_primary_is_caught_in_every_dead_shape() {
+        let dead = [
+            // The four shapes from the sprint!320 record, as the single
+            // (shelled) element.
+            vec!["cd app"],
+            vec!["cd app; cargo test"],
+            vec!["cd app && cargo test"],
+            vec!["cd app/crates && cargo test"],
+            // The same, run by a shell the argv names directly.
+            vec!["bash", "-lc", "cd app && cargo test"],
+            vec!["/bin/sh", "-c", "cd app/crates/x; make"],
+            vec!["bash", "-l", "-c", "cd app && true"],
+            vec!["env", "FOO=1", "zsh", "-c", "cd app"],
+            vec!["sudo", "bash", "-c", "cd app && cargo test"],
+            // A wrapper inside script text hands the command position on.
+            vec!["sudo bash -c 'cd app'"],
+            vec!["exec bash -c 'cd app'"],
+            // A shell inside a shell, and a subshell.
+            vec!["bash -lc 'cd app && cargo test'"],
+            vec!["echo $(cd app && pwd)"],
+            vec!["(cd app && cargo test)"],
+            // Roundabout spellings of the same death.
+            vec!["cd ./app && cargo test"],
+            vec!["cd 'app' && cargo test"],
+            vec!["cd -- app"],
+            vec!["cd -L app"],
+            vec!["true && cd app/"],
+            vec!["FOO=1 cd app && cargo test"],
+            vec!["if true; then cd app; fi"],
+            vec!["for x in a; do cd app; done"],
+            vec!["! cd app || exit 1"],
+            vec!["time cd app"],
+            // A pre-split compound the executor shells as one line.
+            vec!["echo hi; cd app", "&& cargo test"],
+        ];
+        for argv in dead {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert!(
+                dead_relative_cd(&argv, "app").is_some(),
+                "a dead command was not caught: {argv:?}"
+            );
+        }
+        // The named target is what the message shows — the repo, or the path
+        // into it, with `./` and a trailing slash normalized away or kept.
+        let target = |argv: &[&str]| {
+            dead_relative_cd(
+                &argv
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect::<Vec<_>>(),
+                "app",
+            )
+        };
+        assert_eq!(
+            target(&["cd app/crates && cargo test"]).as_deref(),
+            Some("app/crates")
+        );
+        assert_eq!(target(&["cd ./app && cargo test"]).as_deref(), Some("app"));
+        assert_eq!(target(&["true && cd app/"]).as_deref(), Some("app/"));
+    }
+
+    #[test]
+    fn a_healthy_command_is_never_mistaken_for_the_dead_cd() {
+        let healthy = [
+            // Not a command: a string, a message, a pattern.
+            vec!["echo \"cd app\""],
+            vec!["echo cd app"],
+            vec!["echo 'cd app && cargo test'"],
+            vec!["git", "commit", "-m", "fix: cd app before building"],
+            vec!["git", "commit", "-m", "run; cd app first"],
+            vec!["grep", "cd app", "notes.txt"],
+            vec!["printf '%s\\n' \"cd app\""],
+            // A comment, even one with a separator in it.
+            vec!["true; # cd app here; cd app"],
+            vec!["# cd app\ncargo test"],
+            // A different directory that merely starts like the repo.
+            vec!["cd application && cargo test"],
+            vec!["cd apps && cargo test"],
+            vec!["cd app2"],
+            vec!["cd .."],
+            vec!["cd -"],
+            vec!["cd"],
+            // Absolute, home, and variable targets are not the relative form.
+            vec!["cd /Users/kat/git/app && cargo test"],
+            vec!["cd ~/git/app"],
+            vec!["cd \"$REPO\" && cargo test"],
+            vec!["cd $HOME/app"],
+            // No shell in the argv: `cd` can only be a plain word to some program.
+            vec!["echo", "cd app"],
+            vec!["git", "commit", "-m", "cd app"],
+            vec!["cargo", "test"],
+            // A shell running a FILE: its contents are not in the argv.
+            vec!["bash", "script.sh"],
+            vec!["bash", "-e", "script.sh"],
+            // `cd` not at a command position.
+            vec!["echo done cd app"],
+            // A shell invocation that is merely DATA: `echo` does not hand the
+            // command position on, so this is not a script the job runs.
+            vec!["echo bash -c \"cd app\""],
+            vec!["echo", "bash", "-c", "cd app"],
+        ];
+        // Known misses, on purpose — each is today's behavior (the job dies
+        // on the rig), never a refusal of healthy work: a wrapper's option
+        // ARGUMENT (`nice -n 5`, `sudo -u user`) takes the command position,
+        // so a shell behind it is not recognized.
+        for argv in [
+            vec!["nice", "-n", "5", "sh", "-c", "cd app"],
+            vec!["sudo", "-u", "kat", "bash", "-c", "cd app"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert_eq!(
+                dead_relative_cd(&argv, "app"),
+                None,
+                "if this now fires, move it to the caught table: {argv:?}"
+            );
+        }
+        for argv in healthy {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            assert_eq!(
+                dead_relative_cd(&argv, "app"),
+                None,
+                "a healthy command was refused: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cd_refusal_needs_a_worktree_and_is_silent_under_a_mirror() {
+        let argv = vec!["cd app && cargo test".to_string()];
+        // A plain worktree job: refused, and the message says how to fix it.
+        let refusal = dead_relative_cd_refusal(&argv, Some("app@abc"), None)
+            .expect("a plain worktree job that cds into its repo");
+        for expected in [
+            "cwd is the worktree root (the app tree itself)",
+            "`cd app` cannot resolve",
+            "--cwd DIR",
+            "--mirror",
+        ] {
+            assert!(
+                refusal.contains(expected),
+                "missing {expected:?} in: {refusal}"
+            );
+        }
+        // A mirror: the cwd is the mirror root, and `cd app` is correct there.
+        assert_eq!(
+            dead_relative_cd_refusal(&argv, Some("app@abc"), Some("lib@b")),
+            None
+        );
+        // No worktree: the cwd is whatever the submitter's cwd was.
+        assert_eq!(dead_relative_cd_refusal(&argv, None, None), None);
+        // A different repo: not this job's death.
+        assert_eq!(
+            dead_relative_cd_refusal(&argv, Some("other@abc"), None),
+            None
+        );
+        // An unparseable worktree is some other check's refusal.
+        assert_eq!(
+            dead_relative_cd_refusal(&argv, Some("not-a-spec"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn the_queue_door_refuses_the_dead_cd_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("bmo").unwrap();
+        let mut spec = job("01cdd000000000000000000000000001", Lane::Shared, 1.0);
+        spec.worktree = Some("app@abc".into());
+        spec.argv = vec!["cd app && cargo test".into()];
+        let error = room
+            .enqueue_job(&spec)
+            .expect_err("refused at the queue door");
+        let message = format!("{error:#}");
+        assert!(message.contains("cwd is the worktree root"), "{message}");
+        assert!(
+            !room
+                .jobs_dir("queue")
+                .join(format!("{}.json", spec.id))
+                .exists(),
+            "never admitted"
+        );
+        // The same command under a mirror is what a mirror is for.
+        spec.mirror = Some("lib@b".into());
+        if let Err(error) = room.enqueue_job(&spec) {
+            assert!(
+                !format!("{error:#}").contains("cwd is the worktree root"),
+                "a mirrored job must not trip this check: {error:#}"
+            );
+        }
     }
 
     fn baseline() -> Baseline {

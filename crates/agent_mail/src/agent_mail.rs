@@ -9,6 +9,7 @@
 pub mod boss;
 pub mod branch_upkeep;
 pub mod jobs;
+pub mod mirror;
 pub mod rig;
 pub mod sync;
 pub mod tenant;

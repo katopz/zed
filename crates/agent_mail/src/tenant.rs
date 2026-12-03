@@ -255,6 +255,7 @@ mod tests {
             notify_mode: crate::MailMode::Queued,
             timeout_secs: None,
             worktree: None,
+            mirror: None,
             verify: None,
             result_path: None,
             est_secs: None,
