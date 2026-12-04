@@ -11,9 +11,14 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 240;
 /// Default for `AgentSettings::verdict_max_rounds` (proposal 001).
 pub const DEFAULT_VERDICT_MAX_ROUNDS: usize = 3;
 
-/// Default for `AgentSettings::fork.mail_spawn_thread_cap` (issue 065 lane
-/// 2): the historical hard cap the bridge carried as a const.
-pub const DEFAULT_MAIL_SPAWN_THREAD_CAP: usize = 8;
+/// Hard ceiling on concurrent mail-driven (resumed or spawned) threads,
+/// whatever `mail_spawn_thread_cap` says (issue 099). Each one runs turns
+/// on the same rate-limited model pool; a restart with dozens of parked
+/// wakes drained tokens and kept the provider rate-limited.
+pub const MAX_MAIL_SPAWN_THREAD_CAP: usize = 3;
+
+/// Default for `AgentSettings::fork.mail_spawn_thread_cap`.
+pub const DEFAULT_MAIL_SPAWN_THREAD_CAP: usize = MAX_MAIL_SPAWN_THREAD_CAP;
 
 #[derive(Clone, Debug)]
 pub struct ForkAgentSettings {
@@ -90,7 +95,7 @@ impl ForkAgentSettings {
             mail_spawn_thread_cap: content
                 .mail_spawn_thread_cap
                 .unwrap_or(DEFAULT_MAIL_SPAWN_THREAD_CAP)
-                .max(1),
+                .clamp(1, MAX_MAIL_SPAWN_THREAD_CAP),
         }
     }
 }

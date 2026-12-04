@@ -1192,6 +1192,11 @@ fn route_orphan_targets(
         (false, 1) => usize::from(tick % 2 == 1),
         (false, budget) => (budget / 4).clamp(1, spawn.len()),
     };
+    // Issue 099: the scarce slots go to the most recently active threads —
+    // a parked wake on a thread nobody touched for days is the cheapest to
+    // leave waiting.
+    let mut resolved = resolved;
+    resolved.sort_by_key(|target| std::cmp::Reverse(target.updated_at));
     let resume = resolved
         .into_iter()
         .take(budget - spawn_reserve)
@@ -1240,6 +1245,8 @@ struct SavedThreadTarget {
     session_id: acp_v2::SessionId,
     work_dirs: PathList,
     name_override: Option<String>,
+    /// Last activity of the saved thread; the most recent resume first.
+    updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Finds the saved top-level thread each inbox name asks for: `zed-*` names
@@ -1279,6 +1286,7 @@ async fn lookup_saved_threads(
                     inbox,
                     session_id: thread.id.clone(),
                     work_dirs: thread.folder_paths.clone(),
+                    updated_at: thread.updated_at,
                 })
         })
         .collect())
@@ -2129,6 +2137,7 @@ mod tests {
             session_id: acp_v2::SessionId::new("abc"),
             work_dirs: PathList::default(),
             name_override: Some("task-foo".into()),
+            updated_at: chrono::Utc::now(),
         }];
         let candidates = ["task-foo", "task-new", "zed-dead0000"]
             .map(String::from)
@@ -2160,6 +2169,8 @@ mod tests {
             session_id: acp_v2::SessionId::new(format!("session-{index}")),
             work_dirs: PathList::default(),
             name_override: None,
+            updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(index as i64, 0)
+                .unwrap_or_default(),
         };
         let backlog = |count: usize| (0..count).map(target).collect::<Vec<_>>();
         let candidates = |count: usize| {
@@ -2204,6 +2215,31 @@ mod tests {
         let (resume, spawn) =
             route_orphan_targets(candidates(300), backlog(300), true, 0, &mut unresolved, 5);
         assert!(resume.is_empty() && spawn.is_empty());
+    }
+
+    #[test]
+    fn route_resumes_the_most_recently_active_threads_first() {
+        let target = |inbox: &str, seconds: i64| SavedThreadTarget {
+            inbox: inbox.into(),
+            session_id: acp_v2::SessionId::new(inbox.to_string()),
+            work_dirs: PathList::default(),
+            name_override: None,
+            updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0)
+                .unwrap_or_default(),
+        };
+        let resolved = vec![
+            target("zed-old00000", 10),
+            target("zed-new00000", 30),
+            target("zed-mid00000", 20),
+        ];
+        let candidates = resolved.iter().map(|target| target.inbox.clone()).collect();
+        let (resume, spawn) =
+            route_orphan_targets(candidates, resolved, true, 2, &mut HashMap::default(), 2);
+        assert!(spawn.is_empty());
+        assert_eq!(
+            resume.iter().map(|target| target.inbox.as_str()).collect::<Vec<_>>(),
+            vec!["zed-new00000", "zed-mid00000"]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 #
 # Resume is carried by the fork's own machinery, not by this script: mail to a
 # saved thread's inbox resumes it (the bridge splits orphan inboxes into
-# resumes FIRST, capped by MAX_MAIL_SPAWNED_THREADS = 8 concurrent mail-driven
+# resumes FIRST, capped by the mail-thread cap (hard ceiling 3, issue 099) concurrent mail-driven
 # threads), and the donor project is re-picked automatically (the issue-082
 # cold-start host). Consequences this script is honest about:
 # - Pings for threads past the cap STAY in their inboxes: each resumes as soon
@@ -99,7 +99,7 @@ SENDER="${PROBE_INBOX}@${RIG}"
 TS="$(date +%Y%m%d-%H%M%S)"
 SNAP="$MAIL_HOME/hotswap-snapshot-$TS.json"
 # The fork's mail-driven-thread cap — the `agent.mail_spawn_thread_cap`
-# setting (issue 065 lane 2), default 8 (the pre-setting const it replaced).
+# setting (issue 065 lane 2), hard-clamped to 3 in the app (issue 099).
 # Read from the settings file so the wave plan matches what the app will
 # actually honor; the settings file is JSONC (// comments, trailing commas),
 # so the reader strips both before parsing.
@@ -111,12 +111,12 @@ raw = re.sub(r",\s*([}\]])", r"\1", raw)
 try:
     settings = json.loads(raw)
 except Exception:
-    print(8)
+    print(3)
     raise SystemExit
 agent = settings.get("agent", {})
 fork = agent.get("fork", {})
-cap = agent.get("mail_spawn_thread_cap", fork.get("mail_spawn_thread_cap", 8))
-print(max(1, int(cap)))
+cap = agent.get("mail_spawn_thread_cap", fork.get("mail_spawn_thread_cap", 3))
+print(min(3, max(1, int(cap))))
 '
 MAX_MAIL_THREADS="$(python3 -c "$MAIL_CAP_READER" "$HOME/.config/zed/settings.json")"
 
@@ -138,7 +138,8 @@ if [[ "$VERDICT_ONLY" = 1 ]]; then
 import glob, json, os, sys
 home, snap_path, cap = sys.argv[1], sys.argv[2], sys.argv[3]
 snap = json.load(open(snap_path))
-sent = [r["name"] for r in snap.get("threads", [])]
+sent = [r["name"] for r in snap.get("threads", [])][: int(cap)]
+not_woken = [r["name"] for r in snap.get("threads", [])][int(cap):]
 ok = set()
 base = os.path.join(home, "inbox", "hotswap-probe")
 for f in glob.glob(os.path.join(base, "new", "*.json")) + glob.glob(os.path.join(base, "cur", "*.json")):
@@ -158,9 +159,11 @@ back = [n for n in sent if n in ok or n in live_now]
 parked = [n for n in sent if n not in back]
 print(f"resumed ({len(back)}/{len(sent)}):", ", ".join(back) or "-")
 if parked:
-    print(f"parked ({len(parked)}) — cap-gated ({cap} mail-driven threads max): their pings sit")
-    print("  in their inboxes and resume as slots free, or click them open in the panel:")
-    print(" ", ", ".join(parked))
+    print(f"pinged but not back yet ({len(parked)}):", ", ".join(parked))
+if not_woken:
+    print(f"not woken ({len(not_woken)}) — only the {cap} most recent are re-woken (issue 099);")
+    print("  each resumes on its own next mail, or click it open in the panel:")
+    print(" ", ", ".join(not_woken))
 PYEOF
   exit 0
 fi
@@ -197,7 +200,7 @@ for f in sorted(glob.glob(os.path.join(home, "live", "*.json"))):
     rows.append({"name": name, "status": d.get("status", "?"),
                  "updated_at": d.get("updated_at", "")})
 prio = [s.strip() for s in os.environ.get("HOTSWAP_PRIORITY", "").split(",") if s.strip()]
-rows.sort(key=lambda r: r["updated_at"])
+rows.sort(key=lambda r: r["updated_at"], reverse=True)
 rows.sort(key=lambda r: r["name"] in prio, reverse=True)
 print(json.dumps(rows, indent=1))
 PYEOF
@@ -214,8 +217,8 @@ else
   echo "running: NO (swap-only state; --execute will just launch)"
 fi
 echo "live threads: $n_threads (generating: $gen_count)"
-waves=$(( (n_threads + MAX_MAIL_THREADS - 1) / MAX_MAIL_THREADS ))
-echo "wake plan: $waves wave(s) of <= $MAX_MAIL_THREADS (fork cap), priority: $PRIORITY"
+wake_count=$(( n_threads < MAX_MAIL_THREADS ? n_threads : MAX_MAIL_THREADS ))
+echo "wake plan: the $wake_count most recent thread(s) (cap $MAX_MAIL_THREADS), priority: $PRIORITY; the rest stay saved"
 
 # ---------- snapshot (written BEFORE anything is killed; the recovery artifact) ----------
 python3 - "$SNAP" "$APP_DIR" "$app_stamp" "$pid" "$inode" "$roster" <<'PYEOF'
@@ -284,7 +287,7 @@ mkdir -p "$MAIL_HOME/inbox/$PROBE_INBOX/new" "$MAIL_HOME/inbox/$PROBE_INBOX/cur"
 names=()
 while IFS= read -r n; do
   [[ -n "$n" ]] && names+=("$n")
-done < <(echo "$roster" | python3 -c 'import json,sys;print("\n".join(r["name"] for r in json.load(sys.stdin)))')
+done < <(echo "$roster" | python3 -c 'import json,sys;print("\n".join(r["name"] for r in json.load(sys.stdin)[:int(sys.argv[1])]))' "$MAX_MAIL_THREADS")
 if [[ "${#names[@]}" -eq 0 ]]; then
   echo "no live threads in the snapshot; nothing to re-wake."
   exit 0
@@ -327,7 +330,8 @@ python3 - "$MAIL_HOME" "$SNAP" "$MAX_MAIL_THREADS" <<'PYEOF'
 import glob, json, os, sys
 home, snap_path, cap = sys.argv[1], sys.argv[2], sys.argv[3]
 snap = json.load(open(snap_path))
-sent = [r["name"] for r in snap.get("threads", [])]
+sent = [r["name"] for r in snap.get("threads", [])][: int(cap)]
+not_woken = [r["name"] for r in snap.get("threads", [])][int(cap):]
 ok = set()
 base = os.path.join(home, "inbox", "hotswap-probe")
 for f in glob.glob(os.path.join(base, "new", "*.json")) + glob.glob(os.path.join(base, "cur", "*.json")):
@@ -347,10 +351,12 @@ back = [n for n in sent if n in ok or n in live_now]
 parked = [n for n in sent if n not in back]
 print(f"resumed ({len(back)}/{len(sent)}):", ", ".join(back) or "-")
 if parked:
-    print(f"parked ({len(parked)}) — cap-gated ({cap} mail-driven threads max): their pings sit")
-    print("  in their inboxes and resume as slots free, or click them open in the panel:")
-    print(" ", ", ".join(parked))
+    print(f"pinged but not back yet ({len(parked)}):", ", ".join(parked))
+if not_woken:
+    print(f"not woken ({len(not_woken)}) — only the {cap} most recent are re-woken (issue 099);")
+    print("  each resumes on its own next mail, or click it open in the panel:")
+    print(" ", ", ".join(not_woken))
 with open(snap_path + ".verdict", "w") as f:
-    json.dump({"resumed": back, "parked": parked}, f, indent=1)
+    json.dump({"resumed": back, "parked": parked, "not_woken": not_woken}, f, indent=1)
 print("verdict file:", snap_path + ".verdict")
 PYEOF
