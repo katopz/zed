@@ -4932,6 +4932,57 @@ async fn test_search_matches_regardless_of_case(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_search_matches_thread_mail_address(cx: &mut TestAppContext) {
+    // Peers, job mail and logs name a thread by its agent-mail address
+    // (`zed-<id>@<rig>`), which is not part of its title.
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    for (session, title) in [
+        ("38fc5058-aaaa", "Rebuild Zed Dev"),
+        ("c8b4c355-bbbb", "Other Lane"),
+    ] {
+        save_thread_metadata(
+            acp::SessionId::new(Arc::from(session)),
+            Some(title.into()),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+            None,
+            None,
+            &project,
+            cx,
+        );
+    }
+    cx.run_until_parked();
+
+    let expected = vec!["v [my-project]", "  Rebuild Zed Dev  <== selected"];
+    type_in_search(&sidebar, "zed-38fc5058", cx);
+    assert_eq!(visible_entries_as_strings(&sidebar, cx), expected);
+    type_in_search(&sidebar, "ZED-38FC", cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        expected,
+        "case-insensitive"
+    );
+
+    let rig_suffix = agent::self_rig().map_or(String::new(), |rig| format!("@{rig}"));
+    type_in_search(&sidebar, &format!("zed-38fc5058{rig_suffix}"), cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        expected,
+        "full address"
+    );
+
+    // The shared prefix/suffix alone names no particular thread.
+    type_in_search(&sidebar, "zed-", cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        Vec::<String>::new()
+    );
+}
+
+#[gpui::test]
 async fn test_escape_from_search_focuses_first_thread(cx: &mut TestAppContext) {
     // Scenario: A user searches, finds what they need, then presses Escape
     // in the search field to hand keyboard control back to the thread list.
@@ -17601,4 +17652,38 @@ fn test_folded_chain_surfaces_the_most_urgent_status() {
         ),
         AgentThreadStatus::WaitingForConfirmation
     );
+}
+
+#[test]
+fn test_mail_address_matches_query_needs_the_distinguishing_part() {
+    let address = "zed-38fc5058@amo";
+    for query in [
+        "zed-38fc5058@amo",
+        "zed-38fc5058",
+        "38fc5058",
+        "38FC",
+        "c505",
+        "5058@amo",
+    ] {
+        assert!(mail_address_matches_query(address, query), "{query}");
+    }
+    for query in [
+        "",
+        "  ",
+        "amo",
+        "@amo",
+        "zed-",
+        "zed-38",
+        "8@amo",
+        "38fc5058@bmo",
+    ] {
+        assert!(!mail_address_matches_query(address, query), "{query}");
+    }
+    assert!(mail_address_matches_query("task-probe@amo", "probe"));
+    assert!(mail_address_matches_query("idle@amo", "idle"));
+    assert!(
+        mail_address_matches_query("ab@amo", "ab"),
+        "short names need only themselves"
+    );
+    assert!(!mail_address_matches_query("task-probe@amo", "amo"));
 }

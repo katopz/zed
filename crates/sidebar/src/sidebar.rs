@@ -286,6 +286,32 @@ fn split_leading_icon_char(
     ))
 }
 
+/// Whether `query` names a thread's agent-mail address (`zed-38fc5058@amo`,
+/// or an `[M]` thread's `task-probe@amo`), case-insensitively. The match must
+/// cover at least four characters of the address's distinguishing part (the
+/// id, or the whole name for short names) — the shared `zed-` prefix and
+/// `@rig` suffix alone would make a query like `amo` match every thread.
+fn mail_address_matches_query(address: &str, query: &str) -> bool {
+    const MIN_DISTINGUISHING_CHARS: usize = 4;
+    let address = address.to_lowercase();
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return false;
+    }
+    let distinguishing_end = address.find('@').unwrap_or(address.len());
+    let distinguishing_start = if address.starts_with("zed-") {
+        "zed-".len()
+    } else {
+        0
+    };
+    let required = MIN_DISTINGUISHING_CHARS.min(distinguishing_end - distinguishing_start);
+    address.match_indices(&query).any(|(start, matched)| {
+        let overlap_start = start.max(distinguishing_start);
+        let overlap_end = (start + matched.len()).min(distinguishing_end);
+        required > 0 && overlap_end.saturating_sub(overlap_start) >= required
+    })
+}
+
 /// Last 8 chars of the hyphenated thread id, matching the rig panel's short id form.
 fn short_thread_id(id: &str) -> &str {
     id.get(id.len().saturating_sub(8)..).unwrap_or(id)
@@ -2090,9 +2116,38 @@ impl Sidebar {
                             }
                         }
                     }
+                    // A thread's agent-mail address (`zed-38fc5058@amo`) is what
+                    // peers and job mail name it by, and it is not in the title.
+                    // Substring, not fuzzy: every address shares `zed-…@rig`, so
+                    // a fuzzy subsequence like `amo` would match every thread.
+                    let address_matched = thread.metadata.agent_id.as_ref()
+                        == ZED_AGENT_ID.as_ref()
+                        && thread
+                            .metadata
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|session_id| {
+                                Self::badge_thread_mail_address(
+                                    session_id,
+                                    [active_workspace.as_ref(), None],
+                                    cx,
+                                )
+                                .map_or_else(
+                                    // Without a rig config there is no `@rig`, but the
+                                    // inbox name is still what mail and logs show.
+                                    || {
+                                        mail_address_matches_query(
+                                            &agent::native_thread_mail_name(session_id),
+                                            &query,
+                                        )
+                                    },
+                                    |address| mail_address_matches_query(&address, &query),
+                                )
+                            });
                     if workspace_matched
                         || !thread.highlight_positions.is_empty()
                         || worktree_matched
+                        || address_matched
                     {
                         matched_threads.push(thread);
                     }
