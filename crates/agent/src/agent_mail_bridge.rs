@@ -284,7 +284,8 @@ impl AdmissionBackoff {
                 let schedule = ADMISSION_BACKOFF_BASE
                     .saturating_mul(1u32 << exponent)
                     .min(ADMISSION_BACKOFF_MAX);
-                let delay = crate::jitter_retry_delay(schedule.max(retry_after.unwrap_or_default()));
+                let delay =
+                    crate::jitter_retry_delay(schedule.max(retry_after.unwrap_or_default()));
                 let until = now + delay;
                 // Several turns fail in the same burst; the latest-reaching
                 // window wins so one short hint cannot reopen the gate early.
@@ -1147,7 +1148,11 @@ impl UnresolvedProbe {
 
 /// Splits orphan inboxes into resumes (names that resolved to a saved
 /// thread) and spawns (unknown non-`zed-*` names, when spawning is on), under
-/// one shared budget with resumes first. A name that resolves to a saved
+/// one shared budget. Spawns get a reserved share whenever any wait (issue
+/// 098): with resumes strictly first, a post-restart backlog of hundreds of
+/// stale saved-thread wakes took every freed slot for hours and a fresh task
+/// mailed to a new name never spawned. A one-slot budget alternates by tick.
+/// Unused shares flow to the other side. A name that resolves to a saved
 /// thread never spawns — that duplicate `[M]` thread is what issue 082 kills.
 /// Names that go neither way back off.
 fn route_orphan_targets(
@@ -1170,7 +1175,8 @@ fn route_orphan_targets(
             // Hop `resolve` failure: nothing in the thread database answers to
             // this name, so the wake parks in the inbox. Logged when it first
             // happens and again once the backoff has reached its ceiling.
-            if probe.misses == 1 || probe.next_tick.wrapping_sub(tick) == MAX_UNRESOLVED_BACKOFF_TICKS
+            if probe.misses == 1
+                || probe.next_tick.wrapping_sub(tick) == MAX_UNRESOLVED_BACKOFF_TICKS
             {
                 log::warn!(
                     "agent-mail: [stall] inbox {name} holds waking mail but names no saved \
@@ -1181,7 +1187,15 @@ fn route_orphan_targets(
             unresolved.insert(name, probe);
         }
     }
-    let resume = resolved.into_iter().take(budget).collect::<Vec<_>>();
+    let spawn_reserve = match (spawn.is_empty(), budget) {
+        (true, _) | (false, 0) => 0,
+        (false, 1) => usize::from(tick % 2 == 1),
+        (false, budget) => (budget / 4).clamp(1, spawn.len()),
+    };
+    let resume = resolved
+        .into_iter()
+        .take(budget - spawn_reserve)
+        .collect::<Vec<_>>();
     let spawn = spawn
         .into_iter()
         .take(budget - resume.len())
@@ -1194,7 +1208,11 @@ fn route_orphan_targets(
 /// `_any` is the shared `*@rig` fallback claimed by whichever agent gets
 /// there first. A name another poller's session claims is left to that
 /// poller: resuming it here would open a second copy of a live thread.
-fn orphan_names(mailroom: &Mailroom, live_names: &[String], live_elsewhere: &HashSet<String>) -> Vec<String> {
+fn orphan_names(
+    mailroom: &Mailroom,
+    live_names: &[String],
+    live_elsewhere: &HashSet<String>,
+) -> Vec<String> {
     mailroom
         .pending_names()
         .into_iter()
@@ -2136,13 +2154,69 @@ mod tests {
     }
 
     #[test]
+    fn route_reserves_a_spawn_share_behind_a_resume_backlog() {
+        let target = |index: usize| SavedThreadTarget {
+            inbox: format!("saved-{index}"),
+            session_id: acp_v2::SessionId::new(format!("session-{index}")),
+            work_dirs: PathList::default(),
+            name_override: None,
+        };
+        let backlog = |count: usize| (0..count).map(target).collect::<Vec<_>>();
+        let candidates = |count: usize| {
+            (0..count)
+                .map(|index| format!("saved-{index}"))
+                .chain(["task-new".to_string()])
+                .collect::<Vec<_>>()
+        };
+        let mut unresolved = HashMap::default();
+
+        let (resume, spawn) =
+            route_orphan_targets(candidates(300), backlog(300), true, 8, &mut unresolved, 2);
+        assert_eq!(
+            (resume.len(), spawn.len()),
+            (7, 1),
+            "a backlog cannot take every slot"
+        );
+
+        let (resume, spawn) =
+            route_orphan_targets(candidates(300), backlog(300), true, 1, &mut unresolved, 3);
+        assert_eq!(
+            (resume.len(), spawn.len()),
+            (0, 1),
+            "odd ticks give a lone slot to spawns"
+        );
+        let (resume, spawn) =
+            route_orphan_targets(candidates(300), backlog(300), true, 1, &mut unresolved, 4);
+        assert_eq!(
+            (resume.len(), spawn.len()),
+            (1, 0),
+            "even ticks give it to resumes"
+        );
+
+        let (resume, spawn) =
+            route_orphan_targets(candidates(2), backlog(2), true, 8, &mut unresolved, 4);
+        assert_eq!(
+            (resume.len(), spawn.len()),
+            (2, 1),
+            "unused shares flow across"
+        );
+
+        let (resume, spawn) =
+            route_orphan_targets(candidates(300), backlog(300), true, 0, &mut unresolved, 5);
+        assert!(resume.is_empty() && spawn.is_empty());
+    }
+
+    #[test]
     fn admission_backoff_closes_on_rate_limit_and_reopens_on_success() {
         let start = Instant::now();
         let mut backoff = AdmissionBackoff::default();
         assert!(!backoff.is_closed(start));
 
         backoff.observe(Some(None), false, start);
-        assert!(backoff.is_closed(start), "a rate-limited turn closes admission");
+        assert!(
+            backoff.is_closed(start),
+            "a rate-limited turn closes admission"
+        );
         assert!(backoff.is_closed(start + ADMISSION_BACKOFF_BASE - Duration::from_millis(1)));
 
         // A plain failure neither extends nor clears the window.
@@ -2151,7 +2225,10 @@ mod tests {
         assert_eq!(backoff.closed_until, window);
 
         backoff.observe(None, true, start);
-        assert!(!backoff.is_closed(start), "a successful turn reopens admission");
+        assert!(
+            !backoff.is_closed(start),
+            "a successful turn reopens admission"
+        );
         assert_eq!(backoff.consecutive_rate_limits, 0);
     }
 
@@ -2169,14 +2246,20 @@ mod tests {
         let hint = Duration::from_secs(20 * 60);
         let mut hinted = AdmissionBackoff::default();
         hinted.observe(Some(Some(hint)), false, start);
-        assert!(hinted.is_closed(start + hint - Duration::from_millis(1)), "a longer provider hint wins");
+        assert!(
+            hinted.is_closed(start + hint - Duration::from_millis(1)),
+            "a longer provider hint wins"
+        );
 
         let mut capped = AdmissionBackoff::default();
         for _ in 0..40 {
             capped.observe(Some(None), false, start);
         }
         let limit = crate::maximum_retry_delay_with_jitter(ADMISSION_BACKOFF_MAX);
-        assert!(!capped.is_closed(start + limit + Duration::from_millis(1)), "the window is capped");
+        assert!(
+            !capped.is_closed(start + limit + Duration::from_millis(1)),
+            "the window is capped"
+        );
     }
 
     #[test]
@@ -2188,7 +2271,10 @@ mod tests {
             Some(Duration::from_secs(7)),
         );
         let error = anyhow!(rejection).context("turn failed");
-        assert_eq!(crate::rate_limit_retry_after(&error), Some(Some(Duration::from_secs(7))));
+        assert_eq!(
+            crate::rate_limit_retry_after(&error),
+            Some(Some(Duration::from_secs(7)))
+        );
 
         let marked = anyhow::Error::new(crate::MailTurnRateLimited {
             message: "Rate limit reached for requests".into(),
@@ -2196,6 +2282,9 @@ mod tests {
         });
         assert_eq!(marked.to_string(), "Rate limit reached for requests");
         assert_eq!(crate::rate_limit_retry_after(&marked), Some(None));
-        assert_eq!(crate::rate_limit_retry_after(&anyhow!("other failure")), None);
+        assert_eq!(
+            crate::rate_limit_retry_after(&anyhow!("other failure")),
+            None
+        );
     }
 }
