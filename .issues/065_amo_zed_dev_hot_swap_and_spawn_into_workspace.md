@@ -8,6 +8,9 @@ Status: open (2026-12-04) — first `--execute` hot-swap DONE 2026-12-04 06:12 +
 
 **Restart 429 storm (issue 097, closed):** the first restart onto `eb75f975f2` resumed one due inbox per freed slot into a rate-limited GLM pool (peak 42 × 429/min, 25 turn starts/min, 495 due inboxes). Fixed by the bridge admission backoff `3c42bfd164` (a rate-limited mail turn closes resume/spawn for max(hint, 30 s·2^(n−1)) ≤ 10 min, jittered; a success reopens it). Verified 2026-12-04 07:17 swap (job b18eacfd) with the cap back at 32: 9 × 429 in 07:18–07:19, `[admission]` windows 30 s → 66 s → 128 s, then 0 × 429 and 2 starts/min. Stale-dead-session mail expiry was deferred (the backoff bounds load regardless; deleting due mail risks a live peer's wake).
 
+**Mail-thread load (issues 098/099, closed):** `88ce8168c9` reserves a spawn share so new names are not starved by a resume backlog; `558ec6ed88` hard-caps mail-driven threads at 3 (setting clamps, default 3), resumes the most recently active saved threads first, and this script now re-wakes only the 3 most recent (priority names first) — the rest stay saved and resume on their next mail or a click. Verified 2026-12-04 10:55 forced swap (job 6b2251b2): 3/48 woken, 0 × 429 and ~1 prompt/min over the next 5 min (vs 25–42 × 429/min and 50–70 prompts/min on the uncapped 10:28 restart). Also `e7e046be7f`: sidebar "Search threads" finds a thread by its agent-mail address.
+**Acceptance status (2026-12-04 10:28):** the `workspace:` probe spawned `[M] i065-accept` in `/Users/katopz/git/zed` — lane 3 falls back when no open project covers the target (`has no open project to host`). The remaining gap: open/create a covering workspace without a human.
+
 ## The operator loop today (manual)
 
 When the zed-scoped lanes on amo modify the zed editor code, a human does it by hand:
