@@ -6,6 +6,8 @@ Status: open (2026-12-04) — first `--execute` hot-swap DONE 2026-12-04 06:12 +
 
 **The relation to 063:** this is the unlock 063 is parked on. 063's fix is an owner-timed restart precisely because the manual restart "kills 14 live fleet threads" — with the automated census → snapshot → resume cycle below, that objection dissolves: restart becomes a routine command that carries every live thread across. **The relation to 064:** the census half extends the same live-registry view. **Context from the seal fleet (cross-repo, not a dependency):** the workspace-scope routing failure (three consecutive yields on seal-sprints sprint!047 — a zed-scoped lane spawned a carrier, the carrier inherited zed scope, riir-ai work needs riir-ai scope) is the concrete instance of what spawn-into-workspace fixes.
 
+**Restart 429 storm (issue 097, closed):** the first restart onto `eb75f975f2` resumed one due inbox per freed slot into a rate-limited GLM pool (peak 42 × 429/min, 25 turn starts/min, 495 due inboxes). Fixed by the bridge admission backoff `3c42bfd164` (a rate-limited mail turn closes resume/spawn for max(hint, 30 s·2^(n−1)) ≤ 10 min, jittered; a success reopens it). Verified 2026-12-04 07:17 swap (job b18eacfd) with the cap back at 32: 9 × 429 in 07:18–07:19, `[admission]` windows 30 s → 66 s → 128 s, then 0 × 429 and 2 starts/min. Stale-dead-session mail expiry was deferred (the backoff bounds load regardless; deleting due mail risks a live peer's wake).
+
 ## The operator loop today (manual)
 
 When the zed-scoped lanes on amo modify the zed editor code, a human does it by hand:
