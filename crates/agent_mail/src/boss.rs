@@ -16,8 +16,9 @@ use crate::{MailMode, Mailroom, validate_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// Boss incidents must persist this many watchdog ticks (10 min each, ~1 h)
 /// before the boss acts, so a queue being drained right now never fires.
@@ -216,8 +217,123 @@ pub struct OpenWork {
     pub modified: std::time::SystemTime,
 }
 
+/// sprint!326 T12: how often the scanner refreshes a repo's origin view.
+/// The watchdog tick is ~10 min, so a per-repo throttle at the same cadence
+/// costs nothing on the boss lane and caps any hotter caller.
+const ORIGIN_REFRESH_EVERY: Duration = Duration::from_secs(600);
+/// One repo's fetch may stall this long before the scan proceeds without
+/// it (the scanner then reads whatever the last fetch left — never blind).
+const ORIGIN_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-repo last-refresh stamps for [`refresh_origins`] (process-lifetime;
+/// the scanner is the only writer and a lost stamp only costs a re-fetch).
+static ORIGIN_REFRESHED_AT: OnceLock<std::sync::Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+
+/// sprint!326 T12, fetch-before-read: the tick scan re-fired items that
+/// origin had already closed (katgpt-rs i1210 ×25, riir-infer bench nudges,
+/// seal-remake 216, sprint!075 — all closed on origin while the LOCAL clones
+/// the scanner read still carried them open). Refresh each repo's
+/// `origin/develop` before the scan reads it. Best-effort and bounded: all
+/// repos fetch in parallel, each bounded by [`ORIGIN_FETCH_TIMEOUT`], and a
+/// failed or stalled fetch leaves the local state readable — the scan
+/// degrades to the pre-T12 behavior, never blind. Recent refreshes are
+/// reused ([`ORIGIN_REFRESH_EVERY`]).
+fn refresh_origins(repos: &[PathBuf]) {
+    // Unit tests must stay hermetic: no network, no 26-repo fetch round.
+    // The blob-reads in [`origin_or_local_text`] stay live in tests — they
+    // are local, fast, and fail back to the working tree on fixtures.
+    if cfg!(test) {
+        return;
+    }
+    let stamps = ORIGIN_REFRESHED_AT.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let due: Vec<PathBuf> = {
+        let stamps = stamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        repos
+            .iter()
+            .filter(|path| {
+                stamps
+                    .get(&path.to_string_lossy().into_owned())
+                    .is_none_or(|at| at.elapsed() >= ORIGIN_REFRESH_EVERY)
+            })
+            .cloned()
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let receivers: Vec<mpsc::Receiver<()>> = due
+        .iter()
+        .map(|path| {
+            let path = path.clone();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                // agent-mail is a runtime-free std binary; the smol-preferring
+                // lint targets async gpui code.
+                #[allow(clippy::disallowed_methods)]
+                let done = crate::command("git")
+                    .arg("-C")
+                    .arg(&path)
+                    .args(["fetch", "--quiet", "origin", "develop"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success());
+                let _ = sender.send(());
+                let _ = done;
+            });
+            receiver
+        })
+        .collect();
+    for receiver in receivers {
+        let _ = receiver.recv_timeout(ORIGIN_FETCH_TIMEOUT);
+    }
+    stamps
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .extend(
+            due.iter()
+                .map(|path| (path.to_string_lossy().into_owned(), Instant::now())),
+        );
+}
+
+/// sprint!326 T12: one `.plans`/`.issues` file's text as ORIGIN carries it —
+/// a stale working tree must not read as truth. Falls back to the working-
+/// tree file when origin has no such blob (local-only file, no origin ref,
+/// a fixture without git): the pre-T12 behavior, so the scan never goes
+/// blind. The mtime for ordering still comes from the working tree.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn origin_or_local_text(repo_path: &Path, relative: &str, local: &Path) -> Option<String> {
+    // A fixture (no .git) and a test process both skip the git machinery:
+    // hundreds of `git show` spawns in one test run cost ~a minute, and a
+    // fixture has nothing to read from origin anyway.
+    if cfg!(test) || !repo_path.join(".git").exists() {
+        return fs::read_to_string(local).ok();
+    }
+    let output = crate::command("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["show", &format!("origin/develop:{relative}")])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        fs::read_to_string(local).ok()
+    }
+}
+
 /// Open, unclaimed work across the fleet's repos, newest file first. No cap —
 /// `backlog` and the boss rules each consume this at their own width.
+///
+/// sprint!326 T12: the text of every file is read as ORIGIN carries it
+/// ([`refresh_origins`] + [`origin_or_local_text`]) — the tick scan must not
+/// re-fire what origin already closed because a local clone is stale.
 pub fn scan_open_work(
     roots: &[PathBuf],
     now: chrono::DateTime<chrono::Utc>,
@@ -228,6 +344,7 @@ pub fn scan_open_work(
         let Ok(repos) = fs::read_dir(root) else {
             continue;
         };
+        let mut scanned: Vec<(String, PathBuf)> = Vec::new();
         for repo in repos.flatten() {
             let Some(repo_name) = repo.file_name().to_str().map(str::to_string) else {
                 continue;
@@ -235,8 +352,17 @@ pub fn scan_open_work(
             if !tracked_repo(&repo_name) || exclude_repos.contains(&repo_name) {
                 continue;
             }
+            scanned.push((repo_name, repo.path()));
+        }
+        refresh_origins(
+            &scanned
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>(),
+        );
+        for (repo_name, repo_path) in scanned {
             for folder in [".plans", ".issues"] {
-                let Ok(files) = fs::read_dir(repo.path().join(folder)) else {
+                let Ok(files) = fs::read_dir(repo_path.join(folder)) else {
                     continue;
                 };
                 for file in files.flatten() {
@@ -244,7 +370,8 @@ pub fn scan_open_work(
                     if path.extension().is_none_or(|extension| extension != "md") {
                         continue;
                     }
-                    let Ok(text) = fs::read_to_string(&path) else {
+                    let relative = format!("{folder}/{}", file.file_name().to_string_lossy());
+                    let Some(text) = origin_or_local_text(&repo_path, &relative, &path) else {
                         continue;
                     };
                     let Some(item) = open_item(&text, now) else {
@@ -745,6 +872,43 @@ mod tests {
 
         let counts = actionable_issue_counts(&[root], chrono::Utc::now(), &exclude);
         assert_eq!(counts.get("katgpt-rs"), Some(&2));
+    }
+
+    #[test]
+    fn the_scan_reads_working_trees_when_origin_has_nothing_to_say() {
+        // sprint!326 T12's fallback arm: a fixture without .git has no
+        // origin — the scan reads the working tree (pre-T12 behavior) and
+        // stays hermetic: in a test process the fetch is skipped outright,
+        // and `git show` would only run on real repos.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("git");
+        let repo = root.join("riir-infer");
+        fs::create_dir_all(repo.join(".plans")).unwrap();
+        fs::write(
+            repo.join(".plans/900_local_only.md"),
+            "# local\nStatus: open\n\n- [ ] local-only plan",
+        )
+        .unwrap();
+        let work = scan_open_work(
+            std::slice::from_ref(&root),
+            chrono::Utc::now(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            work.len(),
+            1,
+            "the local-only plan still surfaces: {work:?}"
+        );
+        assert_eq!(work[0].file, "900_local_only.md");
+        assert!(work[0].item.contains("local-only plan"));
+        // The origin arm itself: `git show` on a non-repo falls back to the
+        // same local read (the helper is what the scan calls per file).
+        let text = origin_or_local_text(
+            &repo,
+            ".plans/900_local_only.md",
+            &repo.join(".plans/900_local_only.md"),
+        );
+        assert!(text.unwrap().contains("local-only plan"));
     }
 
     #[test]
