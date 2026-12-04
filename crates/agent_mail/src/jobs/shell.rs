@@ -102,6 +102,42 @@ pub fn dead_relative_cd_refusal(
     ))
 }
 
+/// sprint!326 T9: the shell-operator sentinel. The OUTER shell binds
+/// `&&`/`||`/`;`/`|` before agent-mail parses argv (plan 663: an unquoted
+/// `&&` split the line — the rig queued only the left fragment and ran a
+/// 3-hour gate LOCALLY on the submitting box). Two shapes are observable
+/// at argv parse and both are always wrong:
+/// - an operator that SURVIVED into argv as its own word (a backslash-
+///   escaped or programmatically-built submission): whatever shells this
+///   tail — the executor's join arm for a shell-needing first word, or a
+///   future re-quote — binds it somewhere the submitter did not spell;
+/// - a BARE `cd` fragment (the v2 incident: the rig ran `cd <dir>` as an
+///   exit-0 no-op while the real command ran locally): a cd-only tail does
+///   nothing on the rig under every spawn shape.
+/// Quoted operators stay INSIDE one element (`-- 'a && b'`) — the executor
+/// shells single-element commands on the rig, which is the documented
+/// recipe — and never trip this guard.
+pub fn shell_operator_refusal(argv: &[String]) -> Option<String> {
+    const OPERATORS: [&str; 5] = ["&&", "||", ";", "|", "&"];
+    if let Some(operator) = argv.iter().find(|word| OPERATORS.contains(&word.as_str())) {
+        return Some(format!(
+            "argv carries a bare shell operator `{operator}` as its own word — the outer shell \
+             binds `&&`/`||`/`;`/`|` BEFORE agent-mail parses argv, so an unquoted tail runs its \
+             right half LOCALLY on this box and queues only the left fragment. Single-quote the \
+             ENTIRE command as ONE argument: -- 'your whole command here'"
+        ));
+    }
+    if argv.first().is_some_and(|first| first == "cd") && argv.len() <= 2 {
+        return Some(
+            "a bare `cd` tail is a no-op on the rig (a subshell cd, or a binary that does not \
+             exist) — this reads as the LEFT FRAGMENT of an `&&` chain the outer shell split. \
+             Single-quote the ENTIRE command as ONE argument: -- 'cd dir && the real command'"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// One word of a shell script: its text with quotes removed, and whether it
 /// sits at a command position — where a builtin such as `cd` could be written.
 struct ScriptWord {
@@ -559,6 +595,64 @@ mod tests {
                 "a healthy command was refused: {argv:?}"
             );
         }
+    }
+
+    // ── sprint!326 T9: the shell-operator sentinel ──
+
+    #[test]
+    fn the_operator_sentinel_refuses_every_bare_operator_word() {
+        for operator in ["&&", "||", ";", "|", "&"] {
+            let argv: Vec<String> = vec![
+                "cargo".into(),
+                "build".into(),
+                operator.into(),
+                "bash".into(),
+                "guard.sh".into(),
+            ];
+            let refusal = shell_operator_refusal(&argv)
+                .unwrap_or_else(|| panic!("{operator} as its own word must refuse"));
+            assert!(refusal.contains("bare shell operator"), "{refusal}");
+            assert!(refusal.contains("Single-quote"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn the_operator_sentinel_catches_the_bare_cd_fragment() {
+        // The v2 incident: the rig ran a bare cd (exit-0 no-op) while the
+        // real command ran locally — the tail is only the cd.
+        let argv: Vec<String> = vec!["cd".into(), "i723-run-wt".into()];
+        let refusal = shell_operator_refusal(&argv).expect("a bare cd fragment must refuse");
+        assert!(refusal.contains("LEFT FRAGMENT"), "{refusal}");
+        // Single element, same shape when it was quoted in isolation.
+        let argv: Vec<String> = vec!["cd i723-run-wt".into()];
+        assert!(
+            shell_operator_refusal(&argv).is_none(),
+            "a quoted whole command is the recipe itself — never refused"
+        );
+    }
+
+    #[test]
+    fn the_operator_sentinel_passes_the_documented_recipe_and_plain_args() {
+        // The recipe: the whole command as ONE quoted argument — the
+        // executor shells single-element commands ON THE RIG.
+        let argv: Vec<String> =
+            vec!["cargo build --workspace && bash scripts/guard_parallel.sh".into()];
+        assert_eq!(shell_operator_refusal(&argv), None);
+        // Operators INSIDE an argument are data (commit messages, patterns).
+        let argv: Vec<String> = vec![
+            "git".into(),
+            "commit".into(),
+            "-m".into(),
+            "fix: a || b".into(),
+        ];
+        assert_eq!(shell_operator_refusal(&argv), None);
+        // Plain multi-word commands.
+        let argv: Vec<String> = vec!["cargo".into(), "build".into(), "--workspace".into()];
+        assert_eq!(shell_operator_refusal(&argv), None);
+        // A cd leading a REAL command that survived whole is legitimate:
+        // it has more than the cd and its argument.
+        let argv: Vec<String> = vec!["cd".into(), "app".into(), "&&".into(), "make".into()];
+        let _ = shell_operator_refusal(&argv).expect("the operator word refuses first");
     }
 
     #[test]

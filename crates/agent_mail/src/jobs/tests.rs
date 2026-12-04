@@ -665,17 +665,24 @@ fn rig_status_lines_carry_the_mirror_sibling_count() {
     write_json(&queued_dir.join(format!("{}.json", plain.id)), &plain).unwrap();
 
     let summary = room.job_summary();
+    // Position is the queue's business (tier, then submission); the
+    // mirror column is what this pins. The queue head may carry a live
+    // `· BLOCKED: <axis>` suffix (issue 079: render_capacity reads the
+    // REAL machine load) — strip it before matching, or this test only
+    // passes on a quiet box.
     let line = |id: &str| {
-        summary
+        let text = summary
             .queued
             .iter()
             .find(|line| line.id == id)
             .expect("queued line")
             .text
-            .clone()
+            .clone();
+        match text.split_once(" · BLOCKED: ") {
+            Some((head, _)) => head.to_string(),
+            None => text,
+        }
     };
-    // Position is the queue's business (tier, then submission); the
-    // mirror column is what this pins.
     assert!(
         line(&mirrored.id).ends_with("Shared · hours · est - · gate, mirror: 2 siblings · for -"),
         "{}",
@@ -2853,5 +2860,93 @@ fn a_malformed_tenant_refuses_at_enqueue_and_never_queues() {
     assert!(
         !queue.exists() || json_files(&queue).is_empty(),
         "a refused spec never reaches the queue"
+    );
+}
+
+// ── sprint!326 T10: exclusive-without-notify is refused at the queue door ──
+
+#[test]
+fn an_exclusive_job_without_notify_is_refused_at_the_queue_door() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let mut spec = job("01xnn000000000000000000000000001", Lane::Exclusive, 1.0);
+    assert!(spec.notify.is_none());
+    let error = room
+        .enqueue_job(&spec)
+        .expect_err("exclusive without notify must refuse");
+    let message = format!("{error:#}");
+    assert!(message.contains("--notify name@rig"), "{message}");
+    assert!(message.contains("sprint!326 T10"), "{message}");
+    assert!(
+        !room
+            .jobs_dir("queue")
+            .join(format!("{}.json", spec.id))
+            .exists(),
+        "a refused spec never reaches the queue"
+    );
+    // The same spec WITH a notify target passes the door. The schedule step
+    // itself refuses to spawn a kicker from a test binary (embedded host,
+    // issue 040) — tolerated; the spec must be IN the queue.
+    spec.notify = Some("watch-23@amo".into());
+    if let Err(error) = room.enqueue_job(&spec) {
+        assert!(
+            !format!("{error:#}").contains("no notify"),
+            "a notified exclusive job must pass the T10 door: {error:#}"
+        );
+    }
+    assert!(
+        room.jobs_dir("queue")
+            .join(format!("{}.json", spec.id))
+            .exists()
+    );
+}
+
+#[test]
+fn shared_jobs_and_verify_runs_keep_passing_without_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    // Shared without notify: warned upstream, not refused — the owner's
+    // fire-and-forget sweeps stay legal. (The schedule step's embedded-host
+    // refusal is tolerated; the queue file is what this pins.)
+    let shared = job("01xns000000000000000000000000001", Lane::Shared, 1.0);
+    if let Err(error) = room.enqueue_job(&shared) {
+        assert!(
+            !format!("{error:#}").contains("no notify"),
+            "a shared job must pass the T10 door: {error:#}"
+        );
+    }
+    assert!(
+        room.jobs_dir("queue")
+            .join(format!("{}.json", shared.id))
+            .exists()
+    );
+    // A verify run is forced exclusive by its manifest but its measured
+    // cell lands in the orchestrator's ledger — recoverable without mail.
+    let mut verify = job("01xnv000000000000000000000000001", Lane::Exclusive, 1.0);
+    verify.verify = Some(VerifySpec {
+        origin_job: "01xnvorigin".into(),
+        produced_on: "bmo".into(),
+        manifest_blake3: "a".repeat(64),
+        baseline: Baseline {
+            plan: "000".into(),
+            commit: "deadbeef".into(),
+            numbers: BTreeMap::new(),
+            noise_floor: 0.0,
+            source: "test".into(),
+            arm: None,
+        },
+    });
+    room.enqueue_job(&verify).unwrap_or_else(|error| {
+        assert!(
+            !format!("{error:#}").contains("no notify"),
+            "a verify run must pass the T10 door: {error:#}"
+        );
+    });
+    assert!(
+        room.jobs_dir("queue")
+            .join(format!("{}.json", verify.id))
+            .exists()
     );
 }

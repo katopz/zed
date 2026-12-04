@@ -822,6 +822,12 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         !argv.is_empty(),
         "no command: pass the command after `--`, or use --verify-manifest"
     );
+    // sprint!326 T9: the shell-operator sentinel — the outer shell binds
+    // &&/||/;/| before this parse, so the shapes that survive into argv are
+    // always broken submissions (see jobs::shell_operator_refusal).
+    if let Some(refusal) = agent_mail::jobs::shell_operator_refusal(&argv) {
+        bail!("refusing to queue: {refusal}");
+    }
     // Issue 095: the mirror refusals fire here, before any rig is probed —
     // a malformed list, a duplicate, the primary as its own sibling, a mirror
     // without a worktree, and the sibling cap (unless --allow-big-mirror).
@@ -862,7 +868,19 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     // run to a terminal outcome with nobody told (the silent-rot class the
     // post-drain audit named). The bare-shell context (whoami unavailable)
     // is exactly where a hand-off expects the submission to say so.
+    // sprint!326 T10: an EXCLUSIVE job with nobody notified is refused, not
+    // warned — plan 663's truncated gate ran three hours with the result
+    // unrecoverable once the log purged. A verify run keeps the warning:
+    // its measured cell lands in the orchestrator's verify ledger either way.
     if notify.is_none() {
+        if lane == Lane::Exclusive && verify.is_none() {
+            anyhow::bail!(
+                "refusing to queue: an --exclusive job with no --notify runs to completion \
+                 with nobody mailed — if the log purges, the result is unrecoverable \
+                 (sprint!326 T10, the plan-663 three-hour orphaned gate). Pass \
+                 --notify name@rig, or drop --exclusive for fire-and-forget work"
+            );
+        }
         eprintln!(
             "[jobs] WARNING: no notify target — whoami is unavailable in this \
              shell and --notify was not passed; nobody will be mailed the \

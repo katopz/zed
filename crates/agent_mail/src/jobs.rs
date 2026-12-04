@@ -31,6 +31,7 @@ mod shell;
 mod worktree;
 
 pub use shell::dead_relative_cd_refusal;
+pub use shell::shell_operator_refusal;
 use shell::{effective_cwd, end_windows_task, job_path, kill_tree, shell, shell_command};
 use worktree::mirror_column;
 
@@ -1088,6 +1089,21 @@ impl Mailroom {
         {
             bail!("refusing the job: {refusal}");
         }
+        // sprint!326 T9's door: a spec built by an older submitter can still
+        // carry the shell-split shapes — refuse at the queue like at submit.
+        if let Some(refusal) = shell_operator_refusal(&spec.argv) {
+            bail!("refusing the job: {refusal}");
+        }
+        // sprint!326 T10's door: an exclusive spec with nobody notified is
+        // refused here too, so a pre-T10 submitter cannot orphan a run by
+        // enqueueing straight onto the rig. Verify runs keep the pass: the
+        // measured cell lands in the orchestrator's verify ledger either way.
+        anyhow::ensure!(
+            !(spec.lane == Lane::Exclusive && spec.notify.is_none() && spec.verify.is_none()),
+            "refusing the job: an --exclusive spec with no notify runs to completion with \
+             nobody mailed — if the log purges, the result is unrecoverable (sprint!326 T10). \
+             Resubmit with --notify name@rig"
+        );
         let queue = self.jobs_dir("queue");
         fs::create_dir_all(&queue)?;
         write_json(&queue.join(format!("{}.json", spec.id)), spec)?;
