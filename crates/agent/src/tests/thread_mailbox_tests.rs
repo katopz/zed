@@ -1223,6 +1223,70 @@ async fn test_agent_mail_spawns_thread_for_unknown_name(cx: &mut TestAppContext)
     });
 }
 
+/// Issue 065: a `workspace:` target no open project covers is opened through
+/// the registered `MailWorkspaceOpener`, and the spawned `[M]` thread lands on
+/// that project with the target as its work dir — not on the incumbent host.
+#[gpui::test]
+async fn test_agent_mail_spawn_opens_an_uncovered_workspace(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let agent = &setup.agent;
+    let (_home, sender) = enable_agent_mail(agent, cx);
+    enable_mail_spawn(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/", json!({ "target-repo": { "lib.rs": "" } }))
+        .await;
+    let opened_project = Project::test(fs.clone(), [path!("/target-repo").as_ref()], cx).await;
+    let requests = Rc::new(std::cell::RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let opened_project = opened_project.clone();
+        let requests = requests.clone();
+        cx.set_global(crate::MailWorkspaceOpener(Rc::new(move |path, _| {
+            requests.borrow_mut().push(path);
+            Task::ready(Ok(opened_project.clone()))
+        })));
+    });
+
+    mail_to_name(
+        &sender,
+        "task-elsewhere",
+        &format!("workspace: {}\nbuild it there", path!("/target-repo")),
+    );
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    assert_eq!(
+        requests.borrow().as_slice(),
+        &[PathBuf::from(path!("/target-repo"))],
+        "the uncovered target is opened exactly once"
+    );
+    agent.read_with(cx, |agent, cx| {
+        let session_id = agent
+            .agent_mail
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .spawned_names
+                    .iter()
+                    .find(|(_, name)| name.as_str() == "task-elsewhere")
+                    .map(|(session_id, _)| session_id.clone())
+            })
+            .expect("the mail should spawn a thread once the workspace opens");
+        let session = agent.sessions.get(&session_id).unwrap();
+        let project = &agent.projects[&session.project_id].project;
+        assert_eq!(project.entity_id(), opened_project.entity_id());
+        let work_dirs = session
+            .acp_thread
+            .upgrade()
+            .and_then(|thread| thread.read(cx).work_dirs().cloned())
+            .unwrap();
+        assert_eq!(
+            work_dirs,
+            PathList::new(&[Path::new(path!("/target-repo"))])
+        );
+    });
+}
+
 #[gpui::test]
 async fn test_agent_mail_fyi_for_unknown_name_never_spawns(cx: &mut TestAppContext) {
     let setup = setup_threads(1, cx).await;

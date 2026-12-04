@@ -1,7 +1,8 @@
 mod agent_fork;
 mod agent_mail_bridge;
 pub use agent_mail_bridge::{
-    AgentInboxes, MailInboxes, MailSessionSnapshot, ScheduledWake, WAKE_OVERDUE_GRACE,
+    AgentInboxes, MailInboxes, MailSessionSnapshot, MailWorkspaceOpener, ScheduledWake,
+    WAKE_OVERDUE_GRACE,
     native_thread_mail_name, saved_thread_mail_address, self_rig,
 };
 mod thread_mailbox;

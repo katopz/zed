@@ -255,6 +255,29 @@ pub(crate) struct AgentMailState {
     _settings: Subscription,
 }
 
+/// How long a spawn waits for its `workspace:` target to open before falling
+/// back to the incumbent host (issue 065).
+const MAIL_WORKSPACE_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Opens a workspace for a mail `workspace:` target that no open project
+/// covers, returning its project (issue 065: the `[M]` thread lands in the
+/// named repository without a human opening a window). Registered by
+/// `agent_ui`, which owns the workspace layer this crate cannot depend on.
+#[derive(Clone)]
+pub struct MailWorkspaceOpener(pub Rc<dyn Fn(PathBuf, &mut App) -> Task<Result<Entity<Project>>>>);
+
+impl Global for MailWorkspaceOpener {}
+
+/// What [`NativeAgent::spawn_mail_thread`] did with a spawn request.
+enum MailSpawn {
+    Spawned(acp_v2::SessionId),
+    /// The target workspace is being opened; spawn once it resolves.
+    OpeningWorkspace {
+        target: PathBuf,
+        open: Task<Result<Entity<Project>>>,
+    },
+}
+
 const ADMISSION_BACKOFF_BASE: Duration = Duration::from_secs(30);
 const ADMISSION_BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
 
@@ -858,13 +881,17 @@ impl AgentMailState {
                     {
                         continue;
                     }
-                    let Ok((mut deliveries, resume_tasks)) = this.update(cx, |agent, cx| {
+                    let Ok((mut deliveries, resume_tasks, opening)) = this.update(cx, |agent, cx| {
                         let mut deliveries = Vec::new();
+                        let mut opening = Vec::new();
                         for (name, mail) in claimed_spawns {
                             let message_count = mail.len();
                             let (workspace, mail) = extract_workspace_target(mail);
                             match agent.spawn_mail_thread(&name, workspace.as_deref(), cx) {
-                                Some(session_id) => {
+                                Some(MailSpawn::OpeningWorkspace { target, open }) => {
+                                    opening.push((name, mail, target, open));
+                                }
+                                Some(MailSpawn::Spawned(session_id)) => {
                                     log::info!(
                                         "agent-mail: [spawn] thread {session_id} spawned for inbox {name}"
                                     );
@@ -906,7 +933,7 @@ impl AgentMailState {
                         deliveries.extend(claimed.into_iter().filter_map(|(session_id, mail)| {
                             agent.post_agent_mail(&session_id, mail, cx)
                         }));
-                        (deliveries, resume_tasks)
+                        (deliveries, resume_tasks, opening)
                     }) else {
                         break;
                     };
@@ -942,6 +969,55 @@ impl AgentMailState {
                                  {inbox}; dropping {} message(s): {error:#}",
                                 mail.len()
                             ),
+                        }
+                    }
+                    // Issue 065: spawns whose `workspace:` target needed a window
+                    // opened first. A failed or slow open falls back to the
+                    // incumbent host so the claimed mail is never dropped.
+                    for (name, mail, target, open) in opening {
+                        let timeout = cx.background_executor().timer(MAIL_WORKSPACE_OPEN_TIMEOUT);
+                        let project = futures::select_biased! {
+                            project = open.fuse() => project,
+                            _ = timeout.fuse() => Err(anyhow::anyhow!(
+                                "timed out after {MAIL_WORKSPACE_OPEN_TIMEOUT:?}"
+                            )),
+                        };
+                        let delivery = this.update(cx, |agent, cx| {
+                            let session_id = match project {
+                                Ok(project) => Some(agent.spawn_mail_thread_on(
+                                    &name,
+                                    project,
+                                    PathList::new(&[target.as_path()]),
+                                    cx,
+                                )),
+                                Err(error) => {
+                                    log::warn!(
+                                        "agent-mail: could not open workspace {target:?} for \
+                                         [M] {name} ({error:#}); spawning in the incumbent host"
+                                    );
+                                    agent.mail_host(&PathList::default(), cx).map(
+                                        |(project, dirs)| {
+                                            agent.spawn_mail_thread_on(&name, project, dirs, cx)
+                                        },
+                                    )
+                                }
+                            };
+                            match session_id {
+                                Some(session_id) => agent.post_agent_mail(&session_id, mail, cx),
+                                None => {
+                                    log::error!(
+                                        "agent-mail: no host for inbox {name}; dropping {} \
+                                         message(s)",
+                                        mail.len()
+                                    );
+                                    None
+                                }
+                            }
+                        });
+                        match delivery {
+                            Ok(Some(delivery)) => deliveries.push(delivery),
+                            Ok(None) => {}
+                            Err(_) => break,
                         }
                     }
                     for delivery in deliveries {
@@ -1615,11 +1691,20 @@ impl NativeAgent {
         name: &str,
         workspace: Option<&Path>,
         cx: &mut Context<Self>,
-    ) -> Option<acp_v2::SessionId> {
+    ) -> Option<MailSpawn> {
         let (project, work_dirs) = match workspace {
             Some(target) => match self.mail_host_for_workspace(target, cx) {
                 Some((project, dirs)) => (project, dirs),
                 None => {
+                    // Issue 065: no open project covers the target, so open one
+                    // instead of landing the thread in an unrelated repository.
+                    if let Some(opener) = cx.try_global::<MailWorkspaceOpener>().cloned() {
+                        log::info!("agent-mail: opening workspace {target:?} to host [M] {name}");
+                        return Some(MailSpawn::OpeningWorkspace {
+                            target: target.to_path_buf(),
+                            open: (opener.0)(target.to_path_buf(), cx),
+                        });
+                    }
                     log::warn!(
                         "agent-mail: workspace {target:?} has no open project to host \
                          [M] {name}; spawning in the incumbent host instead — open the \
@@ -1630,6 +1715,19 @@ impl NativeAgent {
             },
             None => self.mail_host(&PathList::default(), cx)?,
         };
+        Some(MailSpawn::Spawned(
+            self.spawn_mail_thread_on(name, project, work_dirs, cx),
+        ))
+    }
+
+    /// Creates the `[M] <name>` thread on `project` with `work_dirs`.
+    fn spawn_mail_thread_on(
+        &mut self,
+        name: &str,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut Context<Self>,
+    ) -> acp_v2::SessionId {
         let acp_thread = self.new_session(project, work_dirs, cx);
         let session_id = acp_thread.read(cx).session_id().clone();
         if let Some(session) = self.sessions.get(&session_id) {
@@ -1652,7 +1750,7 @@ impl NativeAgent {
         })
         .detach_and_log_err(cx);
         log::info!("agent-mail: spawned thread [M] {name} as {session_id}");
-        Some(session_id)
+        session_id
     }
 
     /// Begins resuming the saved thread an orphan inbox asks for (plan 053

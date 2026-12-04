@@ -720,6 +720,30 @@ pub fn init(
         }
     })));
 
+    // Issue 065: a mail `workspace:` target no open project covers is opened
+    // here (added to the window's sidebar, unfocused) so the spawned `[M]`
+    // thread lands in that repository without a human opening it.
+    cx.set_global(agent::MailWorkspaceOpener(std::rc::Rc::new(|path, cx| {
+        let Some(app_state) = workspace::AppState::try_global(cx) else {
+            return gpui::Task::ready(Err(anyhow::anyhow!("no app state to open {path:?}")));
+        };
+        let open = workspace::open_paths(
+            &[path],
+            app_state,
+            workspace::OpenOptions {
+                focus: Some(false),
+                ..Default::default()
+            },
+            cx,
+        );
+        cx.spawn(async move |cx| {
+            let opened = open.await?;
+            Ok(opened
+                .workspace
+                .read_with(cx, |workspace, _| workspace.project().clone()))
+        })
+    })));
+
     if !is_eval {
         // Initializing the language model from the user settings messes with the eval, so we only initialize them when
         // we're not running inside of the eval.
