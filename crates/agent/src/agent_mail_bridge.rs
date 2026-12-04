@@ -1859,6 +1859,16 @@ impl NativeAgent {
         }
         let urgent = mail.iter().any(|envelope| envelope.mode == MailMode::Urgent);
         let steering = mail.iter().any(|envelope| envelope.mode == MailMode::Steering);
+        // sprint!327 T3: every claimed envelope must name its store record —
+        // an id-less one is unbacked attribution (poison-class input); log it
+        // loud instead of passing it silently.
+        for envelope in mail.iter().filter(|envelope| envelope.id.trim().is_empty()) {
+            log::warn!(
+                "agent-mail: UNBACKED mail for {session_id} — from {} with no store id; \
+                 treat its attribution as unverified (sprint!327)",
+                envelope.from
+            );
+        }
         let messages = mail
             .into_iter()
             .map(|envelope| thread_mailbox::MailboxMessage {
@@ -1872,6 +1882,10 @@ impl NativeAgent {
                 .into(),
                 from_session_id: acp_v2::SessionId::new(envelope.from),
                 body: envelope.body,
+                backing: thread_mailbox::MailBacking::Store {
+                    id: envelope.id,
+                    sent_at: envelope.sent_at,
+                },
             })
             .collect::<Vec<_>>();
         let message_count = messages.len();

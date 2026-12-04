@@ -109,6 +109,31 @@ pub(crate) struct MailboxMessage {
     pub from_session_id: acp::SessionId,
     pub from_title: SharedString,
     pub body: String,
+    /// sprint!327 T2: where this message is backed. Mail claimed from the
+    /// agent-mail store carries its envelope id + sent time (the same `id=`
+    /// the Claude Code hook renders), so a reader can resolve every
+    /// attribution to a store record; a local thread-to-thread message never
+    /// touches the store and says so (`via="thread"`) instead of looking
+    /// like unbacked mail.
+    pub backing: MailBacking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MailBacking {
+    /// Claimed from the agent-mail store.
+    Store { id: String, sent_at: String },
+    /// An in-process `send_message` between local threads.
+    LocalThread,
+}
+
+impl MailBacking {
+    /// The extra opening-tag attributes (leading space included).
+    fn attributes(&self) -> String {
+        match self {
+            Self::Store { id, sent_at } => format!(" id=\"{id}\" sent_at=\"{sent_at}\""),
+            Self::LocalThread => " via=\"thread\"".to_string(),
+        }
+    }
 }
 
 /// Trailing instruction appended to every mailbox prompt. `agent_ui` matches
@@ -134,8 +159,11 @@ pub(crate) fn format_mailbox_prompt(messages: &[MailboxMessage], preempted: bool
     }
     for message in messages {
         prompt.push_str(&format!(
-            "<agent_message from=\"{}\" session_id=\"{}\">\n{}\n</agent_message>\n",
-            message.from_title, message.from_session_id, message.body
+            "<agent_message from=\"{}\" session_id=\"{}\"{}>\n{}\n</agent_message>\n",
+            message.from_title,
+            message.from_session_id,
+            message.backing.attributes(),
+            message.body
         ));
     }
     prompt.push_str(MAIL_PROMPT_TRAILER);
@@ -340,6 +368,7 @@ impl NativeAgent {
                 from_session_id: sender.clone(),
                 from_title,
                 body: request.message,
+                backing: MailBacking::LocalThread,
             });
         // Read before the mutable `deliver_mailbox` borrow below.
         let busy = target_session
@@ -493,18 +522,29 @@ mod tests {
                     from_session_id: session("s1"),
                     from_title: "Planner".into(),
                     body: "Start on step 2".into(),
+                    backing: MailBacking::LocalThread,
                 },
                 MailboxMessage {
                     from_session_id: session("s2"),
                     from_title: "Reviewer".into(),
                     body: "Tests fail".into(),
+                    backing: MailBacking::Store {
+                        id: "01a2".into(),
+                        sent_at: "2026-12-04T03:35:35Z".into(),
+                    },
                 },
             ],
             false,
         );
 
-        assert!(prompt.contains("from=\"Planner\" session_id=\"s1\">\nStart on step 2\n"));
-        assert!(prompt.contains("from=\"Reviewer\" session_id=\"s2\">\nTests fail\n"));
+        assert!(
+            prompt
+                .contains("from=\"Planner\" session_id=\"s1\" via=\"thread\">\nStart on step 2\n")
+        );
+        // sprint!327 T2: store mail carries its backing record's id.
+        assert!(prompt.contains(
+            "from=\"Reviewer\" session_id=\"s2\" id=\"01a2\" sent_at=\"2026-12-04T03:35:35Z\">\nTests fail\n"
+        ));
         assert!(prompt.contains("send_message"));
     }
 }

@@ -77,6 +77,17 @@ pub enum JobAction {
 }
 const WAIT_POLL: Duration = Duration::from_secs(1);
 const KICK_EVERY: Duration = Duration::from_secs(20);
+/// sprint!326 T7(b): the kicker rewrites `kicker.pid` every pass
+/// (~[`KICK_EVERY`]), so the file's mtime is a heartbeat. A pid file older
+/// than this names a kicker that is dead, hung, or a PID Windows has since
+/// reused for an unrelated process — `process_alive` alone reads the reused
+/// PID as live and the queue stalls with nothing re-kicking it.
+const KICKER_STALE: Duration = Duration::from_secs(5 * 60);
+/// sprint!326 T7(c): the longest declared estimate a Shared job may carry to
+/// backfill past an Exclusive head that waits on OUTSIDE contention. One
+/// wave at most (see [`AdmitPolicy::contention_blocked`]), so the head's
+/// delay is bounded by this.
+pub const BACKFILL_MAX_EST_SECS: u64 = 30 * 60;
 /// How long a `.starting` claim may sit unconsumed before the recovery
 /// sweep treats it as stranded. The real executor reads and removes the
 /// marker immediately on start; the window only has to cover process-spawn
@@ -950,6 +961,62 @@ pub fn admit(
     cooled: bool,
     quotas: &crate::tenant::TenantQuotas,
 ) -> Vec<String> {
+    admit_with(
+        queue,
+        running,
+        capacity,
+        quiet,
+        cooled,
+        quotas,
+        &AdmitPolicy::default(),
+    )
+}
+
+/// sprint!326 T7 — the dispatcher tune's admission signals. The default is
+/// the pre-T7 behavior (every test of [`admit`] pins it); the scheduler
+/// passes both signals.
+#[derive(Debug, Clone, Default)]
+pub struct AdmitPolicy {
+    /// T7(c), the "kick swallowed on a non-quiet box" class: nothing managed
+    /// runs, the cooldown has passed, and the rig is still not quiet — the
+    /// Exclusive head is held by contention OUTSIDE the queue (an unmanaged
+    /// trainer, a lane's bare cargo). Then Shared jobs behind the head with a
+    /// DECLARED estimate ≤ [`BACKFILL_MAX_EST_SECS`] may start if they fit.
+    /// One wave only: the next pass sees them running and the head's old
+    /// rule applies, so the head waits at most one short wave, never a
+    /// stream. Un-estimated jobs never backfill (their 1 h placeholder is a
+    /// guess, not a bound).
+    pub contention_blocked: bool,
+    /// T7(a), the tier inversion: when set, a non-urgent Exclusive head
+    /// yields to a Shared job in a strictly SHORTER tier that was skipped
+    /// above it for capacity (not quota) — but only while that job has waited
+    /// less than its own estimate (placeholder when un-estimated). The bound
+    /// makes a job that can never fit cost the head at most its estimate,
+    /// never a deadlock; an unreadable `submitted_at` never holds.
+    pub now: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Whether `job` (skipped above an Exclusive head for capacity) still holds
+/// a longer-tier head at `now` — the T7(a) bound, pure.
+fn holds_longer_head(job: &JobSpec, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Ok(submitted) = chrono::DateTime::parse_from_rfc3339(&job.submitted_at) else {
+        return false;
+    };
+    let waited = now.signed_duration_since(submitted.with_timezone(&chrono::Utc));
+    let bound = job.est_secs.unwrap_or(EST_PLACEHOLDER_SECS);
+    waited.num_seconds() < i64::try_from(bound).unwrap_or(i64::MAX)
+}
+
+/// [`admit`] with the T7 signals — see [`AdmitPolicy`].
+pub fn admit_with(
+    queue: &[JobSpec],
+    running: &[JobSpec],
+    capacity: &Capacity,
+    quiet: bool,
+    cooled: bool,
+    quotas: &crate::tenant::TenantQuotas,
+    policy: &AdmitPolicy,
+) -> Vec<String> {
     let mut start = Vec::new();
     if running.iter().any(|job| job.lane == Lane::Exclusive) {
         return start;
@@ -971,14 +1038,40 @@ pub fn admit(
         }
     }
     let mut queued_per_tenant: BTreeMap<&str, usize> = BTreeMap::new();
+    // T7(a): the shortest tier among Shared jobs skipped for capacity above
+    // the head that still hold a longer-tier head (see `holds_longer_head`).
+    let mut waiting_shorter: Option<JobTier> = None;
+    // T7(c): set once an Exclusive head was passed over for outside
+    // contention — from then on only short, estimated Shared jobs start.
+    let mut backfilling = false;
     for job in queue {
         match job.lane {
+            Lane::Exclusive if backfilling => continue,
             Lane::Exclusive => {
+                let held = !job.urgent
+                    && waiting_shorter.is_some_and(|tier| tier < job_tier(job.est_secs));
                 // First in line: everything behind waits, even what would fit.
-                if running.is_empty() && start.is_empty() && quiet && cooled {
+                if !held && running.is_empty() && start.is_empty() && quiet && cooled {
                     start.push(job.id.clone());
                 }
+                if !held
+                    && policy.contention_blocked
+                    && running.is_empty()
+                    && start.is_empty()
+                    && cooled
+                {
+                    backfilling = true;
+                    continue;
+                }
                 break;
+            }
+            Lane::Shared
+                if backfilling
+                    && !job
+                        .est_secs
+                        .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS) =>
+            {
+                continue;
             }
             Lane::Shared => {
                 let running_of = job
@@ -1009,6 +1102,11 @@ pub fn admit(
                         *running_per_tenant.entry(tenant).or_default() += 1;
                     }
                     start.push(job.id.clone());
+                } else if let Some(now) = policy.now
+                    && holds_longer_head(job, now)
+                {
+                    let tier = job_tier(job.est_secs);
+                    waiting_shorter = Some(waiting_shorter.map_or(tier, |held| held.min(tier)));
                 }
             }
         }
@@ -1044,6 +1142,31 @@ fn require_standalone_in(flag: &std::sync::OnceLock<()>) -> Result<()> {
 
 pub fn require_standalone() -> Result<()> {
     require_standalone_in(&STANDALONE_PROCESS)
+}
+
+/// sprint!326 T7(b) — what `kicker.pid` says about the kicker, pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KickerState {
+    /// No pid file (or unreadable): spawn one, nothing to report.
+    Absent,
+    /// A live process that heartbeated within [`KICKER_STALE`].
+    Live,
+    /// The file names a dead process, or has not been rewritten within
+    /// [`KICKER_STALE`] (hung kicker, or a PID Windows reused).
+    Stale(&'static str),
+}
+
+/// `alive` = `None` when there is no readable pid; `age` = the pid file's
+/// mtime age (`None` when unreadable — treated as fresh, the pre-T7 rule).
+pub fn kicker_state(alive: Option<bool>, age: Option<Duration>) -> KickerState {
+    match alive {
+        None => KickerState::Absent,
+        Some(false) => KickerState::Stale("the pid is dead"),
+        Some(true) if age.is_some_and(|age| age >= KICKER_STALE) => {
+            KickerState::Stale("no heartbeat within KICKER_STALE (hung, or a reused pid)")
+        }
+        Some(true) => KickerState::Live,
+    }
 }
 
 impl Mailroom {
@@ -1265,7 +1388,12 @@ impl Mailroom {
             .iter()
             .find(|job| job.lane == Lane::Exclusive)
             .is_some();
-        let quiet = needs_quiet && running.is_empty() && rig::contention(&[], &[]).quiet();
+        // One contention read serves both signals: `quiet` (the Exclusive
+        // head may start) and T7(c)'s `contention_blocked` (it may not, for a
+        // reason outside the queue).
+        let contention_quiet =
+            (needs_quiet && running.is_empty()).then(|| rig::contention(&[], &[]).quiet());
+        let quiet = contention_quiet == Some(true);
         let cooled = fs::metadata(self.jobs_dir("last_exclusive_end"))
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -1279,7 +1407,11 @@ impl Mailroom {
             // `--gpu-mem` ask must not queue forever against `None`.
             gpu_free_gb: rig::gpu_free_gb(),
         };
-        let start = admit(&queue, &running, &capacity, quiet, cooled, &quotas);
+        let policy = AdmitPolicy {
+            contention_blocked: contention_quiet == Some(false),
+            now: Some(chrono::Utc::now()),
+        };
+        let start = admit_with(&queue, &running, &capacity, quiet, cooled, &quotas, &policy);
         for id in &start {
             self.spawn_executor(id)?;
         }
@@ -1292,14 +1424,45 @@ impl Mailroom {
         Ok(start)
     }
 
+    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+    #[allow(clippy::disallowed_methods)]
     fn ensure_kicker(&self) -> Result<()> {
         let pid_path = self.home().join("jobs").join("kicker.pid");
-        let alive = fs::read_to_string(&pid_path)
+        let pid = fs::read_to_string(&pid_path)
             .ok()
-            .and_then(|pid| pid.trim().parse::<u32>().ok())
-            .is_some_and(crate::process_alive);
-        if alive {
+            .and_then(|pid| pid.trim().parse::<u32>().ok());
+        let age = fs::metadata(&pid_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        let state = kicker_state(pid.map(crate::process_alive), age);
+        if state == KickerState::Live {
             return Ok(());
+        }
+        if let KickerState::Stale(reason) = state {
+            // sprint!326 T7(b): the kicker died (or hung, or its PID was
+            // reused) without cleaning up — never silent: one line per
+            // replacement in the jobs log, read by `rig log`/humans.
+            let logs = self.jobs_dir("logs");
+            fs::create_dir_all(&logs).ok();
+            if let Ok(mut log) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(logs.join("kicker.respawn.log"))
+            {
+                use std::io::Write as _;
+                writeln!(log, "{} replacing kicker pid {pid:?}: {reason}", now()).ok();
+            }
+            if cfg!(windows) {
+                // A hung instance of the fixed-name task would swallow the
+                // /run below (MultipleInstancesPolicy IgnoreNew).
+                crate::command("schtasks")
+                    .args(["/End", "/tn", "agent-mail-kicker"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .ok();
+            }
         }
         self.spawn_detached(&["rig", "kick"], "kicker")
     }

@@ -961,7 +961,10 @@ impl Mailroom {
             let target = inbox.join("cur").join(file_name);
             match fs::rename(&path, &target) {
                 Ok(()) => match read_envelope(&target) {
-                    Ok(envelope) => claimed.push(envelope),
+                    Ok(envelope) => {
+                        stamp_claimed(&target);
+                        claimed.push(envelope);
+                    }
                     Err(error) => {
                         eprintln!(
                             "agent-mail: unreadable envelope {} — un-claiming it back to new/ \
@@ -1716,6 +1719,19 @@ fn read_envelopes_lenient(paths: &[PathBuf]) -> Vec<Envelope> {
     envelopes
 }
 
+/// sprint!327: a rename keeps the DELIVERY mtime, and [`prune_claimed`]
+/// ages `cur/` by mtime — so a mail delivered more than
+/// [`CLAIMED_RETENTION`] ago but claimed only now (a thread opened after a
+/// long absence) was deleted by the very next delivery, minutes after it was
+/// shown: the reader then held attributions no store record backed. Stamping
+/// the claim time makes retention count from the claim. Best-effort: a
+/// failed stamp only shortens retention to the pre-fix behavior.
+fn stamp_claimed(path: &Path) {
+    if let Ok(file) = fs::File::options().write(true).open(path) {
+        file.set_modified(SystemTime::now()).ok();
+    }
+}
+
 fn prune_claimed(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1910,6 +1926,39 @@ mod tests {
         assert_eq!(claimed, vec![first, second]);
         assert!(room.claim(&names).unwrap().is_empty());
         assert!(!room.has_mail(&names));
+    }
+
+    /// sprint!327: a mail delivered long ago but claimed only now must
+    /// survive the next delivery's prune — retention counts from the CLAIM.
+    #[test]
+    fn a_late_claim_survives_the_next_delivery_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let to = Address::parse("watch-23").unwrap();
+        let old = room
+            .compose(&to, "katgpt-rs-3c", "nov 20".into(), None)
+            .unwrap();
+        room.send(&old).unwrap();
+        let new_dir = dir.path().join("inbox").join("watch-23").join("new");
+        let stale = SystemTime::now() - CLAIMED_RETENTION - Duration::from_secs(3600);
+        for entry in fs::read_dir(&new_dir).unwrap().flatten() {
+            fs::File::options()
+                .write(true)
+                .open(entry.path())
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+        let names = vec!["watch-23".to_string()];
+        assert_eq!(room.claim(&names).unwrap(), vec![old]);
+        let next = room.compose(&to, "zed-x", "later".into(), None).unwrap();
+        room.send(&next).unwrap();
+        let cur = dir.path().join("inbox").join("watch-23").join("cur");
+        assert_eq!(
+            fs::read_dir(&cur).unwrap().count(),
+            1,
+            "the just-claimed mail is the backing record of what the reader was shown"
+        );
     }
 
     #[test]

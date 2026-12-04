@@ -2950,3 +2950,136 @@ fn shared_jobs_and_verify_runs_keep_passing_without_notify() {
             .exists()
     );
 }
+
+// ── sprint!326 T7: the dispatcher tune ──
+
+fn est(mut spec: JobSpec, secs: u64) -> JobSpec {
+    spec.est_secs = Some(secs);
+    spec
+}
+
+fn submitted_ago(mut spec: JobSpec, now: chrono::DateTime<chrono::Utc>, secs: i64) -> JobSpec {
+    spec.submitted_at =
+        (now - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    spec
+}
+
+#[test]
+fn t7c_short_estimated_shared_jobs_backfill_one_wave_past_a_contention_blocked_exclusive() {
+    let queue = [
+        est(job("x", Lane::Exclusive, 1.0), 4 * 3600),
+        est(job("short", Lane::Shared, 2.0), 20 * 60),
+        job("unestimated", Lane::Shared, 2.0),
+        est(job("long", Lane::Shared, 2.0), 2 * 3600),
+        est(job("x2", Lane::Exclusive, 1.0), 10 * 60),
+        est(job("short2", Lane::Shared, 2.0), BACKFILL_MAX_EST_SECS),
+    ];
+    let idle = capacity(16.0, 1.0);
+    let blocked = AdmitPolicy {
+        contention_blocked: true,
+        now: None,
+    };
+    assert_eq!(
+        admit_with(&queue, &[], &idle, false, true, &NO_QUOTAS, &blocked),
+        vec!["short", "short2"],
+        "only DECLARED short estimates pass the head; a second exclusive never starts"
+    );
+    // One wave: once anything managed runs, the head's old rule holds again.
+    let running = [est(job("short", Lane::Shared, 2.0), 20 * 60)];
+    assert!(
+        admit_with(
+            &queue[..4],
+            &running,
+            &idle,
+            false,
+            true,
+            &NO_QUOTAS,
+            &blocked
+        )
+        .is_empty()
+    );
+    // Cooling down after an exclusive: no backfill (the head is next).
+    assert!(admit_with(&queue, &[], &idle, false, false, &NO_QUOTAS, &blocked).is_empty());
+    // Without the signal (the default policy) the pre-T7 rule: nothing starts.
+    assert!(admit(&queue, &[], &idle, false, true, &NO_QUOTAS).is_empty());
+    // A quiet rig starts the head itself, never a backfill.
+    assert_eq!(
+        admit_with(&queue, &[], &idle, true, true, &NO_QUOTAS, &blocked),
+        vec!["x"]
+    );
+}
+
+#[test]
+fn t7a_a_longer_tier_exclusive_yields_to_a_shorter_tier_job_waiting_on_capacity_within_its_estimate()
+ {
+    let now = chrono::Utc::now();
+    // The 4090 shape: a 30 m (hours tier) job that does not fit yet, a 34 h
+    // (days tier) exclusive behind it.
+    let mut waiting = est(job("p485", Lane::Shared, 1.0), 30 * 60);
+    waiting.needs.gpu_mem_gb = 20.0;
+    let queue = |waited: i64| {
+        [
+            submitted_ago(waiting.clone(), now, waited),
+            est(job("i1254", Lane::Exclusive, 1.0), 34 * 3600),
+        ]
+    };
+    let mut idle = capacity(16.0, 0.0);
+    idle.gpu_free_gb = Some(4.0);
+    let policy = AdmitPolicy {
+        contention_blocked: false,
+        now: Some(now),
+    };
+    assert!(
+        admit_with(&queue(5 * 60), &[], &idle, true, true, &NO_QUOTAS, &policy).is_empty(),
+        "inside its estimate the shorter-tier job holds the days-tier head"
+    );
+    assert_eq!(
+        admit_with(&queue(31 * 60), &[], &idle, true, true, &NO_QUOTAS, &policy),
+        vec!["i1254"],
+        "past its estimate the hold lapses — a never-fitting job cannot deadlock the head"
+    );
+    // Same tier never holds (FIFO-by-estimate inside a tier is sort_queue's job).
+    let same_tier = [
+        submitted_ago(waiting.clone(), now, 60),
+        est(job("x", Lane::Exclusive, 1.0), 2 * 3600),
+    ];
+    assert_eq!(
+        admit_with(&same_tier, &[], &idle, true, true, &NO_QUOTAS, &policy),
+        vec!["x"]
+    );
+    // An urgent head is never held; an unreadable stamp never holds.
+    let mut urgent = queue(60);
+    urgent[1].urgent = true;
+    assert_eq!(
+        admit_with(&urgent, &[], &idle, true, true, &NO_QUOTAS, &policy),
+        vec!["i1254"]
+    );
+    let mut garbled = queue(60);
+    garbled[0].submitted_at = "not a time".into();
+    assert_eq!(
+        admit_with(&garbled, &[], &idle, true, true, &NO_QUOTAS, &policy),
+        vec!["i1254"]
+    );
+    // The default policy keeps the pre-T7 order.
+    assert_eq!(
+        admit(&queue(60), &[], &idle, true, true, &NO_QUOTAS),
+        vec!["i1254"]
+    );
+}
+
+#[test]
+fn t7b_a_kicker_pid_without_a_heartbeat_is_stale_even_when_the_pid_is_live() {
+    let fresh = Some(Duration::from_secs(25));
+    let old = Some(KICKER_STALE);
+    assert_eq!(kicker_state(None, fresh), KickerState::Absent);
+    assert_eq!(kicker_state(Some(true), fresh), KickerState::Live);
+    assert_eq!(kicker_state(Some(true), None), KickerState::Live);
+    assert!(matches!(
+        kicker_state(Some(false), fresh),
+        KickerState::Stale(_)
+    ));
+    assert!(
+        matches!(kicker_state(Some(true), old), KickerState::Stale(_)),
+        "a reused/hung pid past the heartbeat window must be replaced"
+    );
+}
