@@ -31,10 +31,21 @@ mod shell;
 mod worktree;
 
 pub use shell::dead_relative_cd_refusal;
-use shell::{effective_cwd, job_path, kill_tree, shell, shell_command};
+use shell::{effective_cwd, end_windows_task, job_path, kill_tree, shell, shell_command};
 use worktree::mirror_column;
 
 const POISON_PROBE_EVERY: Duration = Duration::from_secs(15);
+/// sprint!326 T5: how long a notified agent has to answer a POISON mail
+/// (`rig keep <rig> <id>` or `rig cancel <rig> <id>`) before the runner
+/// auto-cancels the suspect run. Boss adjudication 2026-12-04.
+const POISON_DECIDE_WINDOW_SECS: u64 = 600;
+/// sprint!326 T6: how long a lone syspolicyd contender may persist before
+/// it stops being a blip and poisons. Shorter than that, it is the macOS
+/// policy daemon spiking on the job's own file storms (cargo-clean) —
+/// recorded, never poison (the amo-idle-i932 advisory).
+const POISON_BLIP_GRACE_SECS: u64 = 60;
+/// The exact process name the blip arm tolerates (sprint!326 T6).
+const POISON_BLIP_NAME: &str = "syspolicyd";
 /// Ends the orchestrator's key verdict output over SSH.
 pub const KEY_VERDICT_END: &str = "key-verdict-end";
 /// Ends `rig log-local` / `rig cancel-local` output over SSH.
@@ -44,6 +55,9 @@ pub const END_MARKER: &str = "agent-mail-end";
 pub enum JobAction {
     Log(usize),
     Cancel,
+    /// sprint!326 T5: answer a POISON mail's decide window with "keep" —
+    /// the runner never auto-cancels the run. Poison stays in the ledger.
+    Keep,
     /// Re-tier a queued job in place: a new estimate and/or urgent flag.
     /// Nothing else changes — id, key, command, notify all stay, so the
     /// submitter's bookkeeping survives the reordering.
@@ -299,6 +313,23 @@ pub struct JobRecord {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub poisoned: Vec<Poison>,
+    /// sprint!326 T5: when the FIRST poison was mailed — the notified
+    /// agent's decide window opens here and expires into an auto-cancel.
+    #[serde(default)]
+    pub poison_first_at: Option<String>,
+    /// sprint!326 T5: the notified agent answered keep (`rig keep <rig> <id>`);
+    /// the window never expires into an auto-cancel. The poison stays in the
+    /// ledger and the end mail either way.
+    #[serde(default)]
+    pub decide_kept: bool,
+    /// sprint!326 T6: lone syspolicyd contenders under watch — poison only
+    /// if one persists past the grace; a blip never does.
+    #[serde(default)]
+    pub poison_blips: Vec<Poison>,
+    /// sprint!326 T6: blips that never persisted — end-mail evidence only,
+    /// never poison.
+    #[serde(default)]
+    pub poison_tolerated: Vec<Poison>,
     /// Last probe that saw ANY poisoner — a fresh pid or a recorded one still
     /// running (sprint!087 F2). `Poison::at` is first sight only, so a
     /// foreign build lasting an hour registers once; this is what proves the
@@ -548,6 +579,18 @@ fn minutes_between(from: &str, to: &str) -> Option<i64> {
     let from = chrono::DateTime::parse_from_rfc3339(from).ok()?;
     let to = chrono::DateTime::parse_from_rfc3339(to).ok()?;
     Some(to.signed_duration_since(from).num_minutes().max(0))
+}
+
+/// Whole seconds from `from` to `to` (RFC 3339), floored at 0. An unusable
+/// stamp reads as "older than any grace" — the caller's fail-safe direction.
+fn elapsed_secs(from: &str, to: &str) -> u64 {
+    match (
+        chrono::DateTime::parse_from_rfc3339(from),
+        chrono::DateTime::parse_from_rfc3339(to),
+    ) {
+        (Ok(from), Ok(to)) => to.signed_duration_since(from).num_seconds().max(0) as u64,
+        _ => u64::MAX,
+    }
 }
 
 /// The `rig status` poison tag (sprint!087 F2): the count alone conflated
@@ -1357,6 +1400,7 @@ impl Mailroom {
     // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
     #[allow(clippy::disallowed_methods)]
     pub fn execute_job(&self, id: &str) -> Result<()> {
+        use std::io::Write as _;
         validate_name(id)?;
         let running_dir = self.jobs_dir("running");
         let starting = running_dir.join(format!("{id}.starting"));
@@ -1372,6 +1416,10 @@ impl Mailroom {
             exit_code: None,
             poisoned: Vec::new(),
             poison_last_seen: None,
+            poison_first_at: None,
+            decide_kept: false,
+            poison_blips: Vec::new(),
+            poison_tolerated: Vec::new(),
             vm_exempt: Vec::new(),
             vm_shared: Vec::new(),
             environment: None,
@@ -1427,8 +1475,31 @@ impl Mailroom {
                 return Ok(());
             }
         };
+        // sprint!326 T3: the wrong-tree sentinel. The job runs only where
+        // every staged tree proves it sits at its spec row's revision — and
+        // a tree that cannot prove it fails the job LOUDLY, naming both
+        // shas, never mailing green over a foreign tree.
+        let mut tree_lines: Vec<String> = Vec::new();
+        if let (Some(checkout), Some(worktree)) = (&checkout, record.spec.worktree.as_deref()) {
+            let verified = mirror::Target::parse(worktree)
+                .context("--worktree needs repo@sha")
+                .and_then(|primary| checkout.verify(&primary));
+            match verified {
+                Ok(lines) => tree_lines = lines,
+                Err(error) => {
+                    let log_path = self.jobs_dir("logs").join(format!("{id}.log"));
+                    fs::write(&log_path, format!("wrong-tree sentinel: {error:#}\n")).ok();
+                    self.cleanup_worktree(Some(checkout));
+                    self.finish(record, "failed", None, &record_path);
+                    return Ok(());
+                }
+            }
+        }
         let log_path = self.jobs_dir("logs").join(format!("{id}.log"));
         let mut log = fs::File::create(&log_path)?;
+        // The executor's own handle: the other goes to the child (moved by
+        // the stdout/stderr wiring below).
+        let mut log_write = log.try_clone()?;
         let mut command = shell_command(&record.spec.argv);
         // Issue 066: a red run carries its own box state — the effective
         // open-file limit is the first log line, raised before the child
@@ -1449,6 +1520,12 @@ impl Mailroom {
             // the repo tree) died opaquely — the log named neither the cwd nor
             // the worktree, and the worktree is gone by the time anyone reads.
             let _ = writeln!(log, "# cwd: {}", effective_cwd(cwd.as_deref()));
+            // sprint!326 T3: the trees this run is vouched for, proven by
+            // the sentinel — the adjudicator reads the shas from the log
+            // even after the worktrees are gone.
+            for line in &tree_lines {
+                let _ = writeln!(log, "# tree: {line}");
+            }
             if let Some(checkout) = &checkout {
                 let _ = writeln!(
                     log,
@@ -1560,17 +1637,46 @@ impl Mailroom {
         let timeout = record.spec.timeout_secs.map(Duration::from_secs);
         let cancel_path = running_dir.join(format!("{id}.cancel"));
         let mut last_probe = Instant::now();
-        let outcome = loop {
+        // sprint!326 T5: why the runner itself is cancelling — a verified-
+        // foreign first sight cancels immediately; a notified agent's decide
+        // window expiring without a keep cancels at the window's end.
+        let mut auto_cancel: Option<&'static str> = None;
+        let mut outcome = loop {
             if let Some(status) = child.try_wait()? {
                 break match status.success() {
                     true => ("done", status.code()),
                     false => ("failed", status.code()),
                 };
             }
-            if cancel_path.exists() {
+            // sprint!326 T5: the notified agent's keep answer — checked on
+            // the poison cadence, the only clock the decide window runs on.
+            if !record.decide_kept
+                && record.poison_first_at.is_some()
+                && running_dir.join(format!("{id}.keep")).exists()
+            {
+                record.decide_kept = true;
+                write_json(&record_path, &record)?;
+            }
+            if cancel_path.exists() || auto_cancel.is_some() {
+                // sprint!326 T5: a cancelled STARTED job must not leave its
+                // payload behind on Windows — the scheduled task that
+                // spawned this executor ends with the tree it owns (the
+                // double-run class), beside the process-group kill.
+                end_windows_task(id);
                 kill_tree(child.id());
                 child.wait().ok();
                 fs::remove_file(&cancel_path).ok();
+                if let Some(reason) = auto_cancel {
+                    let _ = writeln!(log_write, "# auto-cancel: {reason} (sprint!326 T5)");
+                    self.job_mail_kind(
+                        NoticeKind::Progress,
+                        &record.spec,
+                        format!(
+                            "job {} AUTO-CANCELLED on {rig_name}: {reason} — results suspect",
+                            short(id)
+                        ),
+                    );
+                }
                 break ("cancelled", None);
             }
             if timeout.is_some_and(|limit| started.elapsed() > limit) {
@@ -1592,7 +1698,25 @@ impl Mailroom {
                 // checked here or "clean since" would lie through a long build.
                 let known_live = still_poisoning(&contention, &record.poisoned);
                 let probe = probe_poison(&contention, &record.poisoned, vm_policy.as_ref());
-                let fresh = probe.poison;
+                // sprint!326 T6: peel the lone-syspolicyd blip arm before
+                // anything poisons — a policy-daemon spike on the job's own
+                // file storms is noise until it persists past the grace.
+                let stamp = now();
+                let (mut fresh, new_blips, promoted, gone) =
+                    split_poison_blips(probe.poison, &mut record.poison_blips, &stamp);
+                record.poison_blips.extend(new_blips);
+                record.poison_tolerated.extend(gone);
+                fresh.extend(promoted);
+                // sprint!326 T5: the decide window's expiry — only for a
+                // job with someone to decide, and never once they kept it.
+                if auto_cancel.is_none() {
+                    auto_cancel = poison_decide_window_expired(
+                        record.poison_first_at.as_deref(),
+                        record.decide_kept,
+                        record.spec.notify.as_deref(),
+                        &stamp,
+                    );
+                }
                 if known_live && fresh.is_empty() {
                     record.poison_last_seen = Some(now());
                     write_json(&record_path, &record)?;
@@ -1636,15 +1760,27 @@ impl Mailroom {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
+                    // sprint!326 T5: every POISON mail names its policy — a
+                    // poisoner that names its remote source is verified
+                    // foreign and auto-cancels NOW; a notified agent gets the
+                    // keep-or-rerun window; nobody notified means the run
+                    // continues under observation.
+                    let (policy, note) = poison_policy(&fresh, record.spec.notify.is_some());
+                    if policy == "foreign-poison" && auto_cancel.is_none() {
+                        auto_cancel = Some("verified-foreign poison (named remote source)");
+                    }
                     record.poisoned.extend(fresh);
                     record.poison_last_seen = Some(now());
+                    if first_poison {
+                        record.poison_first_at = Some(now());
+                    }
                     write_json(&record_path, &record)?;
                     if first_poison {
                         self.job_mail_kind(
                             NoticeKind::Progress,
                             &record.spec,
                             format!(
-                                "job {} POISONED on {rig_name}: {names} started during your exclusive run; results from now on are suspect. Still running: decide whether to keep or re-run.",
+                                "job {} POISONED on {rig_name}: {names} started during your exclusive run; results from now on are suspect. policy={policy}: {note}",
                                 short(id)
                             ),
                         );
@@ -1653,6 +1789,17 @@ impl Mailroom {
             }
             std::thread::sleep(WAIT_POLL);
         };
+        // sprint!326 T3: the sentinel also vouches at the END — a payload
+        // that moved a staged tree's HEAD mid-run (checkout/reset/curious
+        // git commands) does not mail green over what it became.
+        if let (Some(checkout), Some(worktree)) = (&checkout, record.spec.worktree.as_deref()) {
+            if let Ok(primary) = mirror::Target::parse(worktree)
+                && let Err(error) = checkout.verify(&primary)
+            {
+                let _ = writeln!(log_write, "# wrong-tree sentinel (end): {error:#}");
+                outcome = ("failed", outcome.1);
+            }
+        }
         // The result file lives in the worktree, which is deleted below —
         // read the measured cell first so a verify run can count it.
         if outcome.0 == "done"
@@ -1661,6 +1808,9 @@ impl Mailroom {
             record.measured = read_result_file(&cwd, result_path);
             write_json(&record_path, &record)?;
         }
+        // A blip still under watch at the end never persisted — record it as
+        // tolerated evidence, never poison (sprint!326 T6).
+        record.poison_tolerated.append(&mut record.poison_blips);
         self.cleanup_worktree(checkout.as_ref());
         if record.spec.lane == Lane::Exclusive {
             fs::write(self.jobs_dir("last_exclusive_end"), now()).ok();
@@ -1761,6 +1911,15 @@ impl Mailroom {
                     .join(", ")
             ),
         };
+        let tolerated = match record.poison_tolerated.is_empty() {
+            true => String::new(),
+            false => format!(
+                "\nTOLERATED: {} lone syspolicyd blip(s) under {}s — the policy-daemon spike \
+                 class (sprint!326 T6), recorded, never poison",
+                record.poison_tolerated.len(),
+                POISON_BLIP_GRACE_SECS
+            ),
+        };
         let poison = match record.poisoned.is_empty() {
             true => String::new(),
             false => format!(
@@ -1789,6 +1948,10 @@ impl Mailroom {
                     record.ended_at.as_deref().unwrap_or_default(),
                 )
             ),
+        };
+        let poison = match (record.poisoned.is_empty(), record.decide_kept) {
+            (false, true) => format!("{poison}\n(kept by the notified agent — sprint!326 T5)"),
+            _ => poison,
         };
         let verify = match &record.verify_outcome {
             None => String::new(),
@@ -1821,7 +1984,7 @@ impl Mailroom {
             }
         };
         let summary = format!(
-            "job {} {} on {rig_name} (exit {}){}: {}{poison}{vm_shared}{verify}\nlog: {}\n--- log tail ---\n{}",
+            "job {} {} on {rig_name} (exit {}){}: {}{poison}{vm_shared}{tolerated}{verify}\nlog: {}\n--- log tail ---\n{}",
             short(&id),
             outcome.to_uppercase(),
             exit_code.map_or("-".into(), |code| code.to_string()),
@@ -2001,9 +2164,7 @@ impl Mailroom {
             return Some(self.inbox(&to.name).exists());
         }
         let rig = to.rig.as_deref().expect("non-local implies a rig");
-        let Some(entry) = rigs.rigs.get(rig) else {
-            return None;
-        };
+        let entry = rigs.rigs.get(rig)?;
         // The inbox name is a validated registry name (validate_name law) —
         // plain shell metacharacters cannot appear; the alphanumeric +
         // `-`/`_` re-check keeps the probe literal safe even against a
@@ -2324,6 +2485,24 @@ impl Mailroom {
         Ok(format!("cancelling running job {id}"))
     }
 
+    /// sprint!326 T5: the notified agent's keep answer — the decide window
+    /// never expires into an auto-cancel. The poison stays in the ledger
+    /// and the end mail either way. Refuses loudly for anything not
+    /// running: a queued job has no poison window to keep.
+    pub fn keep_job(&self, id: &str) -> Result<String> {
+        validate_name(id)?;
+        let id = &resolve_job_id(&self.jobs_dir(""), id)?;
+        let running = self.jobs_dir("running").join(format!("{id}.json"));
+        anyhow::ensure!(
+            running.exists(),
+            "no running job {id} here — a queued job has no poison decide window to keep"
+        );
+        fs::write(self.jobs_dir("running").join(format!("{id}.keep")), now())?;
+        Ok(format!(
+            "kept running job {id} — the poison decide window will not auto-cancel it"
+        ))
+    }
+
     pub fn job_log(&self, id: &str, lines: usize) -> Result<String> {
         validate_name(id)?;
         let id = resolve_job_id(&self.jobs_dir(""), id)?;
@@ -2346,6 +2525,7 @@ impl Mailroom {
             return match action {
                 JobAction::Log(lines) => self.job_log(id, lines),
                 JobAction::Cancel => self.cancel_job(id),
+                JobAction::Keep => self.keep_job(id),
                 JobAction::Set { est_secs, urgent } => self.set_job_est(id, est_secs, urgent),
                 JobAction::Move { target, force } => self.move_job_local(id, &target, force),
             };
@@ -2358,6 +2538,7 @@ impl Mailroom {
         let remote = match action {
             JobAction::Log(lines) => format!("rig log-local {id} {lines}"),
             JobAction::Cancel => format!("rig cancel-local {id}"),
+            JobAction::Keep => format!("rig keep-local {id}"),
             JobAction::Set { est_secs, urgent } => {
                 let mut parts = vec!["rig".to_string(), "set-local".into(), id.to_string()];
                 if let Some(secs) = est_secs {
@@ -2851,6 +3032,111 @@ pub fn still_poisoning(contention: &Contention, known: &[Poison]) -> bool {
         .contenders
         .iter()
         .any(|contender| known.iter().any(|poison| poison.pid == contender.pid))
+}
+
+/// sprint!326 T5: which poison policy a first sighting fires, and what the
+/// mail says about it. Every fresh poisoner NAMED by an sshd peer
+/// (`from <ip>`) is verified foreign — someone else's work arrived over
+/// ssh, and the run auto-cancels NOW. Anything else gets a notified agent
+/// its keep-or-rerun decide window; with nobody notified the run continues
+/// under observation (today's semantics), flagged in the end mail.
+pub fn poison_policy(fresh: &[Poison], notify: bool) -> (&'static str, &'static str) {
+    let verified_foreign = !fresh.is_empty()
+        && fresh.iter().all(|poison| {
+            poison
+                .source
+                .as_deref()
+                .is_some_and(|source| source.starts_with("from "))
+        });
+    match verified_foreign {
+        true => (
+            "foreign-poison",
+            "auto-cancel now — every poisoner names its remote source",
+        ),
+        false => match notify {
+            true => (
+                "decide-window",
+                "keep with `rig keep <rig> <id>` or re-run with `rig cancel <rig> <id>` within ~10 min — no decision auto-cancels",
+            ),
+            false => (
+                "observe",
+                "no notify target to decide — the run continues and stays flagged suspect in the end mail",
+            ),
+        },
+    }
+}
+
+/// sprint!326 T5: the decide window's expiry — `Some(reason)` when a
+/// notified, not-kept run has been poisoned longer than the window.
+pub fn poison_decide_window_expired(
+    poison_first_at: Option<&str>,
+    decide_kept: bool,
+    notify: Option<&str>,
+    now_str: &str,
+) -> Option<&'static str> {
+    let first = poison_first_at?;
+    if decide_kept || notify.is_none() {
+        return None;
+    }
+    (elapsed_secs(first, now_str) >= POISON_DECIDE_WINDOW_SECS)
+        .then_some("decide-window expired (no keep within ~10 min of the POISON mail)")
+}
+
+/// sprint!326 T6: the blip arm over one probe's fresh poisoners. A LONE
+/// fresh `syspolicyd` goes to the watch bucket (`new_blips`) instead of
+/// poisoning; a watched one that persists past [`POISON_BLIP_GRACE_SECS`]
+/// comes back as poison (`promoted`); one that vanished is `gone`
+/// (tolerated evidence). Two or more simultaneous syspolicyd rows are real
+/// contention — everything poisons now, watched or not; so does every
+/// non-blip fresh entry. Fail-safe throughout: an unusable stamp reads as
+/// past the grace, and the arm only ever removes the one named daemon.
+pub fn split_poison_blips(
+    mut fresh: Vec<Poison>,
+    blips: &mut Vec<Poison>,
+    now_str: &str,
+) -> (Vec<Poison>, Vec<Poison>, Vec<Poison>, Vec<Poison>) {
+    let mut promoted = Vec::new();
+    let mut gone = Vec::new();
+    let lone = fresh
+        .iter()
+        .filter(|poison| poison.name == POISON_BLIP_NAME)
+        .count()
+        == 1;
+    blips.retain(|blip| {
+        let still = fresh.iter().any(|poison| poison.pid == blip.pid);
+        match still {
+            true if lone && elapsed_secs(&blip.at, now_str) < POISON_BLIP_GRACE_SECS => true,
+            true => {
+                promoted.push(blip.clone());
+                false
+            }
+            false => {
+                gone.push(blip.clone());
+                false
+            }
+        }
+    });
+    // A watched-and-young blip is not poison this probe; a promoted one
+    // IS poison and must not re-enter the watch bucket below.
+    fresh.retain(|poison| !blips.iter().any(|blip| blip.pid == poison.pid));
+    let mut new_blips = Vec::new();
+    if lone {
+        let watched: Vec<u32> = fresh
+            .iter()
+            .filter(|poison| {
+                poison.name == POISON_BLIP_NAME && !promoted.iter().any(|p| p.pid == poison.pid)
+            })
+            .map(|poison| poison.pid)
+            .collect();
+        if let [only] = watched.as_slice() {
+            let index = fresh
+                .iter()
+                .position(|poison| poison.pid == *only)
+                .expect("just counted");
+            new_blips.push(fresh.remove(index));
+        }
+    }
+    (fresh, new_blips, promoted, gone)
 }
 
 /// Specs of claimed-but-unrecorded jobs (`<id>.starting` with no

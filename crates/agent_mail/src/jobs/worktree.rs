@@ -58,7 +58,71 @@ pub(super) struct Checkout {
     pub(super) root: Option<PathBuf>,
 }
 
+/// Resolves `revision` (`HEAD` or a pinned sha) inside `repo`, full oid or
+/// an error — the sentinel never guesses.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn rev_parse(repo: &Path, revision: &str) -> Result<String> {
+    let output = crate::command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", revision])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    anyhow::ensure!(
+        output.status.success() && !sha.is_empty(),
+        "git rev-parse --verify {revision} failed in {}",
+        repo.display()
+    );
+    Ok(sha)
+}
+
+/// The wrong-tree sentinel over ONE tree (sprint!326 T3): its HEAD must be
+/// exactly the spec row's revision, proven in the tree itself — never
+/// assumed from a successful `git worktree add`. Fail-closed: a tree that
+/// cannot prove its HEAD, or a pin that does not resolve inside it, is a
+/// refusal. A mismatch names both shas.
+fn verify_pinned(tree: &Path, row: &str, sha: &str) -> Result<String> {
+    let head = rev_parse(tree, "HEAD").map_err(|error| {
+        anyhow!(
+            "{row}: the executed tree {} cannot prove its HEAD ({error:#}) — refusing",
+            tree.display()
+        )
+    })?;
+    let pinned = rev_parse(tree, &format!("{sha}^{{commit}}")).map_err(|error| {
+        anyhow!("{row}: pinned revision {sha} does not resolve in the executed tree ({error:#}) — refusing")
+    })?;
+    anyhow::ensure!(
+        head == pinned,
+        "{row}: WRONG TREE — spec pins {sha} ({pinned}) but the executed tree's HEAD is {head}; \
+         refusing (sprint!326 T3, the green-over-a-foreign-clone laundering class)"
+    );
+    Ok(head)
+}
+
 impl Checkout {
+    /// The wrong-tree sentinel (sprint!326 T3) over the whole checkout: the
+    /// primary and every mirrored sibling must sit at their spec row's
+    /// revision. Returns one `repo @ full-sha` line per verified tree, for
+    /// the job log's run context.
+    pub(super) fn verify(&self, primary: &mirror::Target) -> Result<Vec<String>> {
+        let mut verified = vec![format!(
+            "{} @ {}",
+            primary.repo,
+            verify_pinned(&self.path, &primary.to_string(), &primary.sha)?
+        )];
+        for (target, worktree) in &self.siblings {
+            verified.push(format!(
+                "{} @ {}",
+                target.repo,
+                verify_pinned(&worktree.path, &target.to_string(), &target.sha)?
+            ));
+        }
+        Ok(verified)
+    }
+
     /// Every worktree this job owns, primary first. The primary is
     /// materialized from this handle's own `repo`/`path` (two path clones,
     /// once per cleanup) because the handle keeps them flattened.
@@ -169,18 +233,20 @@ fn remove_worktrees(worktrees: impl IntoIterator<Item = Worktree>) {
     }
 }
 
-/// The isolation guarantee (issue 095, condition 2): inside a mirror, every
-/// `path` dep the primary's manifest names must stay in the mirror. Without a
-/// root (a plain 087 worktree) there is no mirror to leave, so it passes.
+/// The isolation guarantee (issue 095, condition 2): every `path` dep the
+/// primary's manifest names must stay inside what the job pinned. In a
+/// mirror that means the root; in a plain 087 worktree there IS no pin —
+/// the dep would silently resolve to the LIVE sibling checkout beside the
+/// worktree, and the build would launder whatever dirty tree sits there
+/// (sprint!326 T2: the re-hit jobs died ENOENT on the old layout; the 087
+/// layout turned the same job into a silent wrong-tree build). Either way
+/// the row must be declared, so the runner stages it at its own sha.
 fn ensure_isolated(
     root: Option<&Path>,
     primary_path: &Path,
     primary_repo: &str,
     siblings: &[mirror::Target],
 ) -> Result<()> {
-    if root.is_none() {
-        return Ok(());
-    }
     // A repo without a Cargo.toml (not Rust) has no path deps to check.
     let manifest = match fs::read_to_string(primary_path.join("Cargo.toml")) {
         Ok(manifest) => manifest,
@@ -189,11 +255,19 @@ fn ensure_isolated(
     };
     match mirror::undeclared_path_dep(&manifest, primary_repo, siblings) {
         None => Ok(()),
-        Some(name) => bail!(
-            "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that leaves the \
-             mirror — add {name}@<sha> to --mirror (issue 095)",
-            primary_path.display()
-        ),
+        Some(name) => match root {
+            Some(_) => bail!(
+                "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that leaves the \
+                 mirror — add {name}@<sha> to --mirror (issue 095)",
+                primary_path.display()
+            ),
+            None => bail!(
+                "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that would resolve \
+                 to the LIVE {name} checkout beside this worktree, unpinned — declare it with \
+                 --mirror {name}@<sha> so the runner stages it at that sha (sprint!326 T2)",
+                primary_path.display()
+            ),
+        },
     }
 }
 
@@ -761,6 +835,217 @@ mod tests {
         assert!(format!("{error:#}").contains("already exists"), "{error:#}");
         // Nothing was added to any repo.
         assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+    }
+
+    // ── sprint!326 T3: the wrong-tree sentinel ──
+
+    #[test]
+    fn the_sentinel_verifies_every_row_against_its_pinned_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01sen000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        let primary = mirror::Target::parse(spec.worktree.as_deref().unwrap()).unwrap();
+        let verified = checkout.verify(&primary).unwrap();
+        assert_eq!(verified.len(), 2, "primary + sibling");
+        assert_eq!(verified[0], format!("app @ {}", fixture.app_sha));
+        assert_eq!(verified[1], format!("lib @ {}", fixture.lib_sha));
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    #[test]
+    fn the_sentinel_refuses_a_wrong_tree_naming_both_shas() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01wrg000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        // The T2 gate refuses an undeclared `../lib` at prepare, so the row
+        // is declared — what the sentinel then vouches is the STAGED tree.
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        // A second commit the fixture tree does NOT sit at: the object is
+        // reachable (shared object db), so this is a genuine MISMATCH, not
+        // a resolution failure.
+        git(
+            &git_root.join("app"),
+            &["commit", "--quiet", "--allow-empty", "-m", "second"],
+        );
+        let other_sha = git(&git_root.join("app"), &["rev-parse", "HEAD"]);
+        assert_ne!(other_sha, fixture.app_sha);
+        let primary = mirror::Target::parse(&format!("app@{other_sha}")).unwrap();
+        let error = checkout
+            .verify(&primary)
+            .expect_err("a wrong tree must refuse");
+        let message = format!("{error:#}");
+        assert!(message.contains("WRONG TREE"), "{message}");
+        assert!(
+            message.contains(&other_sha),
+            "names the spec sha: {message}"
+        );
+        assert!(
+            message.contains(&fixture.app_sha),
+            "names the executed sha: {message}"
+        );
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    #[test]
+    fn the_sentinel_fails_closed_when_the_tree_cannot_prove_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not a git repo at all: HEAD is unprovable — refuse, never pass.
+        let bare = dir.path().join("not-a-repo");
+        fs::create_dir_all(&bare).unwrap();
+        let error = verify_pinned(&bare, "app@abc", "abc").expect_err("fail closed");
+        assert!(
+            format!("{error:#}").contains("cannot prove its HEAD"),
+            "{error:#}"
+        );
+        // A pin absent from the tree's object db is equally a refusal.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let (sha, _lib) = worktree_repo_fixture(&git_root);
+        let mut spec = job("01fcl000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{sha}"));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        let primary =
+            mirror::Target::parse("app@deadbeefdeadbeefdeadbeefdeadbeefdeadbeef").unwrap();
+        let error = checkout
+            .verify(&primary)
+            .expect_err("an unresolvable pin must refuse");
+        assert!(
+            format!("{error:#}").contains("does not resolve"),
+            "{error:#}"
+        );
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    // ── sprint!326 T2: a plain worktree never builds against the live sibling ──
+
+    #[test]
+    fn a_plain_worktree_refuses_a_path_dep_that_would_hit_the_live_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        let mut spec = job("01pwt000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        // NO mirror: `../lib` from the beside-repo worktree would resolve to
+        // the LIVE lib — the laundering door (the re-hit class died ENOENT
+        // on the old layout; the 087 layout silently built against the
+        // live tree). It must refuse, naming the row and the fix.
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("an undeclared sibling must fail a plain worktree too");
+        let message = format!("{error:#}");
+        assert!(message.contains("undeclared sibling \"lib\""), "{message}");
+        assert!(message.contains("LIVE lib"), "{message}");
+        assert!(message.contains("--mirror lib@"), "{message}");
+        // The worktree rolled back; the live checkout untouched.
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+        assert!(fixture.live_lib.join(".git").is_dir());
+        // Declaring the row stages it — the same spec with the row passes.
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("declared rows are staged");
+        assert_eq!(checkout.siblings.len(), 1);
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    #[test]
+    fn a_plain_worktree_with_only_internal_path_deps_passes() {
+        // The 087 shape survives for single-repo builds: workspace-internal
+        // paths (`crates/x`, `../app/...`) are not escapes.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app = git_root.join("solo");
+        let sha = committed_repo(
+            &app,
+            "[package]\nname = \"solo\"\n\n[dependencies]\ninner = { path = \"crates/inner\" }\n",
+        );
+        fs::create_dir_all(app.join("crates/inner")).unwrap();
+        fs::write(
+            app.join("crates/inner/Cargo.toml"),
+            "[package]\nname = \"inner\"\n",
+        )
+        .unwrap();
+        git(&app, &["add", "."]);
+        git(&app, &["commit", "--quiet", "-m", "inner"]);
+        let mut spec = job("01int000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("solo@{sha}"));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("internal deps pass");
+        assert!(checkout.siblings.is_empty());
+        room.cleanup_worktree(Some(&checkout));
+    }
+
+    #[test]
+    fn a_multi_row_mirror_materializes_every_row_as_a_sibling_checkout() {
+        // sprint!326 T1: the probes 01a211d8-* / 627a0e9d verdict — a multi-
+        // row sibling spec must compose ALL rows, not re-select one. Four
+        // siblings, each verified at its own row sha by the T3 sentinel.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app_sha = committed_repo(&git_root.join("app"), "[package]\nname = \"app\"\n");
+        let rows: Vec<(String, String)> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    committed_repo(
+                        &git_root.join(name),
+                        &format!("[package]\nname = \"{name}\"\n"),
+                    ),
+                )
+            })
+            .collect();
+        let mut spec = job("01mul000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{app_sha}"));
+        spec.mirror = Some(
+            rows.iter()
+                .map(|(name, sha)| format!("{name}@{sha}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let (cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        let checkout = checkout.expect("checkout prepared");
+        assert_eq!(checkout.siblings.len(), 4, "every declared row staged");
+        for (index, (name, sha)) in rows.iter().enumerate() {
+            let (declared, sibling) = &checkout.siblings[index];
+            assert_eq!(declared.repo, *name);
+            assert_eq!(declared.sha, *sha);
+            assert!(sibling.path.is_dir(), "{} landed", name);
+        }
+        // The sentinel vouches for the WHOLE checkout: primary + 4 rows.
+        let primary = mirror::Target::parse(spec.worktree.as_deref().unwrap()).unwrap();
+        let verified = checkout.verify(&primary).unwrap();
+        assert_eq!(verified.len(), 5);
+        // cwd is the root; every sibling is one hop from it.
+        assert_eq!(cwd.as_deref(), checkout.root.as_deref());
+        room.cleanup_worktree(Some(&checkout));
     }
 
     #[test]

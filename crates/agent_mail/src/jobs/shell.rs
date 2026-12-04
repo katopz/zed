@@ -357,6 +357,26 @@ pub(super) fn shell(line: &str) -> Command {
     command
 }
 
+/// sprint!326 T5: a cancelled STARTED job's payload must die with the run.
+/// On Windows this executor was itself started by the one-shot scheduled
+/// task `agent-mail-<id>` (issue 069); asking the scheduler to END the
+/// task kills the tree it owns even where a `taskkill /T` misses a
+/// detached grandchild — the double-run class (01a215d5-d2d6). No-op off
+/// Windows.
+pub(super) fn end_windows_task(id: &str) {
+    #[cfg(windows)]
+    crate::command("schtasks")
+        .args(["/End", "/TN", &format!("agent-mail-{id}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+    }
+}
+
 // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn kill_tree(pid: u32) {

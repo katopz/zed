@@ -1087,6 +1087,192 @@ fn without_the_vm_policy_every_contender_poisons_as_before() {
     assert!(probe.vm_exempt.is_empty() && probe.vm_shared.is_empty());
 }
 
+// ── sprint!326 T6: the lone-syspolicyd blip arm ──
+
+fn poison(pid: u32, name: &str, at: &str) -> Poison {
+    Poison {
+        at: at.into(),
+        pid,
+        name: name.into(),
+        command: None,
+        source: None,
+    }
+}
+
+#[test]
+fn a_lone_syspolicyd_blip_is_watched_never_poison() {
+    let mut blips = Vec::new();
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![poison(7, "syspolicyd", "2026-12-04T00:00:00Z")],
+        &mut blips,
+        "2026-12-04T00:00:10Z",
+    );
+    assert!(fresh.is_empty(), "the blip does not poison");
+    assert_eq!(new_blips.len(), 1, "it goes to the watch bucket");
+    assert!(promoted.is_empty() && gone.is_empty());
+}
+
+#[test]
+fn a_blip_that_vanishes_is_tolerated_evidence_never_poison() {
+    let mut blips = vec![poison(7, "syspolicyd", "2026-12-04T00:00:00Z")];
+    // Gone by the next probe (any age — a blip is a blip).
+    let (fresh, new_blips, promoted, gone) =
+        split_poison_blips(vec![], &mut blips, "2026-12-04T00:00:25Z");
+    assert!(fresh.is_empty() && new_blips.is_empty() && promoted.is_empty());
+    assert_eq!(gone.len(), 1, "recorded as tolerated");
+    assert!(blips.is_empty(), "the watch bucket drains");
+}
+
+#[test]
+fn a_blip_that_persists_past_the_grace_promotes_to_poison() {
+    let mut blips = vec![poison(7, "syspolicyd", "2026-12-04T00:00:00Z")];
+    // Still live, past the 60 s grace: real contention now.
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![poison(7, "syspolicyd", "2026-12-04T00:00:00Z")],
+        &mut blips,
+        "2026-12-04T00:01:30Z",
+    );
+    assert_eq!(fresh.len(), 1, "it poisons");
+    assert_eq!(promoted.len(), 1, "and leaves the watch bucket");
+    assert!(new_blips.is_empty() && gone.is_empty());
+    assert!(blips.is_empty());
+}
+
+#[test]
+fn a_young_watched_blip_stays_watched_and_two_syspolicyd_poison_now() {
+    // Young (under the grace) and still live: keep watching, not poison.
+    let mut blips = vec![poison(7, "syspolicyd", "2026-12-04T00:00:00Z")];
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![poison(7, "syspolicyd", "2026-12-04T00:00:00Z")],
+        &mut blips,
+        "2026-12-04T00:00:30Z",
+    );
+    assert!(fresh.is_empty() && promoted.is_empty() && gone.is_empty() && new_blips.is_empty());
+    assert_eq!(blips.len(), 1);
+    // A second syspolicyd row while one is watched: x2 = real contention —
+    // both poison now, the young watched one included.
+    let (fresh, _new, promoted, gone) = split_poison_blips(
+        vec![
+            poison(7, "syspolicyd", "2026-12-04T00:00:00Z"),
+            poison(8, "syspolicyd", "2026-12-04T00:01:00Z"),
+        ],
+        &mut blips,
+        "2026-12-04T00:01:00Z",
+    );
+    assert_eq!(fresh.len(), 2, "x2 poisons everything");
+    assert_eq!(promoted.len(), 1, "the watched one promotes");
+    assert!(gone.is_empty());
+}
+
+#[test]
+fn a_blip_with_an_unusable_stamp_promotes_fail_safe() {
+    let mut blips = vec![poison(7, "syspolicyd", "not-a-stamp")];
+    let (fresh, _new, promoted, gone) = split_poison_blips(
+        vec![poison(7, "syspolicyd", "not-a-stamp")],
+        &mut blips,
+        "2026-12-04T00:00:10Z",
+    );
+    assert_eq!(
+        fresh.len(),
+        1,
+        "an unusable stamp can never hide in the bucket"
+    );
+    assert_eq!(promoted.len(), 1);
+    assert!(gone.is_empty());
+}
+
+#[test]
+fn a_foreign_cargo_never_hides_behind_the_blip_arm() {
+    let mut blips = Vec::new();
+    let (fresh, new_blips, _promoted, _gone) = split_poison_blips(
+        vec![
+            poison(7, "syspolicyd", "2026-12-04T00:00:00Z"),
+            poison(9, "cargo", "2026-12-04T00:00:00Z"),
+        ],
+        &mut blips,
+        "2026-12-04T00:00:10Z",
+    );
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].name, "cargo", "the non-blip poisons as before");
+    assert_eq!(new_blips.len(), 1, "the lone syspolicyd is still watched");
+}
+
+// ── sprint!326 T5: the poison decide-window policy ──
+
+#[test]
+fn poison_policy_names_foreign_decide_and_observe() {
+    let mut foreign = poison(9, "cargo", "2026-12-04T00:00:00Z");
+    foreign.source = Some("from 100.85.179.44".into());
+    let (policy, note) = poison_policy(&[foreign.clone()], true);
+    assert_eq!(policy, "foreign-poison");
+    assert!(note.contains("auto-cancel now"), "{note}");
+    // Local-only poison with a notify target: the decide window.
+    let (policy, note) = poison_policy(&[poison(9, "cargo", "x")], true);
+    assert_eq!(policy, "decide-window");
+    assert!(note.contains("rig keep"), "{note}");
+    // No notify target: observe — today's semantics.
+    let (policy, _note) = poison_policy(&[poison(9, "cargo", "x")], false);
+    assert_eq!(policy, "observe");
+    // MIXED fresh (one foreign, one local) is NOT verified foreign — the
+    // safe arm is the window, not the immediate cancel.
+    let (policy, _note) = poison_policy(&[foreign, poison(9, "cargo", "x")], true);
+    assert_eq!(policy, "decide-window");
+}
+
+#[test]
+fn the_decide_window_expires_only_for_a_notified_unkept_run() {
+    let now = "2026-12-04T00:11:00Z";
+    let first = "2026-12-04T00:01:00Z";
+    // 10 min after the first poison: expired.
+    assert!(poison_decide_window_expired(Some(first), false, Some("a@m3"), now).is_some());
+    // Kept: never expires.
+    assert!(poison_decide_window_expired(Some(first), true, Some("a@m3"), now).is_none());
+    // Nobody notified: the window is not armed at all.
+    assert!(poison_decide_window_expired(Some(first), false, None, now).is_none());
+    // Inside the window: not yet.
+    assert!(
+        poison_decide_window_expired(Some(first), false, Some("a@m3"), "2026-12-04T00:09:00Z")
+            .is_none()
+    );
+    // No first sight: nothing to expire.
+    assert!(poison_decide_window_expired(None, false, Some("a@m3"), now).is_none());
+}
+
+#[test]
+fn keep_job_answers_the_window_and_refuses_a_queued_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    // Nothing at all: refuses.
+    assert!(room.keep_job("01kpn000000000000000000000000001").is_err());
+    // Queued: refuses loudly — a queued job has no window to keep.
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let spec = job("01kpn000000000000000000000000001", Lane::Exclusive, 1.0);
+    write_json(
+        &room.jobs_dir("queue").join(format!("{}.json", spec.id)),
+        &spec,
+    )
+    .unwrap();
+    let error = room.keep_job(&spec.id).expect_err("queued must refuse");
+    assert!(format!("{error:#}").contains("no running job"), "{error:#}");
+    // Running: the keep file lands.
+    fs::create_dir_all(room.jobs_dir("running")).unwrap();
+    write_json(
+        &room.jobs_dir("running").join(format!("{}.json", spec.id)),
+        &spec,
+    )
+    .unwrap();
+    let answer = room.keep_job(&spec.id).unwrap();
+    assert!(answer.contains("will not auto-cancel"), "{answer}");
+    assert!(
+        room.jobs_dir("running")
+            .join(format!("{}.keep", spec.id))
+            .exists()
+    );
+    // The short-id form resolves like cancel does.
+    let answer = room.keep_job("0000000000000001").unwrap();
+    assert!(answer.contains("kept"), "{answer}");
+}
+
 #[test]
 fn resolve_job_id_accepts_full_ids_verbatim_and_refuses_unknown_short_ones() {
     let root = std::env::temp_dir().join(format!("am060_{}", std::process::id()));
@@ -1346,6 +1532,10 @@ fn an_orphaned_job_group_holds_the_reservation_until_it_exits() {
         exit_code: None,
         poisoned: Vec::new(),
         poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
         environment: None,
@@ -1401,6 +1591,10 @@ fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
         exit_code: None,
         poisoned: Vec::new(),
         poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
         environment: None,
@@ -1453,6 +1647,10 @@ fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
         exit_code: None,
         poisoned: Vec::new(),
         poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
         environment: None,
@@ -2453,6 +2651,10 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
             exit_code: None,
             poisoned: Vec::new(),
             poison_last_seen: None,
+            poison_first_at: None,
+            decide_kept: false,
+            poison_blips: Vec::new(),
+            poison_tolerated: Vec::new(),
             vm_exempt: Vec::new(),
             vm_shared: Vec::new(),
             environment: None,

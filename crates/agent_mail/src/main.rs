@@ -95,7 +95,9 @@ USAGE:
                                    jobs, max_queued share), ranks in the queue by how long its
                                    tenant has waited, shows on `rig status`, and may join a
                                    `--key` run its own tenant owns — never another tenant's.
-  agent-mail rig cancel <RIG> <ID> | rig log <RIG> <ID> [LINES]
+  agent-mail rig cancel <RIG> <ID> | rig keep <RIG> <ID> | rig log <RIG> <ID> [LINES]
+                                   keep answers a POISON mail's decide window: the runner
+                                   never auto-cancels the run (sprint!326 T5); cancel re-runs.
   agent-mail rig set <RIG> <ID> [--est 30m] [--urgent|--deurgent]
                                    re-tier a queued job in place: new order without a
                                    cancel — id, key, and notifies all survive. This is how
@@ -358,12 +360,13 @@ fn run(args: Vec<String>) -> Result<i32> {
                 room.execute_job(&args.next().context("exec needs a job id")?)?;
                 Ok(0)
             }
-            Some(command @ ("cancel" | "log")) => {
+            Some(command @ ("cancel" | "keep" | "log")) => {
                 let target = args.next().context("which rig?")?;
                 let id = args.next().context("which job id?")?;
                 let lines: usize = args.next().and_then(|n| n.parse().ok()).unwrap_or(40);
                 let action = match command {
                     "cancel" => agent_mail::jobs::JobAction::Cancel,
+                    "keep" => agent_mail::jobs::JobAction::Keep,
                     _ => agent_mail::jobs::JobAction::Log(lines),
                 };
                 println!("{}", room.job_on_rig(&target, &id, action)?);
@@ -425,6 +428,11 @@ fn run(args: Vec<String>) -> Result<i32> {
             }
             Some("cancel-local") => {
                 println!("{}", room.cancel_job(&args.next().context("job id")?)?);
+                println!("{END_MARKER}");
+                Ok(0)
+            }
+            Some("keep-local") => {
+                println!("{}", room.keep_job(&args.next().context("job id")?)?);
                 println!("{END_MARKER}");
                 Ok(0)
             }
@@ -897,17 +905,14 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         .filter(|cap| !rig.caps.iter().any(|own| own == cap))
         .collect();
     anyhow::ensure!(missing.is_empty(), "rig {rig_name} lacks {missing:?}");
-    // Issue 095: a mirrored job is only queued where EVERY repo it names
-    // resolves at its sha — one bounded probe for the whole list, so an
-    // unresolvable sibling refuses at submit, naming it, instead of failing
-    // on the rig after the key was claimed.
-    if let Some(mirror) = &mirror {
-        room.ensure_worktree_resolvable(
-            &rig_name,
-            worktree.as_deref().context("--mirror needs --worktree")?,
-            Some(mirror),
-        )
-        .context("not queued")?;
+    // Issue 095 probed mirrored lists; sprint!326 T1 extends the same
+    // fail-closed gate to EVERY --worktree job: every spec row the runner
+    // will materialize (primary first, then the --mirror siblings) must
+    // resolve on the target at submit — an unresolvable one refuses here,
+    // naming it, instead of failing on the rig after the key was claimed.
+    if let Some(worktree) = &worktree {
+        room.ensure_worktree_resolvable(&rig_name, worktree, mirror.as_deref())
+            .context("not queued")?;
     }
     let title = title.unwrap_or_else(|| argv.join(" ").chars().take(80).collect());
     ensure_urgent_title(urgent, &title)?;
