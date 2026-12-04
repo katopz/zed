@@ -25,6 +25,17 @@ pub const SESSION_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 pub const MAX_LAUNCHES_PER_TICK: usize = 2;
 pub const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const RELAUNCH_EST: Duration = Duration::from_secs(10 * 60);
+/// sprint!326 T13 / issue 098 T-c — the bounce-noise ceiling: a due
+/// self-addressed wake that is STILL unmapped or unresumable this long
+/// after its due time is dead-lettered once, instead of being re-delivered
+/// forever (the 30-unmapped-wake wave re-delivered bounce noise for hours).
+pub const WAKE_EXPIRE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Inbox-name prefix the Zed mail bridge derives for native threads
+/// (`native_thread_mail_name` in crates/agent). The bridge owns those
+/// inboxes' delivery — it resumes saved threads by name and parks
+/// unresolvable ones itself — so the relaunch pass neither relaunches nor
+/// raises no-record incidents for them; only the T-c ceiling applies.
+pub(crate) const ZED_INBOX_PREFIX: &str = "zed-";
 /// Overrides the `claude` binary the relaunch job runs.
 pub const CLAUDE_BIN_ENV: &str = "AGENT_MAIL_CLAUDE_BIN";
 /// Attempt rows outlive the session records they point at.
@@ -194,8 +205,18 @@ pub struct Launched {
 #[derive(Debug, Default, PartialEq)]
 pub struct RelaunchReport {
     pub launched: Vec<Launched>,
-    /// Mail ids whose session still has a live claimer.
+    /// Mail ids whose session still has a live claimer — or, since issue
+    /// 098 T-b, whose INBOX shows a fresh live-registry entry or a live
+    /// waiter lock (the sweep that replaced the no-record refusal for
+    /// idle-but-alive lanes).
     pub skipped_live: Vec<String>,
+    /// Mail ids left to the Zed mail bridge (issue 098 T-b): a `zed-`-named
+    /// inbox the bridge resolves itself (resume a saved thread, park an
+    /// unresolvable one). Never an incident on the relaunch side.
+    pub skipped_zed: Vec<String>,
+    /// Mail ids dead-lettered by the T-c ceiling: unmapped or unresumable
+    /// past [`WAKE_EXPIRE`], moved to the inbox's `dead/` once.
+    pub expired: Vec<String>,
     /// Mail ids held back by the session cooldown or the per-tick cap.
     pub deferred: Vec<String>,
     pub incidents: Vec<RelaunchIncident>,
@@ -336,6 +357,47 @@ pub fn pass(
     };
     let mut launches = 0;
     let mut cap_reported = false;
+    // sprint!326 T13 / issue 098 T-c: past this age a still-unroutable
+    // self-wake is dead-lettered once instead of bouncing forever.
+    let expire = |report: &mut RelaunchReport,
+                  state: &mut RelaunchState,
+                  envelope: &Envelope,
+                  inbox: &str,
+                  why: &str| {
+        match mailroom.dead_letter(inbox, &envelope.id) {
+            Ok(()) => {
+                state.attempts.insert(
+                    envelope.id.clone(),
+                    Attempt {
+                        // No session ever claimed this wake; the inbox is the
+                        // forensic pointer.
+                        session_id: inbox.to_string(),
+                        at: stamp.clone(),
+                        outcome: format!("expired ({why})"),
+                    },
+                );
+                report.expired.push(envelope.id.clone());
+                incident(
+                    report,
+                    format!("relaunch:expired:{}", envelope.id),
+                    format!(
+                        "wake {} in {inbox} expired: still {why} more than {:.0} h past due — \
+                         moved to {inbox}/dead/ (issue 098 T-c bounce-noise ceiling)",
+                        envelope.id,
+                        WAKE_EXPIRE.as_secs_f64() / 3600.0
+                    ),
+                );
+            }
+            Err(error) => incident(
+                report,
+                format!("relaunch:expire-failed:{}", envelope.id),
+                format!(
+                    "wake {} in {inbox} earned expiry ({why}) but dead-lettering failed: {error:#}",
+                    envelope.id
+                ),
+            ),
+        }
+    };
     for inbox in mailroom.pending_names() {
         if inbox == ANY_NAME || inbox == ALL_NAME || crate::boss::is_system_inbox(&inbox) {
             continue;
@@ -347,17 +409,63 @@ pub fn pass(
             if state.attempts.contains_key(&envelope.id) {
                 continue;
             }
+            let past_expire =
+                chrono::Duration::from_std(WAKE_EXPIRE).is_ok_and(|expire| now - due >= expire);
+            // Issue 098 T-b: a `zed-`-named inbox is the mail bridge's to
+            // resolve (it resumes the saved thread by name, or parks it); a
+            // refusal here would bounce the wake the bridge may still
+            // deliver. Skip it — silently while young, dead-lettered at the
+            // T-c ceiling (the bridge's own park is not a delivery).
+            if inbox.starts_with(ZED_INBOX_PREFIX) {
+                if past_expire {
+                    expire(
+                        &mut report,
+                        &mut state,
+                        &envelope,
+                        &inbox,
+                        "unresolved by the mail bridge",
+                    );
+                } else {
+                    report.skipped_zed.push(envelope.id.clone());
+                }
+                continue;
+            }
             let Some(record) = context.store.find_by_inbox(&inbox) else {
-                incident(
-                    &mut report,
-                    format!("relaunch:no-record:{}", envelope.id),
-                    format!(
-                        "self-addressed wake {} in {inbox} fired at {} but no session record \
-                         names the inbox — its session cannot be judged dead or resumed",
-                        envelope.id,
-                        due.to_rfc3339()
-                    ),
-                );
+                // Issue 098 T-b: "no record" no longer reads as unjudgeable.
+                // Sweep the live evidence first — a fresh liveness entry (a
+                // live Zed session owns the inbox) or a live waiter lock (an
+                // external Claude session is mid-wait and will claim the
+                // wake itself) both mean ALIVE; the wake stays for its owner.
+                let live_here = mailroom
+                    .live_agents()
+                    .iter()
+                    .any(|agent| agent.name == inbox);
+                let live_waiter = !live_here && context.probe.live_waiter(&inbox, now);
+                if live_here || live_waiter {
+                    report.skipped_live.push(envelope.id.clone());
+                    continue;
+                }
+                // The T-c ceiling: unmapped this long = dead-letter once.
+                if past_expire {
+                    expire(
+                        &mut report,
+                        &mut state,
+                        &envelope,
+                        &inbox,
+                        "with no session record naming its inbox",
+                    );
+                } else {
+                    incident(
+                        &mut report,
+                        format!("relaunch:no-record:{}", envelope.id),
+                        format!(
+                            "self-addressed wake {} in {inbox} fired at {} but no session record \
+                             names the inbox — its session cannot be judged dead or resumed",
+                            envelope.id,
+                            due.to_rfc3339()
+                        ),
+                    );
+                }
                 continue;
             };
             if context.probe.live_claimer(&record, now).is_some() {
@@ -365,26 +473,49 @@ pub fn pass(
                 continue;
             }
             if !is_relaunchable(&record) {
-                incident(
-                    &mut report,
-                    format!("relaunch:not-claude:{}", envelope.id),
-                    format!(
-                        "wake {} in {inbox}: session {} is dead but its record has no Claude \
-                         entrypoint, so `claude --resume` cannot pick it up",
-                        envelope.id, record.session_id
-                    ),
-                );
+                // The T-c ceiling applies here too: a record with no Claude
+                // entrypoint can never resume, so past the ceiling the wake
+                // stops bouncing.
+                if past_expire {
+                    expire(
+                        &mut report,
+                        &mut state,
+                        &envelope,
+                        &inbox,
+                        "with a record that has no Claude entrypoint",
+                    );
+                } else {
+                    incident(
+                        &mut report,
+                        format!("relaunch:not-claude:{}", envelope.id),
+                        format!(
+                            "wake {} in {inbox}: session {} is dead but its record has no Claude \
+                             entrypoint, so `claude --resume` cannot pick it up",
+                            envelope.id, record.session_id
+                        ),
+                    );
+                }
                 continue;
             }
             if !Path::new(&record.cwd).is_dir() {
-                incident(
-                    &mut report,
-                    format!("relaunch:no-cwd:{}", envelope.id),
-                    format!(
-                        "wake {} in {inbox}: session {} is dead but its recorded cwd {} is gone",
-                        envelope.id, record.session_id, record.cwd
-                    ),
-                );
+                if past_expire {
+                    expire(
+                        &mut report,
+                        &mut state,
+                        &envelope,
+                        &inbox,
+                        "with its recorded cwd gone",
+                    );
+                } else {
+                    incident(
+                        &mut report,
+                        format!("relaunch:no-cwd:{}", envelope.id),
+                        format!(
+                            "wake {} in {inbox}: session {} is dead but its recorded cwd {} is gone",
+                            envelope.id, record.session_id, record.cwd
+                        ),
+                    );
+                }
                 continue;
             }
             if state.session_last_launch.contains_key(&record.session_id) {
@@ -599,8 +730,8 @@ mod tests {
     #[test]
     fn launches_the_exact_rig_run_job_for_a_dead_session() {
         let fixture = Fixture::new();
-        fixture.record_session("sid-dead", "zed-dead", DEAD_PID, Some("cli"));
-        let wake = fixture.wake("zed-dead", 5, MailMode::Queued);
+        fixture.record_session("sid-dead", "mbx-dead", DEAD_PID, Some("cli"));
+        let wake = fixture.wake("mbx-dead", 5, MailMode::Queued);
         let launcher = CapturingLauncher::new(false);
         let now = chrono::Utc::now();
         let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
@@ -613,7 +744,7 @@ mod tests {
         assert_eq!(spec.lane, Lane::Shared);
         assert!(!spec.movable, "the transcript lives on this rig");
         assert_eq!(spec.cwd.as_deref(), Some(fixture.cwd.to_str().unwrap()));
-        assert_eq!(spec.notify.as_deref(), Some("zed-dead@m3"));
+        assert_eq!(spec.notify.as_deref(), Some("mbx-dead@m3"));
         assert_eq!(spec.notify_mode, MailMode::Fyi);
         assert_eq!(
             spec.argv[..4],
@@ -630,7 +761,7 @@ mod tests {
         assert_eq!(report.launched[0].mail_id, wake.id);
         assert!(report.incidents.is_empty());
         assert_eq!(
-            fixture.room.peek(&["zed-dead".to_string()]).len(),
+            fixture.room.peek(&["mbx-dead".to_string()]).len(),
             1,
             "never claimed"
         );
@@ -642,10 +773,10 @@ mod tests {
         let launcher = CapturingLauncher::new(false);
         // Each live-claimer arm on its own: recorded pid, a ~/.claude/sessions
         // entry, a live waiter lock.
-        fixture.record_session("sid-pid", "zed-pid", LIVE_PID, Some("cli"));
-        fixture.wake("zed-pid", 10, MailMode::Queued);
-        fixture.record_session("sid-file", "zed-file", DEAD_PID, Some("cli"));
-        fixture.wake("zed-file", 10, MailMode::Queued);
+        fixture.record_session("sid-pid", "mbx-pid", LIVE_PID, Some("cli"));
+        fixture.wake("mbx-pid", 10, MailMode::Queued);
+        fixture.record_session("sid-file", "mbx-file", DEAD_PID, Some("cli"));
+        fixture.wake("mbx-file", 10, MailMode::Queued);
         let sessions = fixture.dir.path().join("claude").join("sessions");
         fs::create_dir_all(&sessions).unwrap();
         fs::write(
@@ -653,11 +784,11 @@ mod tests {
             r#"{"pid":5,"sessionId":"sid-file"}"#,
         )
         .unwrap();
-        fixture.record_session("sid-lock", "zed-lock", DEAD_PID, Some("cli"));
-        fixture.wake("zed-lock", 10, MailMode::Queued);
+        fixture.record_session("sid-lock", "mbx-lock", DEAD_PID, Some("cli"));
+        fixture.wake("mbx-lock", 10, MailMode::Queued);
         let waiters = fixture.room.home().join("waiters");
         fs::create_dir_all(&waiters).unwrap();
-        fs::write(waiters.join("zed-lock.lock"), format!("token {LIVE_PID}")).unwrap();
+        fs::write(waiters.join("mbx-lock.lock"), format!("token {LIVE_PID}")).unwrap();
 
         let report = pass(
             &fixture.room,
@@ -673,10 +804,10 @@ mod tests {
     #[test]
     fn grace_fyi_and_peer_mail_are_skipped() {
         let fixture = Fixture::new();
-        fixture.record_session("sid-dead", "zed-dead", DEAD_PID, Some("cli"));
-        fixture.wake("zed-dead", 1, MailMode::Queued);
-        fixture.wake("zed-dead", 10, MailMode::Fyi);
-        let to = Address::parse("zed-dead@m3").unwrap();
+        fixture.record_session("sid-dead", "mbx-dead", DEAD_PID, Some("cli"));
+        fixture.wake("mbx-dead", 1, MailMode::Queued);
+        fixture.wake("mbx-dead", 10, MailMode::Fyi);
+        let to = Address::parse("mbx-dead@m3").unwrap();
         let mut peer = fixture
             .room
             .compose(&to, "peer@m3", "a reply".into(), None)
@@ -702,14 +833,14 @@ mod tests {
     fn one_attempt_per_mail_cooldown_per_session_and_cap_per_tick() {
         let fixture = Fixture::new();
         let launcher = CapturingLauncher::new(false);
-        fixture.record_session("sid-a", "zed-a", DEAD_PID, Some("cli"));
-        let first = fixture.wake("zed-a", 10, MailMode::Queued);
+        fixture.record_session("sid-a", "mbx-a", DEAD_PID, Some("cli"));
+        let first = fixture.wake("mbx-a", 10, MailMode::Queued);
         let now = chrono::Utc::now();
         pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
         pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
         assert_eq!(launcher.specs.borrow().len(), 1, "one attempt per mail id");
 
-        let second = fixture.wake("zed-a", 5, MailMode::Queued);
+        let second = fixture.wake("mbx-a", 5, MailMode::Queued);
         let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
         assert_eq!(
             launcher.specs.borrow().len(),
@@ -723,7 +854,7 @@ mod tests {
         assert_eq!(report.launched[0].mail_id, second.id);
         assert_ne!(first.id, second.id);
 
-        for (session, name) in [("sid-b", "zed-b"), ("sid-c", "zed-c"), ("sid-d", "zed-d")] {
+        for (session, name) in [("sid-b", "mbx-b"), ("sid-c", "mbx-c"), ("sid-d", "mbx-d")] {
             fixture.record_session(session, name, DEAD_PID, Some("cli"));
             fixture.wake(name, 10, MailMode::Queued);
         }
@@ -747,11 +878,11 @@ mod tests {
     fn missing_record_failed_launch_and_ineligible_sessions_raise_boss_incidents() {
         let fixture = Fixture::new();
         let failing = CapturingLauncher::new(true);
-        fixture.wake("zed-ghost", 10, MailMode::Queued);
-        fixture.record_session("sid-fail", "zed-fail", DEAD_PID, Some("cli"));
-        fixture.wake("zed-fail", 10, MailMode::Queued);
-        fixture.record_session("sid-other", "zed-other", DEAD_PID, None);
-        fixture.wake("zed-other", 10, MailMode::Queued);
+        fixture.wake("mbx-ghost", 10, MailMode::Queued);
+        fixture.record_session("sid-fail", "mbx-fail", DEAD_PID, Some("cli"));
+        fixture.wake("mbx-fail", 10, MailMode::Queued);
+        fixture.record_session("sid-other", "mbx-other", DEAD_PID, None);
+        fixture.wake("mbx-other", 10, MailMode::Queued);
         let now = chrono::Utc::now();
         let report = pass(&fixture.room, &fixture.context(&failing), now).unwrap();
         let mut fingerprints: Vec<&str> = report
@@ -778,5 +909,128 @@ mod tests {
             "no-record and not-claude still stand"
         );
         assert_eq!(fixture.boss_mail().len(), 3);
+    }
+
+    // ── sprint!326 T13 / issue 098: the wake→session registry survives restarts ──
+
+    #[test]
+    fn an_unmapped_inbox_with_a_live_entry_or_waiter_skips_instead_of_refusing() {
+        // Issue 098 T-b: the 30-wake wave hit IDLE-but-alive lanes — the
+        // relaunch pass refused them "cannot judge dead or resumed" because
+        // no session record named the inbox. The live sweep judges them: a
+        // fresh liveness entry (a live Zed session owns the inbox) or a live
+        // waiter lock (an external Claude session is mid-wait) means the
+        // wake stays for its owner — skipped, no incident, no boss mail.
+        let fixture = Fixture::new();
+        let launcher = CapturingLauncher::new(false);
+        // Non-zed names on purpose: the `zed-` prefix belongs to the mail
+        // bridge (its own arm), and this test pins the live sweep.
+        fixture.wake("live-inbox", 10, MailMode::Queued);
+        fixture.wake("wait-inbox", 10, MailMode::Queued);
+        let waiters = fixture.room.home().join("waiters");
+        fs::create_dir_all(&waiters).unwrap();
+        fs::write(waiters.join("wait-inbox.lock"), format!("token {LIVE_PID}")).unwrap();
+        // A fresh liveness entry for the first inbox (the poller's shape).
+        fixture
+            .room
+            .write_live_entry("live-inbox", "idle", "native");
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert!(launcher.specs.borrow().is_empty(), "{report:?}");
+        assert_eq!(report.skipped_live.len(), 2, "{report:?}");
+        assert!(
+            report.incidents.is_empty(),
+            "no refusal incidents: {report:?}"
+        );
+        assert_eq!(fixture.boss_mail().len(), 0);
+        // Both wakes stay in their inboxes for their owners.
+        assert_eq!(
+            fixture
+                .room
+                .peek(&["live-inbox".to_string(), "wait-inbox".to_string()])
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_young_zed_named_wake_is_left_to_the_bridge_without_an_incident() {
+        // Issue 098 T-b: `zed-<id>` inboxes are the mail bridge's to resolve
+        // (it resumes the saved thread by name). The relaunch pass neither
+        // relaunches nor raises no-record incidents for them while young.
+        let fixture = Fixture::new();
+        let launcher = CapturingLauncher::new(false);
+        let wake = fixture.wake("zed-ab12cd34", 10, MailMode::Queued);
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert!(launcher.specs.borrow().is_empty());
+        assert_eq!(report.skipped_zed, vec![wake.id]);
+        assert!(report.incidents.is_empty(), "{report:?}");
+        assert_eq!(fixture.boss_mail().len(), 0);
+    }
+
+    #[test]
+    fn an_unmapped_wake_past_the_ceiling_is_dead_lettered_once() {
+        // Issue 098 T-c: the bounce-noise ceiling. Unmapped (no record, no
+        // live entry, no waiter) past WAKE_EXPIRE: moved to `dead/` once —
+        // out of every scan — with one incident, never re-delivered.
+        let fixture = Fixture::new();
+        let launcher = CapturingLauncher::new(false);
+        let ancient = fixture.wake("mbx-ancient", 25 * 60, MailMode::Queued);
+        fixture.wake("mbx-young", 10, MailMode::Queued);
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert_eq!(report.expired, vec![ancient.id], "{report:?}");
+        // The dead-lettered wake left `new/` for good; the young one stays.
+        assert!(
+            fixture
+                .room
+                .home()
+                .join("inbox")
+                .join("mbx-ancient")
+                .join("dead")
+                .is_dir()
+        );
+        assert_eq!(fixture.room.peek(&["mbx-ancient".to_string()]).len(), 0);
+        assert_eq!(fixture.room.peek(&["mbx-young".to_string()]).len(), 1);
+        // One attempt row: the expiry is once-per-mail, and a second pass
+        // neither re-expires (nothing left to see) nor re-mails (fingerprint).
+        // The young wake still raises its no-record incident (pre-ceiling
+        // behavior), so the boss saw two mails: expired + no-record.
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert!(report.expired.is_empty());
+        assert_eq!(
+            fixture.boss_mail().len(),
+            2,
+            "expired mails once; the young no-record mails once"
+        );
+    }
+
+    #[test]
+    fn an_unresumable_record_past_the_ceiling_is_dead_lettered_too() {
+        // not-claude (no entrypoint) is a permanent refusal — past the
+        // ceiling it expires exactly like an unmapped inbox.
+        let fixture = Fixture::new();
+        let launcher = CapturingLauncher::new(false);
+        fixture.record_session("sid-ancient", "mbx-entryless", DEAD_PID, None);
+        fixture.wake("mbx-entryless", 25 * 60, MailMode::Queued);
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert_eq!(report.expired.len(), 1, "{report:?}");
+        assert!(
+            report
+                .incidents
+                .iter()
+                .any(|incident| incident.fingerprint.starts_with("relaunch:expired:"))
+        );
+        assert!(
+            fixture
+                .room
+                .home()
+                .join("inbox")
+                .join("mbx-entryless")
+                .join("dead")
+                .is_dir()
+        );
     }
 }

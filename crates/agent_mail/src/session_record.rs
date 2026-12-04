@@ -267,6 +267,17 @@ impl ClaimerProbe<'_> {
         self.live_claimer(record, now).is_none()
     }
 
+    /// sprint!326 T13 / issue 098 T-b: whether a LIVE waiter lock names
+    /// `inbox` — the sweep arm the relaunch pass consults before judging an
+    /// inbox with no session record unjudgeable. An external Claude session
+    /// mid-wait holds exactly such a lock and will claim the wake itself.
+    pub fn live_waiter(&self, inbox: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+        if validate_name(inbox).is_err() {
+            return false;
+        }
+        self.waiter_lock_live(&self.waiters_dir.join(format!("{inbox}.lock")), now)
+    }
+
     fn claude_session_file(&self, session_id: &str) -> Option<PathBuf> {
         #[derive(Deserialize)]
         struct SessionId {

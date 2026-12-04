@@ -943,6 +943,27 @@ impl Mailroom {
         read_envelopes_lenient(&self.pending_files(names))
     }
 
+    /// sprint!326 T13 / issue 098 T-c: moves `new/<id>.json` to `dead/<id>.json`
+    /// in the same inbox — the bounce-noise ceiling. The dead-session relaunch
+    /// pass expires a self-addressed wake that outlived every routing hop
+    /// (unmapped inbox or an unresumable record, past the wake-expiry age);
+    /// `dead/` sits outside every scan (pending, scheduled, discover), so an
+    /// expired wake stops bouncing while staying on disk for forensics. A
+    /// row that already vanished reads as done: expiry is idempotent.
+    pub(crate) fn dead_letter(&self, inbox: &str, mail_id: &str) -> Result<()> {
+        validate_name(inbox)?;
+        validate_name(mail_id)?;
+        let inbox_dir = self.inbox(inbox);
+        let source = inbox_dir.join("new").join(format!("{mail_id}.json"));
+        let dead = inbox_dir.join("dead");
+        fs::create_dir_all(&dead).with_context(|| format!("creating {}", dead.display()))?;
+        match fs::rename(&source, dead.join(format!("{mail_id}.json"))) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context(format!("dead-lettering {mail_id} in {inbox}")),
+        }
+    }
+
     /// Moves each message `new/` → `cur/`; the rename is the lock, so concurrent
     /// claimers (two hooks, a hook and `recv`) never both receive one message.
     /// Per-row tolerance (issue 094 row A): a row that fails to parse after its
@@ -2040,7 +2061,12 @@ mod tests {
     /// Drops an unparseable envelope file into `inbox/<name>/new/` and returns
     /// its path (the name is not a valid envelope, every reader skips it).
     fn plant_corrupt(room: &Mailroom, name: &str, file_name: &str) -> PathBuf {
-        let path = room.home().join("inbox").join(name).join("new").join(file_name);
+        let path = room
+            .home()
+            .join("inbox")
+            .join(name)
+            .join("new")
+            .join(file_name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "not json at all").unwrap();
         path
@@ -2061,7 +2087,10 @@ mod tests {
         // (an Err aborted the batch after earlier renames had already landed).
         let claimed = room.claim(&names).unwrap();
         assert_eq!(claimed, vec![good]);
-        assert!(corrupt.exists(), "the corrupt row must stay visible in new/");
+        assert!(
+            corrupt.exists(),
+            "the corrupt row must stay visible in new/"
+        );
         // Re-claim after the rename-back: still nothing eaten, still nothing lost.
         assert!(room.claim(&names).unwrap().is_empty());
         assert!(corrupt.exists());
@@ -2112,13 +2141,20 @@ mod tests {
         }
         // An inbox with only due/unclaimed mail is NOT scheduled; the
         // broadcast inbox never appears even if someone parks a row there.
-        room.send(&room.compose(&Address::parse("plain").unwrap(), "me", "now".into(), None).unwrap())
-            .unwrap();
+        room.send(
+            &room
+                .compose(&Address::parse("plain").unwrap(), "me", "now".into(), None)
+                .unwrap(),
+        )
+        .unwrap();
         let broadcast_later = room.home().join("inbox").join(ALL_NAME).join("later");
         fs::create_dir_all(&broadcast_later).unwrap();
         fs::write(broadcast_later.join("9_junk.json"), "{}").unwrap();
 
-        assert_eq!(room.scheduled_inboxes(), vec!["alpha".to_string(), "zulu".to_string()]);
+        assert_eq!(
+            room.scheduled_inboxes(),
+            vec!["alpha".to_string(), "zulu".to_string()]
+        );
     }
 
     #[test]

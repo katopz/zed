@@ -221,16 +221,41 @@ wake_count=$(( n_threads < MAX_MAIL_THREADS ? n_threads : MAX_MAIL_THREADS ))
 echo "wake plan: the $wake_count most recent thread(s) (cap $MAX_MAIL_THREADS), priority: $PRIORITY; the rest stay saved"
 
 # ---------- snapshot (written BEFORE anything is killed; the recovery artifact) ----------
-python3 - "$SNAP" "$APP_DIR" "$app_stamp" "$pid" "$inode" "$roster" <<'PYEOF'
-import datetime, json, sys
-path, app_dir, stamp, pid, inode, roster = sys.argv[1:7]
+# The snapshot also carries the inbox→session mapping from the mailroom's
+# session store (issue 098 T-a): the durable mapping lives on disk in
+# `~/.agent-mail/sessions/*.json` (Claude-hook sightings) and the thread
+# database (Zed `zed-<id>` names), both of which survive the restart — the
+# snapshot's `sessions` block is the forensic join of the roster to session
+# records, so a post-restart audit can tell which inbox belonged to which
+# session without grepping history.
+python3 - "$SNAP" "$APP_DIR" "$app_stamp" "$pid" "$inode" "$roster" "$MAIL_HOME" <<'PYEOF'
+import datetime, glob, json, os, sys
+path, app_dir, stamp, pid, inode, roster, home = sys.argv[1:8]
+threads = json.loads(roster)
+# Inbox name → its session record (the same find-by-inbox rule the runner
+# uses: a record whose names list — or id — carries the inbox, newest first).
+records = {}
+for f in glob.glob(os.path.join(home, "sessions", "*.json")):
+    try:
+        d = json.load(open(f))
+    except Exception:
+        continue
+    names = [d.get("session_id", "")] + list(d.get("names", []) or [])
+    row = {"session_id": d.get("session_id", ""), "cwd": d.get("cwd", ""),
+           "entrypoint": d.get("entrypoint"), "updated_at": d.get("updated_at", "")}
+    for name in names:
+        if name:
+            prior = records.get(name)
+            if prior is None or row["updated_at"] >= prior["updated_at"]:
+                records[name] = row
 snap = {
     "app": app_dir,
     "app_stamp": stamp,
     "pid": pid or None,
     "inode": inode or None,
     "taken_at": datetime.datetime.utcnow().isoformat() + "Z",
-    "threads": json.loads(roster),
+    "threads": threads,
+    "sessions": {r["name"]: records[r["name"]] for r in threads if r["name"] in records},
 }
 with open(path, "w") as f:
     json.dump(snap, f, indent=1)
