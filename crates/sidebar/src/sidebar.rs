@@ -6287,11 +6287,10 @@ impl Sidebar {
     ) {
         // Chain membership is metadata-only, so units are built before
         // ordering and each chain sorts as one row represented by its head
-        // (the newest thread, which is what the list renders). A chain's tier
-        // comes from the head's pinned flag plus the chain's aggregate status,
-        // never from a hidden member's pinned flag: a pinned root hidden under
-        // a fresh continuation must not drag the chain into the pinned tier,
-        // or running threads would sort below stopped-looking rows.
+        // (its top-ranked member, which is what the list renders). A chain's
+        // tier comes from the head's pinned flag plus the chain's aggregate
+        // status. Members rank pinned first, so a pinned member is the head
+        // and the chain's pinned tier is visible on the row itself.
         enum SortItem {
             Terminal(TerminalEntry),
             Chain(continuation_chains::ChainUnit),

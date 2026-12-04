@@ -7215,12 +7215,11 @@ async fn test_folded_chain_does_not_show_a_hidden_threads_old_error(
 }
 
 #[gpui::test]
-async fn test_running_thread_sorts_above_continuation_of_pinned_root(cx: &mut TestAppContext) {
-    // A pinned thread that was continued (auto_prompt summary handoff)
-    // becomes a hidden child of a chain headed by a fresh unpinned thread.
-    // The hidden pinned child must not drag the chain into the pinned tier:
-    // the visible chain head is unpinned and idle, so the running thread
-    // has to sort above it.
+async fn test_pinned_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
+    // A pinned thread that was continued (auto_prompt summary handoff) stays
+    // the chain's head: members rank pinned → running → scheduled → inactive,
+    // so the folded row shows the pinned thread and the chain sorts in the
+    // pinned tier, above the running thread.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -7299,19 +7298,18 @@ async fn test_running_thread_sorts_above_continuation_of_pinned_root(cx: &mut Te
     let entries = visible_entries_as_strings(&sidebar, cx);
     assert_eq!(entries[0], "v [my-project]");
     assert!(
-        entries[1].contains("(running)"),
-        "the running thread should come first: no pinned row is visible \
-         because the pinned root is folded under its continuation, got {:?}",
+        entries[1].contains("Pinned Root"),
+        "the chain is headed by its pinned member and sorts in the pinned \
+         tier, got {:?}",
         entries
     );
-    assert_eq!(
-        entries[2], "  Continuation Head",
-        "the chain (headed by its fresh unpinned thread) must sort below \
-         the running thread even though its hidden root is pinned, got {:?}",
+    assert!(
+        entries[2].contains("(running)"),
+        "the running thread sorts below the pinned chain, got {:?}",
         entries
     );
-    // The chain stays intact: the head carries the fold, the pinned root
-    // hides under it.
+    // The chain stays intact: the pinned root carries the fold, the idle
+    // continuation hides under it.
     let (roles, visible_titles) = sidebar.read_with(cx, |sidebar, _| {
         (
             sidebar.contents.continuation_rows.clone(),
@@ -7328,15 +7326,100 @@ async fn test_running_thread_sorts_above_continuation_of_pinned_root(cx: &mut Te
     });
     assert_eq!(
         visible_titles,
-        vec!["Hello".to_string(), "Continuation Head".to_string()],
-        "the pinned root should be folded under its continuation head"
+        vec!["Pinned Root".to_string(), "Hello".to_string()],
+        "the idle continuation should be folded under the pinned root"
     );
     assert!(
         matches!(
-            roles.get(&cont_thread_id),
+            roles.get(&root_thread_id),
             Some(continuation_chains::ContinuationRow::Head { .. })
         ),
-        "the continuation should head the chain"
+        "the pinned root should head the chain"
+    );
+    assert_eq!(
+        roles.get(&cont_thread_id),
+        Some(&continuation_chains::ContinuationRow::Child)
+    );
+}
+
+#[gpui::test]
+async fn test_running_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
+    // The reported bug: a folded chain was headed by its newest (idle) thread
+    // wearing a hidden member's running icon. The running member must head
+    // the chain, with the idle continuation folded under it.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let running_session = active_session_id(&panel, cx);
+    save_thread_metadata(
+        running_session.clone(),
+        Some("Running Older".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.update(|_, cx| {
+        connection.send_update(
+            running_session.clone(),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "working...".into(),
+            )),
+            cx,
+        );
+    });
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("idle-continuation")),
+        Some("Idle Newer".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 2, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    let thread_id_of = |session: &acp::SessionId, cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry_by_session(session)
+                .expect("saved thread")
+                .thread_id
+        })
+    };
+    let idle_session = acp::SessionId::new(Arc::from("idle-continuation"));
+    let idle_thread_id = thread_id_of(&idle_session, cx);
+    let running_thread_id = thread_id_of(&running_session, cx);
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(idle_thread_id, running_session.clone(), cx)
+        });
+    });
+    cx.run_until_parked();
+
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries[1].contains("(running)"),
+        "the running member heads the folded chain, got {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|row| row.contains("Idle Newer")),
+        "the idle continuation folds under the running head, got {entries:?}"
+    );
+    let roles = sidebar.read_with(cx, |sidebar, _| sidebar.contents.continuation_rows.clone());
+    assert!(matches!(
+        roles.get(&running_thread_id),
+        Some(continuation_chains::ContinuationRow::Head { .. })
+    ));
+    assert_eq!(
+        roles.get(&idle_thread_id),
+        Some(&continuation_chains::ContinuationRow::Child)
     );
 }
 
@@ -17591,6 +17674,28 @@ fn thread_id_of_sync(sidebar: &Sidebar, session: &str) -> ThreadId {
             _ => None,
         })
         .expect("thread row")
+}
+
+#[test]
+fn test_chain_members_rank_pinned_running_scheduled_inactive() {
+    use continuation_chains::member_tier;
+    let ranked = [
+        member_tier(true, false, AgentThreadStatus::Completed),
+        member_tier(false, true, AgentThreadStatus::Completed),
+        member_tier(false, false, AgentThreadStatus::Running),
+        member_tier(false, false, AgentThreadStatus::Waiting),
+        member_tier(false, false, AgentThreadStatus::Completed),
+    ];
+    assert!(ranked.is_sorted() && ranked.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        member_tier(false, false, AgentThreadStatus::WaitingForConfirmation),
+        member_tier(false, false, AgentThreadStatus::Running)
+    );
+    assert_eq!(
+        member_tier(false, false, AgentThreadStatus::Error),
+        member_tier(false, false, AgentThreadStatus::Completed),
+        "an error is how a turn ended, not work in flight"
+    );
 }
 
 #[test]

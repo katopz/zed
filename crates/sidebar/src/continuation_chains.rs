@@ -1,25 +1,26 @@
 //! Fork-owned: threads linked by `continued_from_session_id` (auto_prompt
-//! summary handoffs) render as one collapsible group headed by the newest
-//! thread, instead of flat rows with `from`/`to` chips.
+//! summary handoffs) render as one collapsible group headed by its top-ranked
+//! member ([`member_tier`], then recency), instead of flat rows with
+//! `from`/`to` chips.
 
 use super::*;
 
 /// How a thread row takes part in a continuation chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ContinuationRow {
-    /// The newest thread of a chain; the older threads fold under it.
+    /// The top-ranked thread of a chain; the other members fold under it.
     Head {
         /// Identifies the chain across rebuilds so the fold state survives.
         /// This is the thread the parent walk terminates at (the one no
         /// continuation links from), not a position anchor: the chain sorts
-        /// by its head's keys so the row moves as the chain's newest thread
-        /// does.
+        /// by its head's keys so the row moves as the chain's top-ranked
+        /// thread does.
         root: ThreadId,
-        /// The older threads, newest first.
+        /// The other members, in [`member_tier`]-then-recency order.
         earlier: Vec<ThreadId>,
         expanded: bool,
     },
-    /// An older thread shown indented under its head.
+    /// A non-head member shown indented under its head.
     Child,
 }
 
@@ -57,11 +58,36 @@ pub(crate) fn chain_status(
         })
 }
 
-/// One continuation chain as a single sortable unit, represented by the
-/// newest thread (the head the list renders).
+/// Ordering tier of a chain member, lower first: drafts (as in the list
+/// sort), pinned, running or awaiting the user, parked on a scheduled wake
+/// or mail, then inactive. The head is the first member, so a folded chain
+/// is headed by the thread whose state its row shows — not by the newest
+/// thread wearing a hidden member's running icon.
+pub(crate) fn member_tier(is_draft: bool, pinned: bool, status: AgentThreadStatus) -> u8 {
+    if is_draft {
+        return 0;
+    }
+    if pinned {
+        return 1;
+    }
+    match status {
+        AgentThreadStatus::WaitingForConfirmation
+        | AgentThreadStatus::Running
+        | AgentThreadStatus::Unconfirmed => 2,
+        AgentThreadStatus::Waiting => 3,
+        AgentThreadStatus::Completed | AgentThreadStatus::Error => 4,
+    }
+}
+
+fn thread_member_tier(thread: &ThreadEntry) -> u8 {
+    member_tier(thread.draft.is_some(), thread.metadata.pinned, thread.status)
+}
+
+/// One continuation chain as a single sortable unit, represented by its
+/// top-ranked member (the head the list renders).
 pub(crate) struct ChainUnit {
     pub head: Arc<ThreadEntry>,
-    /// The older threads, newest first.
+    /// The other members, in [`member_tier`]-then-recency order.
     pub children: Vec<Arc<ThreadEntry>>,
     /// The thread the parent walk terminates at; identifies the chain.
     pub root_id: ThreadId,
@@ -120,8 +146,12 @@ pub(crate) fn compute_chain_units(threads: Vec<Arc<ThreadEntry>>) -> Vec<ChainUn
             .map(|member| threads[member].clone())
             .collect();
         threads.sort_by(|left, right| {
-            Sidebar::thread_display_time(&right.metadata)
-                .cmp(&Sidebar::thread_display_time(&left.metadata))
+            thread_member_tier(left)
+                .cmp(&thread_member_tier(right))
+                .then_with(|| {
+                    Sidebar::thread_display_time(&right.metadata)
+                        .cmp(&Sidebar::thread_display_time(&left.metadata))
+                })
         });
         let mut threads = threads.into_iter();
         let Some(head) = threads.next() else {
@@ -138,8 +168,8 @@ pub(crate) fn compute_chain_units(threads: Vec<Arc<ThreadEntry>>) -> Vec<ChainUn
 
 /// Emits one chain unit into the list: the head row carries the chain role,
 /// and children either show indented (expanded) or fold away (hidden). A chain
-/// is expanded when `expanded` says so, else when `active` is one of its older
-/// threads (so the active row never hides).
+/// is expanded when `expanded` says so, else when `active` is one of its
+/// non-head members (so the active row never hides).
 pub(crate) fn emit_chain_unit(
     unit: ChainUnit,
     visible: &mut Vec<ListEntry>,
