@@ -2756,6 +2756,10 @@ impl ThreadView {
     }
 
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
+        // A user stop ends the chain: forks it queued behind the stream cap
+        // must not dispatch into the slot this stop frees.
+        let session_id = self.thread.read(cx).session_id().clone();
+        crate::auto_prompt::record_user_stop(&session_id, cx);
         self.thread_retry_status.take();
         self.thread_error.take();
         // Cancel the watchdog immediately — don't wait for the Stopped event,

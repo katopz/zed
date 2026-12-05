@@ -993,6 +993,77 @@ pub(crate) fn dispatch_action_with_attempts(
     false
 }
 
+/// Sessions whose continuation chain the user stopped, with when. A fork
+/// queued behind the stream cap checks this on every retry: without it, a
+/// fork queued before the stop dispatched as soon as the stop freed a slot,
+/// so stopping a thread looked like it spawned a new one from the same point.
+#[derive(Default)]
+struct StoppedChains(collections::HashMap<acp::SessionId, std::time::Instant>);
+
+impl gpui::Global for StoppedChains {}
+
+/// How long a stop record is kept: past the stream-cap queue's own ~20 min
+/// escalation bound, so every fork queued before the stop sees it.
+const STOPPED_CHAIN_RETENTION: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Records that the user stopped `session_id`, ending its chain: the thread
+/// itself and every thread it continues from (a fork queued by an earlier
+/// member continues the same work).
+pub(crate) fn record_user_stop(session_id: &acp::SessionId, cx: &mut gpui::App) {
+    let mut chain = vec![session_id.clone()];
+    if let Some(store) = ThreadMetadataStore::try_global(cx) {
+        let store = store.read(cx);
+        let mut current = session_id.clone();
+        // Bounded walk: a corrupt link cycle must not hang the stop.
+        for _ in 0..64 {
+            let Some(from) = store
+                .entry_by_session(&current)
+                .and_then(|metadata| metadata.continued_from_session_id.clone())
+            else {
+                break;
+            };
+            if chain.contains(&from) {
+                break;
+            }
+            chain.push(from.clone());
+            current = from;
+        }
+    }
+    let now = std::time::Instant::now();
+    let stopped = cx.default_global::<StoppedChains>();
+    stopped
+        .0
+        .retain(|_, at| now.duration_since(*at) < STOPPED_CHAIN_RETENTION);
+    for session in chain {
+        stopped.0.insert(session, now);
+    }
+}
+
+pub(crate) fn chain_stopped_since(
+    session_id: &acp::SessionId,
+    since: std::time::Instant,
+    cx: &gpui::App,
+) -> bool {
+    cx.try_global::<StoppedChains>()
+        .and_then(|stopped| stopped.0.get(session_id))
+        .is_some_and(|at| *at >= since)
+}
+
+/// Why a stream-cap-queued fork must not dispatch any more, if it must not.
+fn queued_fork_abandoned(
+    view: &crate::ConversationView,
+    source: &acp::SessionId,
+    queued_at: std::time::Instant,
+    cx: &gpui::App,
+) -> Option<&'static str> {
+    if chain_stopped_since(source, queued_at, cx) {
+        return Some("the user stopped this chain after the fork was queued");
+    }
+    view.thread_view(source)
+        .is_some_and(|thread_view| !thread_view.read(cx).fork.auto_prompt_enabled)
+        .then_some("auto-prompt was turned off on the source thread")
+}
+
 /// Re-dispatch a stream-cap-deferred action after
 /// [`STREAM_CAP_RETRY_DELAY_MS`]. Detached. The loop now owns the starvation
 /// budget (issue 018): each requeue carries an incremented deferral count
@@ -1006,6 +1077,7 @@ fn spawn_stream_cap_retry(
     window: &mut Window,
     cx: &mut gpui::Context<crate::ConversationView>,
 ) {
+    let queued_at = std::time::Instant::now();
     cx.spawn_in(window, async move |view, cx| {
         let mut deferrals = deferrals;
         loop {
@@ -1013,6 +1085,15 @@ fn spawn_stream_cap_retry(
                 .timer(std::time::Duration::from_millis(STREAM_CAP_RETRY_DELAY_MS))
                 .await;
             let deferred = view.update_in(cx, |view, window, cx| {
+                if let Some(reason) =
+                    queued_fork_abandoned(view, &action.from_session_id, queued_at, cx)
+                {
+                    log::info!(
+                        "[auto_prompt] stream-cap queue: fork from {:?} dropped — {reason}",
+                        action.from_session_id
+                    );
+                    return false;
+                }
                 log::info!("[auto_prompt] stream-cap queue: retrying deferred dispatch");
                 dispatch_action_with_attempts(action.clone(), view, window, cx, deferrals)
             });

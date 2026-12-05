@@ -2445,6 +2445,52 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_user_stop_ends_the_whole_chain_for_queued_forks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let root = make_metadata("root", "Root", Utc::now(), PathList::default());
+        let mut middle = make_metadata("middle", "Middle", Utc::now(), PathList::default());
+        let mut tip = make_metadata("tip", "Tip", Utc::now(), PathList::default());
+        let unrelated = make_metadata("unrelated", "Other", Utc::now(), PathList::default());
+        let session = |metadata: &ThreadMetadata| metadata.session_id.clone().unwrap();
+        let (root_id, middle_id, tip_id, unrelated_id) = (
+            session(&root),
+            session(&middle),
+            session(&tip),
+            session(&unrelated),
+        );
+        middle.continued_from_session_id = Some(root_id.clone());
+        tip.continued_from_session_id = Some(middle_id.clone());
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                for metadata in [root, middle, tip, unrelated] {
+                    store.save(metadata, cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+
+        let queued_before_stop = std::time::Instant::now();
+        cx.update(|cx| crate::auto_prompt::record_user_stop(&tip_id, cx));
+        cx.update(|cx| {
+            use crate::auto_prompt::chain_stopped_since;
+            for member in [&root_id, &middle_id, &tip_id] {
+                assert!(
+                    chain_stopped_since(member, queued_before_stop, cx),
+                    "a fork queued by {member:?} before the stop must be dropped"
+                );
+            }
+            assert!(
+                !chain_stopped_since(&unrelated_id, queued_before_stop, cx),
+                "another chain's queued fork is not affected"
+            );
+            assert!(
+                !chain_stopped_since(&root_id, std::time::Instant::now(), cx),
+                "a fork queued after the stop belongs to a new run"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_continuation_link_sets_and_finds(cx: &mut TestAppContext) {
         init_test(cx);
 
