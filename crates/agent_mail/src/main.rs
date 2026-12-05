@@ -37,8 +37,10 @@ USAGE:
   agent-mail rig status [RIG...] [--json] [--watch [SECS]]
                                    what every rig is busy with: heavy processes (riir-ai's
                                    contender rules), agents, cpu%/load, memory, disk, power,
-                                   GPU, job counts, and `not quiet:` reasons (unmanaged heavy
-                                   work — the benchmark-cleanliness signal)
+                                   GPU, job counts, `not quiet:` reasons (unmanaged heavy
+                                   work — the benchmark-cleanliness signal), and the
+                                   starvation line (jobs above the 30m backfill cap while
+                                   the box is not quiet, issue 100)
   agent-mail rig run <RIG|auto> [--shared|--exclusive] [--key K] [--title T] [--cores N]
                 [--mem GB] [--gpu-mem GB] [--needs cuda,metal] [--timeout 2h]
                 [--est 30m] [--urgent] [--worktree repo@sha] [--mirror lib@sha2,...]

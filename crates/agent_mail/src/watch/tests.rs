@@ -25,6 +25,7 @@ fn probe(rig: &str) -> RigProbe {
         owner_mail: 0,
         running: Vec::new(),
         queued: Vec::new(),
+        starvation: None,
         tenants: Vec::new(),
         via: None,
         boss: None,

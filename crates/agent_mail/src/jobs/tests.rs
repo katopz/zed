@@ -2958,6 +2958,52 @@ fn est(mut spec: JobSpec, secs: u64) -> JobSpec {
     spec
 }
 
+fn line(id: &str, lane: &str, est_secs: Option<u64>) -> JobLine {
+    JobLine {
+        id: id.into(),
+        text: format!("{id} {lane}"),
+        title: Some(id.into()),
+        lane: Some(lane.into()),
+        position: None,
+        minutes: None,
+        notify: None,
+        poisoned: 0,
+        poison_last_seen: None,
+        est_secs,
+        urgent: false,
+        needs_cores: Some(1.0),
+        needs_caps: Vec::new(),
+        movable: false,
+        tenant: None,
+    }
+}
+
+#[test]
+fn starvation_reason_names_the_head_and_the_starved_count() {
+    // The sprint!346 shape: nothing running, box not quiet, everything in
+    // the queue above the backfill cap (or Exclusive, or un-estimated).
+    let queue = [
+        line("0199a7a8", "Exclusive", Some(1800)),
+        line("28ab88f2", "Shared", Some(2700)),
+        line("3b6cf037", "Shared", None),
+        line("4d7d105c", "Shared", Some(BACKFILL_MAX_EST_SECS)),
+    ];
+    let reason = starvation_reason(&queue, 0, false).unwrap();
+    assert!(reason.contains("3 queued job(s)"), "{reason}");
+    assert!(reason.contains("head 0199a7a8 Exclusive"), "{reason}");
+    // A quiet box, or any managed job running, is not starvation.
+    assert!(starvation_reason(&queue, 0, true).is_none());
+    assert!(starvation_reason(&queue, 1, false).is_none());
+    // A queue the backfill wave can fully serve never reads as starved.
+    let short = [
+        line("5e8e1a2b", "Shared", Some(BACKFILL_MAX_EST_SECS)),
+        line("6f9f2b3c", "Shared", Some(60)),
+    ];
+    assert!(starvation_reason(&short, 0, false).is_none());
+    // An empty queue has no head to name.
+    assert!(starvation_reason(&[], 0, false).is_none());
+}
+
 fn submitted_ago(mut spec: JobSpec, now: chrono::DateTime<chrono::Utc>, secs: i64) -> JobSpec {
     spec.submitted_at =
         (now - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);

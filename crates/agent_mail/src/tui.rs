@@ -520,6 +520,12 @@ fn rig_lines(probe: &RigProbe, width: usize) -> Vec<Line<'static>> {
             Style::default().fg(Color::Yellow),
         ));
     }
+    if let Some(starvation) = &probe.starvation {
+        lines.push(Line::styled(
+            clip(&format!("starved: {starvation}"), width),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
     let mut seen: Vec<(&str, usize)> = Vec::new();
     for contender in &probe.contenders {
         match seen.iter_mut().find(|(name, _)| *name == contender.name) {

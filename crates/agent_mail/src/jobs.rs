@@ -1114,6 +1114,39 @@ pub fn admit_with(
     start
 }
 
+/// Sprint!346, the starvation read the falsifier needed six hand-collected
+/// datums to learn: with nothing managed running and the rig not quiet, the
+/// Exclusive head cannot start (it needs quiet) and the backfill wave admits
+/// only short, ESTIMATED Shared jobs — so everything above the cap, and
+/// every un-estimated job, is unservable until the contenders leave. Pure,
+/// informational: names the head and the starved count so `rig status`
+/// carries the reason instead of a bare "not quiet". Mirrors the skip
+/// predicate in [`admit_with`] exactly; changes there must land here too.
+pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -> Option<String> {
+    if quiet || running_jobs > 0 {
+        return None;
+    }
+    let head = queued.first()?;
+    let starved = queued
+        .iter()
+        .filter(|job| {
+            job.lane.as_deref() == Some("Exclusive")
+                || !job
+                    .est_secs
+                    .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS)
+        })
+        .count();
+    (starved > 0).then(|| {
+        format!(
+            "{} queued job(s) above the {}m backfill cap cannot start while the box is not quiet (head {} {} waits on quiet)",
+            starved,
+            BACKFILL_MAX_EST_SECS / 60,
+            short(&head.id),
+            head.lane.as_deref().unwrap_or("?"),
+        )
+    })
+}
+
 /// Marks this process as the standalone agent-mail binary. Called once at
 /// the top of `main`, before subcommand dispatch, so `rig exec`/`rig kick`
 /// executors are covered too. Embedded hosts (rig_panel, fleet_web inside
@@ -1123,12 +1156,12 @@ pub fn mark_standalone_process() {
     STANDALONE_PROCESS.set(()).ok();
 }
 
-static STANDALONE_PROCESS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
 /// Whether this process is the standalone agent-mail binary (marker set).
 pub fn is_standalone() -> bool {
     STANDALONE_PROCESS.get().is_some()
 }
+
+static STANDALONE_PROCESS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// Pure core of the guard — takes the flag so tests stay independent of
 /// the process-global marker.

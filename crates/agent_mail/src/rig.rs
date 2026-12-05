@@ -75,6 +75,12 @@ pub struct RigProbe {
     pub running: Vec<crate::jobs::JobLine>,
     #[serde(default)]
     pub queued: Vec<crate::jobs::JobLine>,
+    /// Sprint!346 (issue 100): when nothing managed runs and the rig is not
+    /// quiet, the jobs above the backfill cap cannot start until the
+    /// contenders leave — named here so a starvation is read off the status,
+    /// never re-derived by hand. Absent on probes from older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starvation: Option<String>,
     /// The standing per-tenant waited-vs-ran census (issue 088). Absent on a
     /// rig no tenant has ever touched, so its probe bytes are unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -851,6 +857,8 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
     let markers =
         with_declared_markers(payload_markers(&jobs.payload_argv), &jobs.payload_declared);
     let contention = contention(&jobs.managed_pids, &markers);
+    let starvation =
+        crate::jobs::starvation_reason(&jobs.queued, jobs.running.len(), contention.quiet());
     let not_quiet_because = quiet_reasons(contention.not_quiet_because, jobs.running.len());
     RigProbe {
         rig,
@@ -884,6 +892,7 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
             .collect(),
         running: jobs.running,
         queued: jobs.queued,
+        starvation,
         tenants: jobs.tenants,
         via: None,
         boss: Some(crate::watch::BossBeat::from_status(&mailroom.boss_status())),
@@ -1747,6 +1756,9 @@ pub fn render(results: &[(String, Result<RigProbe>, Duration)], rigs: &crate::Ri
         for job in &probe.queued {
             out.push_str(&format!("      job    queued  {}\n", job.text));
         }
+        if let Some(starvation) = &probe.starvation {
+            out.push_str(&format!("      starved {}\n", starvation));
+        }
         // Issue 088: the standing per-tenant census, one line per tenant, so
         // the fairness claim is read off the status, never asserted.
         for tenant in &probe.tenants {
@@ -2325,6 +2337,37 @@ sshd 200 katopz  9u  IPv6 0xtw6     0t0  TCP *:22 (LISTEN)\n";
             render(&[("bmo".to_string(), Ok(idle), Duration::ZERO)], &rigs),
             "bmo   runner · 30 cores · jobs 0 run · 0 qd · 0 ms\n"
         );
+    }
+
+    #[test]
+    fn starvation_is_rendered_under_the_queue_it_explains() {
+        // Sprint!346 (issue 100): the starvation line rides the probe and
+        // renders only when present; probes without it keep their bytes.
+        let rigs: crate::Rigs = serde_json::from_str(
+            r#"{"self":"amo","rigs":{"amo":{"ssh":[]}}}"#,
+        )
+        .unwrap();
+        let starved: RigProbe = serde_json::from_str(
+            r##"{"rig":"amo","os":"macos","at":"","cores":30,"quiet":false,
+                "not_quiet_because":["2 contender(s)"],
+                "queued":[{"id":"0199a7a8-0000","text":"#1 0199a7a8 Exclusive · bench · est 30m","lane":"Exclusive"}],
+                "starvation":"2 queued job(s) above the 30m backfill cap cannot start while the box is not quiet (head 0199a7a8 Exclusive waits on quiet)"}"##,
+        )
+        .unwrap();
+        let rendered = render(&[("amo".to_string(), Ok(starved), Duration::ZERO)], &rigs);
+        assert!(
+            rendered.contains("      starved 2 queued job(s) above the 30m backfill cap"),
+            "{rendered}"
+        );
+        // Absent field (older probe caches) renders nothing extra.
+        let plain: RigProbe = serde_json::from_str(
+            r#"{"rig":"amo","os":"macos","at":"","cores":30,"quiet":false,
+                "not_quiet_because":["2 contender(s)"]}"#,
+        )
+        .unwrap();
+        assert!(plain.starvation.is_none());
+        let rendered = render(&[("amo".to_string(), Ok(plain), Duration::ZERO)], &rigs);
+        assert!(!rendered.contains("starved"), "{rendered}");
     }
 
     /// Issue 088: `rig status` and `fleet-cache.json` carry the tenant column
