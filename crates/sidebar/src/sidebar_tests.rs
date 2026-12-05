@@ -7029,6 +7029,113 @@ async fn test_view_less_session_shows_running_then_completed_from_the_mail_regis
     );
 }
 
+fn header_is_running(
+    sidebar: &Entity<Sidebar>,
+    label: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> bool {
+    sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader {
+                    label: header_label,
+                    has_running_threads,
+                    ..
+                } if header_label.as_ref() == label => Some(*has_running_threads),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no header for {label}"))
+    })
+}
+
+/// Mail hosts a woken thread on whatever project is open when none covers
+/// its folders, so a view-less session's host says nothing about its row. The
+/// header spinner used to follow the host: the open project spun with no
+/// running row under it (and kept spinning after every visible thread
+/// stopped), while the thread's own group read it as finished.
+#[gpui::test]
+async fn test_view_less_session_hosted_elsewhere_spins_its_own_group(cx: &mut TestAppContext) {
+    let host_project = init_test_project_with_agent_panel("/host-project", cx).await;
+    let fs = host_project.read_with(cx, |project, _| project.fs().clone());
+    let fake_fs = fs.as_fake();
+    fake_fs
+        .insert_tree("/other-project", serde_json::json!({ "src": {} }))
+        .await;
+    let other_project = project::Project::test(fs.clone(), ["/other-project".as_ref()], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(host_project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let other_key = other_project.read_with(cx, |project, cx| project.project_group_key(cx));
+    multi_workspace.update(cx, |multi_workspace, _| {
+        multi_workspace.test_add_project_group(ProjectGroup {
+            key: other_key,
+            workspaces: Vec::new(),
+            expanded: true,
+        });
+    });
+    let native_agent = panel_native_agent(&panel, cx);
+    let agent_id = native_agent.entity_id();
+
+    let acp_thread = cx
+        .update(|_, cx| {
+            Rc::new(agent::NativeAgentConnection(native_agent.clone())).new_session(
+                host_project.clone(),
+                PathList::new(&[Path::new("/host-project")]),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Woken Elsewhere".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &other_project,
+        cx,
+    );
+    cx.run_until_parked();
+
+    let snapshot = view_less_snapshot(
+        &session_id,
+        "Woken Elsewhere",
+        agent::MailSessionSnapshot {
+            generating: true,
+            ..idle_snapshot()
+        },
+    );
+    publish_mail_inboxes(
+        &sidebar,
+        agent_id,
+        agent::AgentInboxes {
+            live: HashMap::from_iter([(snapshot.inbox.clone(), snapshot)]),
+            ..Default::default()
+        },
+        cx,
+    );
+
+    assert!(
+        !header_is_running(&sidebar, "host-project", cx),
+        "the hosting project has no running row: {:?}",
+        visible_entries_as_strings(&sidebar, cx)
+    );
+    assert!(
+        header_is_running(&sidebar, "other-project", cx),
+        "the thread's own group spins"
+    );
+    assert_eq!(
+        thread_row(&sidebar, &session_id, cx).0,
+        AgentThreadStatus::Running,
+        "and its row shows the turn"
+    );
+}
+
 /// Issue 092: an error is how a turn ended, not a permanent state — the next
 /// successful turn clears it, for a view-less thread as for any other.
 #[gpui::test]

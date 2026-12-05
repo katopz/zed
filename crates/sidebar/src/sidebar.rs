@@ -71,8 +71,9 @@ use util::path_list::PathList;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-    ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
+    ProjectGroup, ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar,
+    SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace, notifications::NotificationId,
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
@@ -1649,7 +1650,27 @@ impl Sidebar {
             }
         }
 
-        for group in &groups {
+        let viewed_infos: HashMap<EntityId, Vec<ActiveThreadInfo>> = workspaces
+            .iter()
+            .map(|workspace| {
+                (
+                    workspace.entity_id(),
+                    all_thread_infos_for_workspace(workspace, &mail_inboxes, cx),
+                )
+            })
+            .collect();
+        let viewed_sessions: HashSet<acp::SessionId> = viewed_infos
+            .values()
+            .flatten()
+            .map(|info| info.session_id.clone())
+            .collect();
+        let mut viewless_by_group = route_viewless_infos(
+            &groups,
+            viewless_thread_infos(&workspaces, &viewed_sessions, &mail_inboxes, cx),
+            cx,
+        );
+
+        for (group_index, group) in groups.iter().enumerate() {
             let group_key = &group.key;
             let group_workspaces = &group.workspaces;
 
@@ -1765,10 +1786,12 @@ impl Sidebar {
                 .as_ref()
                 .is_some_and(|active| group_workspaces.contains(active));
 
-            // Collect live thread infos from all workspaces in this group.
             let live_infos = group_workspaces
                 .iter()
-                .flat_map(|ws| all_thread_infos_for_workspace(ws, &mail_inboxes, cx));
+                .flat_map(|ws| viewed_infos.get(&ws.entity_id()).into_iter().flatten())
+                .cloned()
+                .chain(std::mem::take(&mut viewless_by_group[group_index]))
+                .collect::<Vec<_>>();
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
@@ -9003,14 +9026,13 @@ fn all_thread_infos_for_workspace(
     workspace: &Entity<Workspace>,
     mail_inboxes: &agent::MailInboxes,
     cx: &App,
-) -> impl Iterator<Item = ActiveThreadInfo> {
+) -> Vec<ActiveThreadInfo> {
     let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
-        return None.into_iter().flatten();
+        return Vec::new();
     };
     let agent_panel = agent_panel.read(cx);
     let now = Utc::now();
-    let mut viewed_sessions: HashSet<acp::SessionId> = HashSet::default();
-    let threads = agent_panel
+    agent_panel
         .conversation_views()
         .into_iter()
         .filter_map(|conversation_view| {
@@ -9031,7 +9053,6 @@ fn all_thread_infos_for_workspace(
                 .as_native_thread(cx)
                 .is_some_and(|native_thread| native_thread.read(cx).is_generating_title());
             let session_id = thread.session_id().clone();
-            viewed_sessions.insert(session_id.clone());
             let is_background = agent_panel.is_retained_thread(&conversation_thread_id);
 
             let wake = mail_inboxes.scheduled_wake(&session_id);
@@ -9059,45 +9080,123 @@ fn all_thread_infos_for_workspace(
                 waiting_overdue,
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
-    // Fork (issues 089/092): sessions no panel view owns — a thread kept alive
-    // by a mail pin after its view was evicted or never had one. Their turns
-    // run on an `AcpThread` nothing in the panel holds, so before this the row
-    // fell back to its saved metadata and read as finished while generating.
-    let viewless = native_agent_id_for_workspace(workspace, cx)
-        .map(|native_agent| {
-            mail_inboxes
-                .sessions_of(native_agent)
-                .filter(|snapshot| !viewed_sessions.contains(&snapshot.session_id))
-                .map(|snapshot| {
-                    let wake = mail_inboxes.scheduled_wake(&snapshot.session_id);
-                    let (waiting_detail, waiting_overdue) = wake
-                        .map(|wake| wake_detail(wake, now))
-                        .map_or((None, false), |(detail, overdue)| (Some(detail), overdue));
-                    ActiveThreadInfo {
-                        session_id: snapshot.session_id.clone(),
-                        title: snapshot
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
-                        status: snapshot_thread_status(snapshot, wake.is_some()),
-                        icon: IconName::ZedAgent,
-                        icon_from_external_svg: None,
-                        is_background: true,
-                        is_title_generating: snapshot.title_generating,
-                        diff_stats: DiffStats::default(),
-                        waiting_detail,
-                        waiting_overdue,
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+/// Fork (issues 089/092): sessions no panel view owns — a thread kept alive
+/// by a mail pin after its view was evicted or never had one. Their turns run
+/// on an `AcpThread` nothing in the panel holds, so without this the row fell
+/// back to its saved metadata and read as finished while generating. Each is
+/// paired with the workspace whose native agent hosts it.
+fn viewless_thread_infos(
+    workspaces: &[Entity<Workspace>],
+    viewed_sessions: &HashSet<acp::SessionId>,
+    mail_inboxes: &agent::MailInboxes,
+    cx: &App,
+) -> Vec<(Entity<Workspace>, ActiveThreadInfo)> {
+    let now = Utc::now();
+    let mut seen_agents: HashSet<EntityId> = HashSet::default();
+    let mut seen_sessions: HashSet<acp::SessionId> = HashSet::default();
+    let mut infos = Vec::new();
+    for workspace in workspaces {
+        let Some(native_agent) = native_agent_id_for_workspace(workspace, cx) else {
+            continue;
+        };
+        if !seen_agents.insert(native_agent) {
+            continue;
+        }
+        for snapshot in mail_inboxes.sessions_of(native_agent) {
+            if viewed_sessions.contains(&snapshot.session_id)
+                || !seen_sessions.insert(snapshot.session_id.clone())
+            {
+                continue;
+            }
+            let wake = mail_inboxes.scheduled_wake(&snapshot.session_id);
+            let (waiting_detail, waiting_overdue) = wake
+                .map(|wake| wake_detail(wake, now))
+                .map_or((None, false), |(detail, overdue)| (Some(detail), overdue));
+            infos.push((
+                workspace.clone(),
+                ActiveThreadInfo {
+                    session_id: snapshot.session_id.clone(),
+                    title: snapshot
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
+                    status: snapshot_thread_status(snapshot, wake.is_some()),
+                    icon: IconName::ZedAgent,
+                    icon_from_external_svg: None,
+                    is_background: true,
+                    is_title_generating: snapshot.title_generating,
+                    diff_stats: DiffStats::default(),
+                    waiting_detail,
+                    waiting_overdue,
+                },
+            ));
+        }
+    }
+    infos
+}
 
-    Some(threads.into_iter().chain(viewless))
-        .into_iter()
-        .flatten()
+/// Whether `group` lists `metadata` among its rows — the same path keys the
+/// row collection in `rebuild_contents` reads from the metadata store.
+fn group_lists_thread(
+    group: &ProjectGroup,
+    linked_worktree_path_lists: &[PathList],
+    metadata: &ThreadMetadata,
+    cx: &App,
+) -> bool {
+    if metadata.archived || !metadata.matches_remote_connection(group.key.host().as_ref()) {
+        return false;
+    }
+    let folder_paths = metadata.folder_paths();
+    metadata.main_worktree_paths() == group.key.path_list()
+        || folder_paths == group.key.path_list()
+        || linked_worktree_path_lists.contains(folder_paths)
+        || group
+            .workspaces
+            .iter()
+            .any(|workspace| workspace_path_list(workspace, cx) == *folder_paths)
+}
+
+/// Mail hosts a woken thread on any open project when none covers its own
+/// folders, so the hosting workspace says nothing about where the thread's
+/// row lives. A view-less session's live status goes to the group that lists
+/// its thread; the hosting group only when no group does, so a running thread
+/// never spins a header whose rows can't show it, nor vanishes entirely.
+fn route_viewless_infos(
+    groups: &[ProjectGroup],
+    viewless: Vec<(Entity<Workspace>, ActiveThreadInfo)>,
+    cx: &App,
+) -> Vec<Vec<ActiveThreadInfo>> {
+    let mut routed: Vec<Vec<ActiveThreadInfo>> = vec![Vec::new(); groups.len()];
+    if viewless.is_empty() {
+        return routed;
+    }
+    let linked_lists: Vec<Vec<PathList>> = groups
+        .iter()
+        .map(|group| linked_worktree_path_lists_for_workspaces(&group.workspaces, cx))
+        .collect();
+    let store = ThreadMetadataStore::global(cx).read(cx);
+    for (host, info) in viewless {
+        let owner = store
+            .entry_by_session(&info.session_id)
+            .and_then(|metadata| {
+                groups
+                    .iter()
+                    .zip(&linked_lists)
+                    .position(|(group, linked)| group_lists_thread(group, linked, metadata, cx))
+            })
+            .or_else(|| {
+                groups
+                    .iter()
+                    .position(|group| group.workspaces.contains(&host))
+            });
+        if let Some(owner) = owner {
+            routed[owner].push(info);
+        }
+    }
+    routed
 }
 
 pub fn dump_workspace_info(
