@@ -1765,9 +1765,7 @@ async fn test_agent_mail_never_spawns_for_zed_names(cx: &mut TestAppContext) {
 /// donor to pin. The workspace project the connection was created with hosts
 /// the resume instead, and parked mail wakes its saved thread with no click.
 #[gpui::test]
-async fn test_cold_start_mail_resumes_saved_thread_without_live_session(
-    cx: &mut TestAppContext,
-) {
+async fn test_cold_start_mail_resumes_saved_thread_without_live_session(cx: &mut TestAppContext) {
     let fake = init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree("/", json!({ "a": { "b.md": "Lorem" } }))
@@ -1915,7 +1913,10 @@ async fn test_scheduled_wake_is_published_to_the_registry_and_cleared_when_claim
     let thread = &setup.threads[0];
     let (home, sender) = enable_agent_mail(agent, cx);
     let scheduled_wake = |session_id: &acp_v2::SessionId, cx: &mut TestAppContext| {
-        cx.update(|cx| cx.global::<agent_mail_bridge::MailInboxes>().scheduled_wake(session_id))
+        cx.update(|cx| {
+            cx.global::<agent_mail_bridge::MailInboxes>()
+                .scheduled_wake(session_id)
+        })
     };
     assert_eq!(scheduled_wake(&thread.session_id, cx), None);
 
@@ -1932,7 +1933,10 @@ async fn test_scheduled_wake_is_published_to_the_registry_and_cleared_when_claim
 
     let wake = scheduled_wake(&thread.session_id, cx).expect("an armed wake must be published");
     assert_eq!(
-        wake.due.signed_duration_since(expected_due).num_seconds().abs(),
+        wake.due
+            .signed_duration_since(expected_due)
+            .num_seconds()
+            .abs(),
         0,
         "the published due time is the envelope's"
     );
@@ -2007,7 +2011,11 @@ async fn test_a_wake_sent_by_the_tool_is_published_before_the_next_spool_sweep(
 
     // No clock advance: the only ticks are the ones `run_until_parked` drove,
     // far short of the spool sweep's cadence.
-    let wake = cx.update(|cx| cx.global::<agent_mail_bridge::MailInboxes>().scheduled_wake(&thread.session_id))
+    let wake = cx
+        .update(|cx| {
+            cx.global::<agent_mail_bridge::MailInboxes>()
+                .scheduled_wake(&thread.session_id)
+        })
         .expect("the wake the thread just sent must be published by the send itself");
     let until_due = wake.due.signed_duration_since(chrono::Utc::now());
     assert!(
@@ -2028,7 +2036,10 @@ async fn test_an_unreadable_spool_row_does_not_disarm_an_armed_wake(cx: &mut Tes
     let (home, sender) = enable_agent_mail(agent, cx);
     let name = agent_mail_bridge::native_thread_mail_name(&thread.session_id);
     let scheduled_wake = |session_id: &acp_v2::SessionId, cx: &mut TestAppContext| {
-        cx.update(|cx| cx.global::<agent_mail_bridge::MailInboxes>().scheduled_wake(session_id))
+        cx.update(|cx| {
+            cx.global::<agent_mail_bridge::MailInboxes>()
+                .scheduled_wake(session_id)
+        })
     };
 
     schedule_mail(
@@ -2040,7 +2051,10 @@ async fn test_an_unreadable_spool_row_does_not_disarm_an_armed_wake(cx: &mut Tes
     );
     cx.executor().advance_clock(Duration::from_secs(6));
     cx.run_until_parked();
-    assert!(scheduled_wake(&thread.session_id, cx).is_some(), "the wake is armed");
+    assert!(
+        scheduled_wake(&thread.session_id, cx).is_some(),
+        "the wake is armed"
+    );
 
     // A row no reader can parse lands in the same inbox's spool. Its due
     // prefix is far in the future so nothing promotes it out of `later/`.
@@ -2054,10 +2068,9 @@ async fn test_an_unreadable_spool_row_does_not_disarm_an_armed_wake(cx: &mut Tes
         "an unreadable row must not erase what the readable ones say"
     );
     assert!(
-        agent.read_with(cx, |agent, _| agent
-            .agent_mail
-            .as_ref()
-            .is_some_and(|state| state.waiting_pins.contains_key(&thread.session_id))),
+        agent.read_with(cx, |agent, _| agent.agent_mail.as_ref().is_some_and(
+            |state| state.waiting_pins.contains_key(&thread.session_id)
+        )),
         "nor unpin the thread those rows park"
     );
 
@@ -2108,7 +2121,8 @@ async fn test_resume_pins_release_when_idle_so_due_wakes_keep_being_delivered(
     let departed: Vec<(acp_v2::SessionId, String)> = ["11111111", "22222222", "33333333"]
         .iter()
         .map(|prefix| {
-            let session_id = acp_v2::SessionId::new(format!("{prefix}-0000-0000-0000-000000000000"));
+            let session_id =
+                acp_v2::SessionId::new(format!("{prefix}-0000-0000-0000-000000000000"));
             let mail_name = agent_mail_bridge::native_thread_mail_name(&session_id);
             (session_id, mail_name)
         })
@@ -2157,12 +2171,12 @@ async fn test_resume_pins_release_when_idle_so_due_wakes_keep_being_delivered(
         fake.end_last(&model);
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        pins_held_after_idle.push(
-            agent.read_with(cx, |agent, _| agent
+        pins_held_after_idle.push(agent.read_with(cx, |agent, _| {
+            agent
                 .agent_mail
                 .as_ref()
-                .is_some_and(|state| !state.pinned_threads.is_empty())),
-        );
+                .is_some_and(|state| !state.pinned_threads.is_empty())
+        }));
     }
     assert_eq!(
         pins_held_after_idle,
@@ -2204,7 +2218,10 @@ async fn test_waiting_pin_outlives_the_flag_until_the_last_wake_lands(cx: &mut T
                 .is_some_and(|state| state.waiting_pins.contains_key(&session_id))
         })
     };
-    assert!(is_pinned(agent, cx), "the armed wake pins the parked thread");
+    assert!(
+        is_pinned(agent, cx),
+        "the armed wake pins the parked thread"
+    );
 
     // A reply arrives: claiming it clears the flag and starts a turn, and the
     // turn ends with the thread idle — but the 1h wake is still armed.
@@ -2335,7 +2352,9 @@ async fn test_a_session_live_in_another_agent_is_never_resumed_here(cx: &mut Tes
     });
     assert_eq!(
         sender
-            .peek(&[agent_mail_bridge::native_thread_mail_name(&thread.session_id)])
+            .peek(&[agent_mail_bridge::native_thread_mail_name(
+                &thread.session_id
+            )])
             .len(),
         0,
         "the wake was claimed exactly once"

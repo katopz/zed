@@ -361,13 +361,15 @@ impl RequestVerdictTool {
             } else {
                 environment.create_verdict_subagent(input.label.clone(), model_override, cx)
             }
-            .map_err(|err| Box::new(AttemptFailure {
-                session_id: None,
-                session_info: None,
-                error: err.to_string(),
-                api_error: None,
-                route: route.clone(),
-            }))
+            .map_err(|err| {
+                Box::new(AttemptFailure {
+                    session_id: None,
+                    session_info: None,
+                    error: err.to_string(),
+                    api_error: None,
+                    route: route.clone(),
+                })
+            })
         });
         let subagent = match subagent {
             Ok(subagent) => subagent,
@@ -448,7 +450,8 @@ impl RequestVerdictTool {
         } else {
             // Issue 037 task 2: one bounded retry on transient spawn blips —
             // retrying a spawn is cheaper than burning the negotiation.
-            let spawn_result = Self::spawn_external(environment, route, provider.as_ref(), cx).await;
+            let spawn_result =
+                Self::spawn_external(environment, route, provider.as_ref(), cx).await;
             let thread = match spawn_result {
                 Ok(thread) => thread,
                 Err(failure) => {
@@ -458,7 +461,8 @@ impl RequestVerdictTool {
                             failure.error
                         );
                         cx.background_executor().timer(delay).await;
-                        match Self::spawn_external(environment, route, provider.as_ref(), cx).await {
+                        match Self::spawn_external(environment, route, provider.as_ref(), cx).await
+                        {
                             Ok(thread) => thread,
                             Err(retry_failure) => return Err(retry_failure),
                         }
@@ -470,14 +474,17 @@ impl RequestVerdictTool {
             let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
             // Fresh session: the first turn also pays the CLI's one-time cold
             // start (see REVIEWER_COLD_START_TURN_TIMEOUT).
-            (thread, session_id, verdict::REVIEWER_COLD_START_TURN_TIMEOUT)
+            (
+                thread,
+                session_id,
+                verdict::REVIEWER_COLD_START_TURN_TIMEOUT,
+            )
         };
 
         *route = ReviewerRoute::External(ReviewerLabel(provider.session_label(&session_id)));
 
-        let round = cx.update(|_cx| {
-            verdict::register_reviewer_session(&session_id, thread.clone())
-        });
+        let round =
+            cx.update(|_cx| verdict::register_reviewer_session(&session_id, thread.clone()));
 
         // Issue 037 task 2: one bounded retry on transient turn failures. The
         // thread's own API error (rate-limit JSON, overload notice) is read
@@ -495,10 +502,8 @@ impl RequestVerdictTool {
                             .then(|| reviewer.last_api_error().map(str::to_string))
                             .flatten()
                     });
-                    let class = verdict::classify_reviewer_failure(
-                        &err.to_string(),
-                        api_error.as_deref(),
-                    );
+                    let class =
+                        verdict::classify_reviewer_failure(&err.to_string(), api_error.as_deref());
                     if !retried_turn && let Some(delay) = verdict::reviewer_retry_delay(&class) {
                         retried_turn = true;
                         log::warn!(
@@ -548,13 +553,15 @@ impl RequestVerdictTool {
         let spawn = cx
             .update(|cx| provider.spawn_session(project, work_dirs.unwrap_or_default(), cx))
             .await;
-        spawn.map_err(|err| Box::new(AttemptFailure {
-            session_id: None,
-            session_info: None,
-            error: err.to_string(),
-            api_error: None,
-            route: route.clone(),
-        }))
+        spawn.map_err(|err| {
+            Box::new(AttemptFailure {
+                session_id: None,
+                session_info: None,
+                error: err.to_string(),
+                api_error: None,
+                route: route.clone(),
+            })
+        })
     }
 }
 
@@ -727,12 +734,18 @@ impl AgentTool for RequestVerdictTool {
                     reason = "rate_limit",
                 );
                 route = to_route;
-                result = Self::run_attempt(&self.environment, &mut route, &input, None, prior_rounds, cx)
-                    .await;
+                result = Self::run_attempt(
+                    &self.environment,
+                    &mut route,
+                    &input,
+                    None,
+                    prior_rounds,
+                    cx,
+                )
+                .await;
             }
 
-            let (session_id, output, round, message_start_index, message_end_index) = match result
-            {
+            let (session_id, output, round, message_start_index, message_end_index) = match result {
                 Ok(reply) => reply,
                 Err(failure) => {
                     let class = failure.classify();

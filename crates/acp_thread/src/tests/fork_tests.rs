@@ -110,10 +110,10 @@ async fn test_streaming_reveal_emits_entry_updated(cx: &mut TestAppContext) {
 
     let message_id = acp_v1::MessageId::new("stream-1");
     let chunk = |text: &str| {
-        acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
-            acp_v1::ContentBlock::from(text),
+        acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(acp_v1::ContentBlock::from(text))
+                .message_id(message_id.clone()),
         )
-        .message_id(message_id.clone()))
     };
 
     // First chunk creates the entry (NewEntry, not EntryUpdated).
@@ -145,9 +145,8 @@ async fn test_streaming_reveal_emits_entry_updated(cx: &mut TestAppContext) {
 
     // The reveal tick reveals the buffered text and must emit EntryUpdated so
     // the list re-measures the growing row.
-    cx.executor().advance_clock(Duration::from_millis(
-        fork::STREAMING_TASK_UPDATE_MS + 50,
-    ));
+    cx.executor()
+        .advance_clock(Duration::from_millis(fork::STREAMING_TASK_UPDATE_MS + 50));
     cx.run_until_parked();
     assert_eq!(
         *entry_updates.borrow(),

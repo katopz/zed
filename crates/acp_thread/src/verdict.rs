@@ -291,10 +291,7 @@ pub fn reviewer_retry_delay(failure: &ReviewerFailure) -> Option<Duration> {
 /// capped by chars, and the JSON cut lands on an ASCII match.
 fn reset_hint(text: &str) -> Option<String> {
     let start = find_ascii_ignore_case(text, "resets")?;
-    let line: String = text[start..]
-        .chars()
-        .take_while(|ch| *ch != '\n')
-        .collect();
+    let line: String = text[start..].chars().take_while(|ch| *ch != '\n').collect();
     let capped: String = line.chars().take(MAX_RESET_HINT_CHARS).collect();
     let end = find_ascii_ignore_case(&capped, "{").unwrap_or(capped.len());
     let hint = capped[..end].trim();
@@ -321,7 +318,9 @@ fn parse_try_after(text: &str) -> Option<Duration> {
             .by_ref()
             .take_while(|ch| ch.is_ascii_digit())
             .collect();
-        let Ok(seconds) = seconds.parse::<u64>() else { continue };
+        let Ok(seconds) = seconds.parse::<u64>() else {
+            continue;
+        };
         let Some(unit) = chars.find(|ch| !ch.is_whitespace()) else {
             continue;
         };
@@ -547,7 +546,10 @@ mod tests {
     #[test]
     fn classify_flags_rate_limit_and_keeps_the_reset_hint() {
         let claude_code = "Internal error: You've hit your session limit · resets 1:20am (Asia/Bangkok): {\"errorKind\": \"rate_limit\"}";
-        match classify_reviewer_failure("verdict reviewer returned an empty reply", Some(claude_code)) {
+        match classify_reviewer_failure(
+            "verdict reviewer returned an empty reply",
+            Some(claude_code),
+        ) {
             ReviewerFailure::RateLimit { reset_hint } => {
                 let hint = reset_hint.expect("reset hint extracted");
                 assert!(hint.starts_with("resets 1:20am"), "hint: {hint}");
@@ -573,10 +575,7 @@ mod tests {
     #[test]
     fn classify_prefers_rate_limit_over_transient_keywords() {
         assert!(matches!(
-            classify_reviewer_failure(
-                "rate limit exceeded. please try again in 3 seconds",
-                None
-            ),
+            classify_reviewer_failure("rate limit exceeded. please try again in 3 seconds", None),
             ReviewerFailure::RateLimit { .. }
         ));
     }
