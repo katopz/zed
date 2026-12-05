@@ -34,12 +34,18 @@ const ABANDONED_BEHIND: usize = 1000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     CleanGreen,
-    CleanRed { crates: Vec<String> },
-    Conflict { files: Vec<String> },
+    CleanRed {
+        crates: Vec<String>,
+    },
+    Conflict {
+        files: Vec<String>,
+    },
     /// Too old or too far behind to be worth a rebase: propose retirement.
     Abandoned,
     /// The rebase or the check could not run (not a property of the branch).
-    Error { detail: String },
+    Error {
+        detail: String,
+    },
 }
 
 impl Verdict {
@@ -182,17 +188,30 @@ fn red_crates(worktree: &Path, crates: &[String], target_dir: &Path) -> Result<V
 fn check_branch(repo: &Path, branch: &str, scratch: &Path, target_dir: &Path) -> Verdict {
     let worktree = scratch.join(format!(
         "{}-{}",
-        repo.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+        repo.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         branch.replace('/', "_")
     ));
     if worktree.exists() {
-        git(repo, &["worktree", "remove", "--force", &worktree.to_string_lossy()]).ok();
+        git(
+            repo,
+            &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+        )
+        .ok();
         std::fs::remove_dir_all(&worktree).ok();
     }
     let worktree_arg = worktree.to_string_lossy().into_owned();
     if let Err(error) = git(
         repo,
-        &["worktree", "add", "--quiet", "--detach", &worktree_arg, &format!("origin/{branch}")],
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            &worktree_arg,
+            &format!("origin/{branch}"),
+        ],
     ) {
         return Verdict::Error {
             detail: format!("{error:#}"),
@@ -268,11 +287,15 @@ pub fn check_workspace(
         for (branch, idle_hours) in parked_branches(&repo, idle, now)? {
             let remote = format!("origin/{branch}");
             let branch_sha = git(&repo, &["rev-parse", &remote])?;
-            let behind = git(&repo, &["rev-list", "--count", &format!("{remote}..origin/develop")])
-                .ok()
-                .and_then(|count| count.parse().ok())
-                .unwrap_or(0);
-            let owner = git(&repo, &["log", "-1", "--format=%an <%ae>", &remote]).unwrap_or_default();
+            let behind = git(
+                &repo,
+                &["rev-list", "--count", &format!("{remote}..origin/develop")],
+            )
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0);
+            let owner =
+                git(&repo, &["log", "-1", "--format=%an <%ae>", &remote]).unwrap_or_default();
             let key = format!("{repo_name}/{branch}");
             let cached = cache.get(&key).filter(|report| {
                 report.branch_sha == branch_sha
@@ -350,7 +373,10 @@ pub fn load_cache(state_dir: &Path) -> BTreeMap<String, BranchReport> {
 
 pub fn save(state_dir: &Path, reports: &[BranchReport]) -> Result<()> {
     std::fs::create_dir_all(state_dir)?;
-    std::fs::write(state_dir.join("last.json"), serde_json::to_vec_pretty(reports)?)?;
+    std::fs::write(
+        state_dir.join("last.json"),
+        serde_json::to_vec_pretty(reports)?,
+    )?;
     Ok(())
 }
 
@@ -398,13 +424,21 @@ mod tests {
                 format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
             )
             .unwrap();
-            std::fs::write(origin.join(format!("crates/{name}/src/lib.rs")), "pub fn f() {}\n")
-                .unwrap();
+            std::fs::write(
+                origin.join(format!("crates/{name}/src/lib.rs")),
+                "pub fn f() {}\n",
+            )
+            .unwrap();
         }
         commit(&origin, "shared.txt", "base\n", 5);
 
         run(&origin, &["checkout", "-q", "-b", "clean"]);
-        commit(&origin, "crates/ok/src/lib.rs", "pub fn f() {}\npub fn g() {}\n", 3);
+        commit(
+            &origin,
+            "crates/ok/src/lib.rs",
+            "pub fn f() {}\npub fn g() {}\n",
+            3,
+        );
         run(&origin, &["checkout", "-q", "develop"]);
         run(&origin, &["checkout", "-q", "-b", "red"]);
         commit(
@@ -429,7 +463,12 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         run(
             root,
-            &["clone", "-q", origin.to_str().unwrap(), workspace.join("repo").to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                workspace.join("repo").to_str().unwrap(),
+            ],
         );
         let tips = |name: &str| run(&origin, &["rev-parse", name]);
         let before = ["clean", "red", "conflict"].map(tips);
@@ -456,7 +495,11 @@ mod tests {
                 files: vec!["shared.txt".into()]
             })
         );
-        assert_eq!(verdict("fresh"), None, "a branch with a commit today is not parked");
+        assert_eq!(
+            verdict("fresh"),
+            None,
+            "a branch with a commit today is not parked"
+        );
         assert_eq!(verdict("ancient"), Some(Verdict::Abandoned));
         assert_eq!(["clean", "red", "conflict"].map(tips), before);
         let clone = workspace.join("repo");
@@ -480,7 +523,8 @@ mod tests {
 
     #[test]
     fn package_names_come_from_the_package_table_only() {
-        let manifest = "[workspace]\nname = \"no\"\n[package]\nname = \"seal-view\"\nversion = \"1\"\n";
+        let manifest =
+            "[workspace]\nname = \"no\"\n[package]\nname = \"seal-view\"\nversion = \"1\"\n";
         assert_eq!(package_name(manifest).as_deref(), Some("seal-view"));
         assert_eq!(package_name("[workspace]\nmembers = []\n"), None);
     }

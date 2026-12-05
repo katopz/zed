@@ -1283,9 +1283,7 @@ fn claude_agents(mailroom: &Mailroom) -> Vec<Agent> {
                     .session_id
                     .as_deref()
                     .is_some_and(|id| mailroom.auto_prompt_owns(id)),
-                wake_scheduled: !mailroom
-                    .scheduled(std::slice::from_ref(&name))
-                    .is_empty(),
+                wake_scheduled: !mailroom.scheduled(std::slice::from_ref(&name)).is_empty(),
                 idle_minutes: session.status_updated_at.map(|at| {
                     (chrono::Utc::now().timestamp_millis() - at).max(0) as f64 / 60_000.0
                 }),

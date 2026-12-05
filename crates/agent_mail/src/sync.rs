@@ -118,15 +118,22 @@ fn default_branch(repo: &Path) -> Option<String> {
     let on_origin = |branch: &str| {
         git(
             repo,
-            &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")],
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
         )
         .is_ok()
     };
     if on_origin("develop") {
         return Some("develop".into());
     }
-    if let Ok(head) = git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        && let Some(branch) = head.strip_prefix("origin/")
+    if let Ok(head) = git(
+        repo,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) && let Some(branch) = head.strip_prefix("origin/")
     {
         return Some(branch.to_string());
     }
@@ -137,7 +144,9 @@ fn default_branch(repo: &Path) -> Option<String> {
 }
 
 fn age(path: &Path, now: SystemTime) -> Option<Duration> {
-    let modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()?;
     Some(now.duration_since(modified).unwrap_or_default())
 }
 
@@ -176,7 +185,10 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
         git(repo, &["fetch", "--prune", "--quiet", "origin"]).context("fetch")?;
     }
     let Some(default) = default_branch(repo) else {
-        return Ok((Verdict::NoRemote, "origin has no develop/main/master".into()));
+        return Ok((
+            Verdict::NoRemote,
+            "origin has no develop/main/master".into(),
+        ));
     };
     let mut notes = Vec::new();
 
@@ -189,13 +201,12 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
             .iter()
             .map(|file| age(&repo.join(file), now))
             .collect::<Vec<_>>();
-        let lockfile_only = dirty
-            .iter()
-            .zip(&ages)
-            .all(|(file, age)| {
-                Path::new(file).file_name().is_some_and(|name| name == "Cargo.lock")
-                    && age.is_some_and(|age| age >= LOCKFILE_STALE)
-            });
+        let lockfile_only = dirty.iter().zip(&ages).all(|(file, age)| {
+            Path::new(file)
+                .file_name()
+                .is_some_and(|name| name == "Cargo.lock")
+                && age.is_some_and(|age| age >= LOCKFILE_STALE)
+        });
         if !lockfile_only {
             let newest = ages.iter().flatten().min().copied();
             return Ok((
@@ -232,12 +243,18 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
         if age(&repo.join(".git/HEAD"), now).is_some_and(|age| age < RECENT_CHECKOUT) {
             return Ok((
                 Verdict::InUse,
-                format!("on {here}, checked out within {} — a live checkout", format_age(RECENT_CHECKOUT)),
+                format!(
+                    "on {here}, checked out within {} — a live checkout",
+                    format_age(RECENT_CHECKOUT)
+                ),
             ));
         }
         let local_default = format!("refs/heads/{default}");
         if git(repo, &["rev-parse", "--verify", "--quiet", &local_default]).is_ok() {
-            let stranded = count(repo, &["rev-list", "--count", &default, "--not", "--remotes"]);
+            let stranded = count(
+                repo,
+                &["rev-list", "--count", &default, "--not", "--remotes"],
+            );
             if stranded > 0 {
                 return Ok((
                     Verdict::Unpushed,
@@ -253,9 +270,15 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
         }
     }
 
-    let upstream = git(repo, &["rev-parse", "--abbrev-ref", &format!("{default}@{{u}}")])
-        .unwrap_or_else(|_| format!("origin/{default}"));
-    let behind = count(repo, &["rev-list", "--count", &format!("{default}..{upstream}")]);
+    let upstream = git(
+        repo,
+        &["rev-parse", "--abbrev-ref", &format!("{default}@{{u}}")],
+    )
+    .unwrap_or_else(|_| format!("origin/{default}"));
+    let behind = count(
+        repo,
+        &["rev-list", "--count", &format!("{default}..{upstream}")],
+    );
     if behind == 0 {
         let verdict = match notes.is_empty() {
             true => Verdict::Fresh,
@@ -265,7 +288,9 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
         return Ok((verdict, notes.join("; ")));
     }
     if dry_run {
-        notes.push(format!("would fast-forward {behind} commit(s) on {default}"));
+        notes.push(format!(
+            "would fast-forward {behind} commit(s) on {default}"
+        ));
         return Ok((Verdict::Synced, notes.join("; ")));
     }
     git(repo, &["merge", "--ff-only", "--quiet", &upstream])
@@ -345,7 +370,12 @@ mod tests {
         let clone = clones.join(name);
         run(
             root,
-            &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()],
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
         );
         run(&clone, &["config", "user.email", "t@t"]);
         run(&clone, &["config", "user.name", "t"]);
@@ -385,7 +415,10 @@ mod tests {
         assert_eq!(outcome.verdict, Verdict::Dirty, "{outcome:?}");
         assert!(outcome.detail.contains("Cargo.lock"), "{}", outcome.detail);
         assert_eq!(head(&dirty), before);
-        assert_eq!(std::fs::read_to_string(dirty.join("Cargo.lock")).unwrap(), "wip\n");
+        assert_eq!(
+            std::fs::read_to_string(dirty.join("Cargo.lock")).unwrap(),
+            "wip\n"
+        );
 
         // stale-lockfile: an old Cargo.lock regen is restored, then synced.
         let (origin, lockfile) = fixture(root, "lockfile");
@@ -451,12 +484,22 @@ mod tests {
         run(&clone, &["fetch", "-q"]);
         let before = head(&clone);
         let outcome = sync_clone(&clone, true, SystemTime::now());
-        assert!(outcome.detail.contains("would fast-forward 1"), "{outcome:?}");
+        assert!(
+            outcome.detail.contains("would fast-forward 1"),
+            "{outcome:?}"
+        );
         assert_eq!(head(&clone), before);
 
         run(
             &clone,
-            &["worktree", "add", "-q", root.join("ws/dry-wt").to_str().unwrap(), "-b", "t"],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                root.join("ws/dry-wt").to_str().unwrap(),
+                "-b",
+                "t",
+            ],
         );
         let clones = workspace_clones(&root.join("ws")).unwrap();
         assert_eq!(clones, vec![clone]);

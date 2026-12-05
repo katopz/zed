@@ -118,7 +118,7 @@ pub struct RunEnvironment {
     pub baseline_sha: Option<String>,
     #[serde(default)]
     pub manifest_blake3: Option<String>,
- /// Contention verdict at start (`None` on older records): a timed cell
+    /// Contention verdict at start (`None` on older records): a timed cell
     /// that did not start QUIET is suspect regardless of its numbers.
     #[serde(default)]
     pub quiet_at_start: Option<bool>,
