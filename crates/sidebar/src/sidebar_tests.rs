@@ -7424,6 +7424,95 @@ async fn test_most_recently_pinned_member_heads_its_continuation_chain(cx: &mut 
 }
 
 #[gpui::test]
+async fn test_chain_head_follows_a_member_whose_wake_is_armed_then_cleared(
+    cx: &mut TestAppContext,
+) {
+    // The head tracks live state, not just recency: an older member parked on
+    // a wake takes the head over a newer idle one, and gives it back once the
+    // wake is gone, so a folded row's title is the member that is active.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let older_session = acp::SessionId::new(Arc::from("older-member"));
+    let newer_session = acp::SessionId::new(Arc::from("newer-idle"));
+    save_thread_metadata(
+        older_session.clone(),
+        Some("Older Member".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    save_thread_metadata(
+        newer_session.clone(),
+        Some("Newer Idle".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 2, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    let newer_thread_id = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&newer_session)
+            .expect("newer thread")
+            .thread_id
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(newer_thread_id, older_session.clone(), cx)
+        });
+    });
+    cx.run_until_parked();
+    let head_row = |cx: &mut gpui::VisualTestContext| visible_entries_as_strings(&sidebar, cx);
+
+    let entries = head_row(cx);
+    assert!(
+        entries[1].contains("Newer Idle"),
+        "with nothing active the newest member heads, got {entries:?}"
+    );
+
+    publish_mail_inboxes(
+        &sidebar,
+        sidebar.entity_id(),
+        agent::AgentInboxes {
+            scheduled: HashMap::from_iter([(
+                agent::native_thread_mail_name(&older_session),
+                Utc::now() + chrono::Duration::hours(1),
+            )]),
+            ..Default::default()
+        },
+        cx,
+    );
+    let entries = head_row(cx);
+    assert!(
+        entries[1].contains("Older Member"),
+        "the member parked on a wake heads the chain, got {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|row| row.contains("Newer Idle")),
+        "the idle member folds under it, got {entries:?}"
+    );
+
+    publish_mail_inboxes(
+        &sidebar,
+        sidebar.entity_id(),
+        agent::AgentInboxes::default(),
+        cx,
+    );
+    let entries = head_row(cx);
+    assert!(
+        entries[1].contains("Newer Idle"),
+        "once the wake is gone the newest member heads again, got {entries:?}"
+    );
+}
+
+#[gpui::test]
 async fn test_running_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
     // The reported bug: a folded chain was headed by its newest (idle) thread
     // wearing a hidden member's running icon. The running member must head
