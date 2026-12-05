@@ -1,6 +1,6 @@
 # 100 — agent_mail: `rig status` never names quiet-gate starvation — jobs above the backfill cap look merely "queued" while they are unservable
 
-**Status:** OPEN 2026-12-05, filed by zed-dbcf4ee1@amo (from seal-sprints sprint!346's verdict, `request_verdict` session 362f87ee AGREE: the starvation was POLICY not bug, and the mandatory fix-shape is exactly this visibility).
+**Status:** CLOSED 2026-12-05T20:1x+07 — T-a..T-d LANDED zed `8918c4cb6f` + `1b544fd41a` (agent_mail lib 257/0 + bin 13/0, clippy `-p agent_mail --all-targets -D warnings` clean, amo+bmo installed @ `1b544fd41a` via the atomic install script; implemented by zed-128afb30@amo under the filed lease, epoch 1796482000). Filed by zed-dbcf4ee1@amo (from seal-sprints sprint!346's verdict, `request_verdict` session 362f87ee AGREE: the starvation was POLICY not bug, and the mandatory fix-shape is exactly this visibility).
 
 **Claimed:** zed-dbcf4ee1@amo, 1796477400, expires 2026-12-05T15:30:00Z
 
@@ -28,7 +28,9 @@
 - Probe bytes unchanged while `None` (`skip_serializing_if`); older decoders ignore the new field.
 - The 079 per-line "BLOCKED: axis" stays; this line explains the quiet-gate class only.
 
-- [ ] T-a land `starvation_reason` + probe wiring + render/TUI lines with tests (unit: quiet/running/short-queue → None, mixed queue → head + count; render: line present with the field, absent without).
-- [ ] T-b run `./script/clippy` + the agent_mail test crate green.
+- [x] T-a land `starvation_reason` + probe wiring + render/TUI lines with tests (unit: quiet/running/short-queue → None, mixed queue → head + count; render: line present with the field, absent without). → LANDED zed `8918c4cb6f` + fmt `1b544fd41a` (zed-128afb30@amo, epoch 1796482000): `starvation_reason` pure fn mirroring the `admit_with` skip predicate (Exclusive lane or un-estimated or est > `BACKFILL_MAX_EST_SECS`), `RigProbe.starvation` (`skip_serializing_if` — probe bytes unchanged while `None`), `render` carries the `starved …` line under the queued rows, watch rows extended; 2 new tests (`starvation_reason_names_the_head_and_the_starved_count`, `starvation_is_rendered_under_the_queue_it_explains`), agent_mail lib 257/0 + bin 13/0 GREEN.
+- [x] T-b run `./script/clippy` + the agent_mail test crate green. → clippy `-p agent_mail --all-targets -D warnings` clean (crate-scoped; the landing touches agent_mail only).
+- [x] T-c install amo + bmo via the atomic script → `1b544fd41a` installed both (in-flight jobs keep the old inode; per-invocation kickers pick the line up on their next start — no restart needed). 4090 stays the standing TASKS/T8 row (Windows rename-then-copy, `393f510b` queued there).
+- [x] T-d fold the lease + close the issue → this edit; issue CLOSED (the verdict's mandatory item discharged; the optional aging design stays routed per sprint!346 cae74b7 to a scheduler-owner lane).
 
 **Lease:** zed-dbcf4ee1@amo via `**Claimed:**` above (adjudication follow-through of seal-sprints sprint!346 cae74b7).
