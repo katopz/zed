@@ -9,6 +9,7 @@ use prompt_store::{BuiltInPrompt, PromptId, PromptStore};
 use settings::Settings;
 use std::path::PathBuf;
 use ui::prelude::*;
+use util::ResultExt as _;
 use workspace::PathList;
 
 use crate::thread_metadata_store::ThreadMetadataStore;
@@ -1236,6 +1237,42 @@ fn run_auto_prompt(
         }
     }
 
+    // A turn that ended with mail still coming (a wake it armed, a delivery
+    // scheduled to its inbox) already chose when it resumes; a continuation on
+    // top would run a second, diverging line of work and burn tokens while
+    // the first waits. Only ordinary turn ends: a MaxTokens stop still needs
+    // the overflow fork, or the wake lands in a full window. The registry
+    // check (wakes armed from this Zed are recorded at send time) runs here,
+    // before `Processing` paints; the spool check for CLI-armed wakes and
+    // Claude sessions' hook-registered inboxes runs first thing in the task.
+    let wake_gate = (!is_manual && matches!(stop_reason, acp::StopReason::EndTurn)).then(|| {
+        let session_id = thread.read(cx).session_id().clone();
+        let inboxes = cx.try_global::<agent::MailInboxes>();
+        let now = chrono::Utc::now();
+        if let Some(wake) = inboxes
+            .and_then(|inboxes| inboxes.scheduled_wake(&session_id))
+            .filter(|wake| wake.due > now && !wake.is_overdue(now))
+        {
+            return Err(wake.due);
+        }
+        let inbox = inboxes
+            .and_then(|inboxes| inboxes.live_inbox(&session_id))
+            .map(str::to_string)
+            .unwrap_or_else(|| agent::native_thread_mail_name(&session_id));
+        Ok((session_id.to_string(), inbox))
+    });
+    let wake_gate = match wake_gate {
+        Some(Err(due)) => {
+            log::info!(
+                "[auto_prompt] wake armed for {due} — thread is waiting, not stalled; no continuation (session={})",
+                thread.read(cx).session_id()
+            );
+            return None;
+        }
+        Some(Ok(names)) => Some(names),
+        None => None,
+    };
+
     if matches!(stop_reason, acp::StopReason::MaxTokens) {
         log::warn!(
             "[auto_prompt] stop_reason=MaxTokens — decide classifies window-full (orchestrator summary → fork) vs output-cap (same-thread resume)",
@@ -1291,6 +1328,31 @@ fn run_auto_prompt(
                 dispatch_action(fallback, _view, window, cx);
             });
             return;
+        }
+
+        if let Some((session_id, inbox)) = wake_gate {
+            let due = cx
+                .background_spawn(async move {
+                    let mailroom = agent_mail::Mailroom::from_env().ok()?;
+                    agent_mail::session_record::pending_wake(
+                        &mailroom,
+                        &session_id,
+                        &[inbox],
+                        chrono::Utc::now(),
+                    )
+                })
+                .await;
+            if let Some(due) = due {
+                log::info!(
+                    "[auto_prompt] mail scheduled for {due} — thread is waiting, not stalled; no continuation"
+                );
+                _view
+                    .update_in(cx, |cv, _window, cx| {
+                        reset_auto_prompt_state(cv, cx);
+                    })
+                    .log_err();
+                return;
+            }
         }
 
         let decision = if is_claude_agent_for_task {

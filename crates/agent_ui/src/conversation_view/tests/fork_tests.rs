@@ -1064,6 +1064,66 @@ async fn test_auto_prompt_waits_for_background_terminal(cx: &mut TestAppContext)
     );
 }
 
+/// A turn that ends with a wake armed for the thread's inbox already chose
+/// when it resumes: auto-prompt must not start a continuation beside it.
+#[gpui::test]
+async fn test_auto_prompt_skips_a_turn_that_ended_with_a_wake_armed(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let connection = StubAgentConnection::new();
+    let (conversation_view, cx) =
+        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+    add_to_workspace(conversation_view.clone(), cx);
+    active_thread(&conversation_view, cx).update(cx, |view, cx| {
+        view.fork.auto_prompt_enabled = true;
+        cx.notify();
+    });
+
+    message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+        editor.set_text("arm a wake and stop", window, cx);
+    });
+    active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+    cx.run_until_parked();
+
+    let session_id = active_thread(&conversation_view, cx)
+        .read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+    let agent = conversation_view.entity_id();
+    cx.update(|_, cx| {
+        if !cx.has_global::<agent::MailInboxes>() {
+            cx.set_global(agent::MailInboxes::default());
+        }
+        cx.update_global::<agent::MailInboxes, ()>(|registry, _| {
+            registry.test_publish(
+                agent,
+                agent::AgentInboxes {
+                    scheduled: collections::HashMap::from_iter([(
+                        agent::native_thread_mail_name(&session_id),
+                        chrono::Utc::now() + chrono::Duration::hours(1),
+                    )]),
+                    ..Default::default()
+                },
+            );
+        });
+    });
+
+    cx.update(|_, _cx| {
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    });
+    cx.run_until_parked();
+
+    active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+        assert!(
+            view.fork._auto_prompt_task.is_none(),
+            "no continuation task may start while a wake is armed"
+        );
+        assert_eq!(
+            view.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::Idle,
+            "the chain stays idle; the wake resumes the thread"
+        );
+    });
+}
+
 /// Override the watchdog config for THIS test's app only. The env-var
 /// route is process-global: tests running in parallel threads of one
 /// binary race their config loads against a sibling's `set_var` and arm

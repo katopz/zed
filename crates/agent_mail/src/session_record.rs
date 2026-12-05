@@ -59,6 +59,35 @@ pub struct SessionSighting<'a> {
     pub event: SessionEvent,
 }
 
+/// Soonest mail still to come for any inbox a session answers as:
+/// `known_names` (e.g. a native Zed thread's derived inbox) plus every name
+/// its session record carries (a Claude session's hook-registered names).
+/// That mail will wake the session, so a turn that ended with it armed is
+/// waiting, not stalled. Only rows due after `now` count: a wake past due
+/// that nobody delivered must not read as one still coming, or whatever
+/// keys on this would wait forever.
+pub fn pending_wake(
+    mailroom: &Mailroom,
+    session_id: &str,
+    known_names: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let mut names = known_names.to_vec();
+    if let Some(record) = SessionStore::for_mailroom(mailroom).load(session_id) {
+        names.extend(record.names);
+    }
+    names.sort();
+    names.dedup();
+    mailroom
+        .scheduled(&names)
+        .iter()
+        .filter_map(|envelope| envelope.deliver_at.as_deref())
+        .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .filter(|at| *at > now)
+        .min()
+}
+
 pub struct SessionStore {
     dir: PathBuf,
 }
@@ -363,6 +392,50 @@ impl SessionLiveness<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_wake_reads_record_names_and_ignores_past_due_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        let now = chrono::Utc::now();
+        let names = vec!["zed-cc".to_string()];
+        SessionStore::for_mailroom(&room)
+            .record(&sighting("s-1", &names, "/work", SessionEvent::Start), now)
+            .unwrap();
+        let schedule = |to: &str, at: chrono::DateTime<chrono::Utc>| {
+            let mut envelope = room
+                .compose(
+                    &crate::Address::parse(to).unwrap(),
+                    "me",
+                    "wake".into(),
+                    None,
+                )
+                .unwrap();
+            envelope.deliver_at = Some(at.to_rfc3339());
+            room.send(&envelope).unwrap();
+        };
+
+        assert_eq!(pending_wake(&room, "s-1", &[], now), None);
+        schedule("zed-cc", now - chrono::Duration::minutes(5));
+        assert_eq!(
+            pending_wake(&room, "s-1", &[], now),
+            None,
+            "a past-due row nobody claimed is not a wake still coming"
+        );
+        let due = now + chrono::Duration::hours(1);
+        schedule("zed-cc", due);
+        let found = pending_wake(&room, "s-1", &[], now).expect("record name's wake");
+        assert_eq!(found.timestamp(), due.timestamp());
+
+        let native = vec!["zed-native".to_string()];
+        let sooner = now + chrono::Duration::minutes(10);
+        schedule("zed-native", sooner);
+        let found = pending_wake(&room, "unrecorded", &native, now).expect("known name's wake");
+        assert_eq!(found.timestamp(), sooner.timestamp());
+        let found = pending_wake(&room, "s-1", &native, now).expect("soonest of both");
+        assert_eq!(found.timestamp(), sooner.timestamp());
+    }
 
     fn sighting<'a>(
         session_id: &'a str,
