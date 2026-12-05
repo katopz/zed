@@ -1,5 +1,5 @@
 use super::*;
-use acp_thread::{AgentConnection as _, AcpThread, PermissionOptions, StubAgentConnection};
+use acp_thread::{AcpThread, AgentConnection as _, PermissionOptions, StubAgentConnection};
 use agent::ThreadStore;
 use agent_client_protocol::schema::{v1 as acp_v1, v2 as acp_v2};
 use agent_settings::AgentSettings;
@@ -4667,7 +4667,9 @@ async fn test_live_thread_status_transitions_update_sidebar_icons(cx: &mut TestA
 
     cx.update(|_, _| {
         finish
-            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::MaxTokens)))
+            .send(Ok(acp_v1::PromptResponse::new(
+                acp_v1::StopReason::MaxTokens,
+            )))
             .expect("turn is running");
     });
     cx.run_until_parked();
@@ -6716,9 +6718,7 @@ fn thread_row(
                     .values()
                     .find(|thread| thread.metadata.session_id.as_ref() == Some(session_id))
             })
-            .unwrap_or_else(|| {
-                panic!("no sidebar row for session {session_id:?}")
-            });
+            .unwrap_or_else(|| panic!("no sidebar row for session {session_id:?}"));
         (
             thread.status,
             thread.is_live,
@@ -6807,7 +6807,12 @@ async fn test_armed_wake_renders_waiting_in_the_live_list_and_clears_when_it_lea
     assert!(!overdue, "a future wake is not overdue");
 
     // The wake fires (or is cancelled): the spool no longer holds it.
-    publish_mail_inboxes(&sidebar, sidebar.entity_id(), agent::AgentInboxes::default(), cx);
+    publish_mail_inboxes(
+        &sidebar,
+        sidebar.entity_id(),
+        agent::AgentInboxes::default(),
+        cx,
+    );
     let (status, _, detail, overdue) = thread_row(&sidebar, &session_id, cx);
     assert_eq!(status, AgentThreadStatus::Completed, "{status:?}");
     assert_eq!(detail, None);
@@ -6848,7 +6853,10 @@ async fn test_armed_wake_for_a_thread_that_is_not_live_reads_as_parked_or_overdu
         &sidebar,
         sidebar.entity_id(),
         agent::AgentInboxes {
-            scheduled: HashMap::from_iter([(inbox.clone(), Utc::now() + chrono::Duration::hours(3))]),
+            scheduled: HashMap::from_iter([(
+                inbox.clone(),
+                Utc::now() + chrono::Duration::hours(3),
+            )]),
             ..Default::default()
         },
         cx,
@@ -6867,7 +6875,10 @@ async fn test_armed_wake_for_a_thread_that_is_not_live_reads_as_parked_or_overdu
         &sidebar,
         sidebar.entity_id(),
         agent::AgentInboxes {
-            scheduled: HashMap::from_iter([(inbox.clone(), Utc::now() - chrono::Duration::minutes(5))]),
+            scheduled: HashMap::from_iter([(
+                inbox.clone(),
+                Utc::now() - chrono::Duration::minutes(5),
+            )]),
             undelivered: HashMap::from_iter([(inbox, Utc::now() - chrono::Duration::minutes(5))]),
             ..Default::default()
         },
@@ -6883,7 +6894,10 @@ async fn test_armed_wake_for_a_thread_that_is_not_live_reads_as_parked_or_overdu
 /// The real native agent behind the panel's connection store — the agent its
 /// mail poller publishes under, and the one the sidebar looks view-less
 /// sessions up by.
-fn panel_native_agent(panel: &Entity<AgentPanel>, cx: &mut gpui::VisualTestContext) -> Entity<agent::NativeAgent> {
+fn panel_native_agent(
+    panel: &Entity<AgentPanel>,
+    cx: &mut gpui::VisualTestContext,
+) -> Entity<agent::NativeAgent> {
     // The panel connects asynchronously; let the connection land.
     cx.run_until_parked();
     panel.read_with(cx, |panel, cx| {
@@ -7095,9 +7109,7 @@ async fn test_view_less_thread_error_clears_on_its_next_turn(cx: &mut TestAppCon
 /// of its last turn forever — it never runs again, its continuation took over.
 /// That error is history and must stay on its own row, not on the head.
 #[gpui::test]
-async fn test_folded_chain_does_not_show_a_hidden_threads_old_error(
-    cx: &mut TestAppContext,
-) {
+async fn test_folded_chain_does_not_show_a_hidden_threads_old_error(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -7340,6 +7352,75 @@ async fn test_pinned_member_heads_its_continuation_chain(cx: &mut TestAppContext
         roles.get(&cont_thread_id),
         Some(&continuation_chains::ContinuationRow::Child)
     );
+}
+
+#[gpui::test]
+async fn test_most_recently_pinned_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
+    // Two pinned members of one chain: the most recently pinned heads it, even
+    // when the other pin has more recent activity (pinned rows order by pin
+    // time, as in the top-level list).
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let now = Utc::now();
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("old-pin")),
+        Some("Old Pin Recent Activity".into()),
+        now - chrono::Duration::minutes(10),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("new-pin")),
+        Some("New Pin Old Activity".into()),
+        now - chrono::Duration::hours(2),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    set_pinned_at("old-pin", Some(now - chrono::Duration::hours(3)), cx);
+    set_pinned_at("new-pin", Some(now - chrono::Duration::minutes(1)), cx);
+    let new_pin_thread_id = cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let store = store.read(cx);
+        store
+            .entry_by_session(&acp::SessionId::new(Arc::from("new-pin")))
+            .expect("new pin thread")
+            .thread_id
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(
+                new_pin_thread_id,
+                acp::SessionId::new(Arc::from("old-pin")),
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries[1].contains("New Pin Old Activity"),
+        "the most recently pinned member heads the chain, got {entries:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|row| row.contains("Old Pin Recent Activity")),
+        "the older pin folds under the head, got {entries:?}"
+    );
+    let roles = sidebar.read_with(cx, |sidebar, _| sidebar.contents.continuation_rows.clone());
+    assert!(matches!(
+        roles.get(&new_pin_thread_id),
+        Some(continuation_chains::ContinuationRow::Head { .. })
+    ));
 }
 
 #[gpui::test]
@@ -17753,7 +17834,10 @@ fn test_folded_chain_surfaces_the_most_urgent_status() {
     assert_eq!(
         chain_status(
             AgentThreadStatus::Completed,
-            [AgentThreadStatus::WaitingForConfirmation, AgentThreadStatus::Running]
+            [
+                AgentThreadStatus::WaitingForConfirmation,
+                AgentThreadStatus::Running
+            ]
         ),
         AgentThreadStatus::WaitingForConfirmation
     );

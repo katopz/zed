@@ -2368,10 +2368,12 @@ impl Sidebar {
                     continue;
                 };
                 let thread = thread_view.read(cx).thread.clone();
-                self._live_thread_status_observations.push(cx.observe(&thread,
+                self._live_thread_status_observations.push(cx.observe(
+                    &thread,
                     |this, _thread, cx| {
                         this.schedule_update_entries(false, cx);
-                    }));
+                    },
+                ));
             }
         }
     }
@@ -9068,7 +9070,9 @@ fn all_thread_infos_for_workspace(
         })
         .unwrap_or_default();
 
-    Some(threads.into_iter().chain(viewless)).into_iter().flatten()
+    Some(threads.into_iter().chain(viewless))
+        .into_iter()
+        .flatten()
 }
 
 pub fn dump_workspace_info(

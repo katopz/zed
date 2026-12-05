@@ -50,12 +50,12 @@ pub(crate) fn chain_status(
     head: AgentThreadStatus,
     hidden: impl IntoIterator<Item = AgentThreadStatus>,
 ) -> AgentThreadStatus {
-    hidden
-        .into_iter()
-        .fold(head, |shown, status| match rollup_rank(status) > rollup_rank(shown) {
+    hidden.into_iter().fold(head, |shown, status| {
+        match rollup_rank(status) > rollup_rank(shown) {
             true => status,
             false => shown,
-        })
+        }
+    })
 }
 
 /// Ordering tier of a chain member, lower first: drafts (as in the list
@@ -80,7 +80,22 @@ pub(crate) fn member_tier(is_draft: bool, pinned: bool, status: AgentThreadStatu
 }
 
 fn thread_member_tier(thread: &ThreadEntry) -> u8 {
-    member_tier(thread.draft.is_some(), thread.metadata.pinned, thread.status)
+    member_tier(
+        thread.draft.is_some(),
+        thread.metadata.pinned,
+        thread.status,
+    )
+}
+
+/// Recency key inside a tier, newest first: pinned members order by when they
+/// were pinned (as pinned rows do in the top-level list), every other member
+/// by its display time. Without this, a just-pinned old member sorted below
+/// older pins that had more recent activity.
+pub(crate) fn member_recency(metadata: &ThreadMetadata) -> DateTime<Utc> {
+    match metadata.pinned {
+        true => Sidebar::thread_pin_time(metadata),
+        false => Sidebar::thread_display_time(metadata),
+    }
 }
 
 /// One continuation chain as a single sortable unit, represented by its
@@ -148,10 +163,7 @@ pub(crate) fn compute_chain_units(threads: Vec<Arc<ThreadEntry>>) -> Vec<ChainUn
         threads.sort_by(|left, right| {
             thread_member_tier(left)
                 .cmp(&thread_member_tier(right))
-                .then_with(|| {
-                    Sidebar::thread_display_time(&right.metadata)
-                        .cmp(&Sidebar::thread_display_time(&left.metadata))
-                })
+                .then_with(|| member_recency(&right.metadata).cmp(&member_recency(&left.metadata)))
         });
         let mut threads = threads.into_iter();
         let Some(head) = threads.next() else {
