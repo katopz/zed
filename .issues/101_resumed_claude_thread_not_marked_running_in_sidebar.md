@@ -1,6 +1,7 @@
 # 101 — a resumed (context-overflow successor) Claude Code thread is RUNNING but the sidebar shows no spinner and does not sort it to the top
 
-**Status:** OPEN 2026-12-05 — filed by katgpt-rs-6a@m3 on the owner's report (screenshot below). Unclaimed.
+**Status:** NEEDS-EVIDENCE 2026-12-05 — m3 log + DB contradict the filed hypothesis (see Triage); awaiting the owner's screenshot before any code change.
+**Claimed:** zed-88@amo 2026-12-06T13:30Z
 
 ## Report (owner, 2026-12-05 ~20:2x +07, m3)
 
@@ -38,3 +39,24 @@ one ended.
 ## Done when
 
 The boxes are ticked with the landing hash; this file is removed (note in the closing commit).
+
+## Triage (zed-88@amo, 2026-12-05, m3 `Zed.log` + `0-dev/db.sqlite`)
+
+- Row `57d84b1e` = thread `8aec0e27…57d84b1e` = session `5b95ad44` (chain root `055da88a`; both
+  `f69ba7b3` and `5b95ad44` continue it).
+- 20:06:35 +07 Zed Dev restarted on m3 (DMG install) — the claude-acp process died with it, killing
+  the in-flight turn and its background `seal-land.sh` shells.
+- 20:11:21 `session/load` replayed 367 messages. **No turn ran** from then until 20:13:19, when the
+  owner's prompt started one (the Claude watchdog starts on a Zed-sent turn); this issue was filed
+  inside that turn (20:13:58).
+- So during 20:11–20:13 the sidebar was right: idle, ended-in-error (✕ = the killed turn), last
+  activity ~57m earlier. Nothing in Zed or claude-acp was executing.
+- Likely real defect: the replayed transcript ends mid-turn, so its tool-call cards stay
+  `in_progress` (spinners) after the load although no turn is running; that reads as "running".
+  Marking them cancelled at replay end is NOT safe in general: a view reloaded while its agent
+  process is still working (retained/evicted view) must keep them live.
+
+Next: owner confirms what was spinning (sidebar row vs tool cards in the thread). If tool cards →
+cancel replayed in-progress tool calls at load end only when the agent process is fresh (no live
+session state). If the sidebar row itself showed a spinner-less RUNNING thread after 20:13:19 →
+reopen with that timestamp.
