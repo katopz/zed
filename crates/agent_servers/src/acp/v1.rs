@@ -1017,6 +1017,9 @@ impl AcpConnection {
                 cx,
             )
         });
+        if replays_history {
+            thread.update(cx, |thread, _| thread.set_replaying_history(true));
+        }
         self.register_session(session_id.clone(), &thread, None, None, None, cx);
 
         // The connection owns this task, so retaining the thread (which owns the
@@ -1093,6 +1096,7 @@ impl AcpConnection {
                         }
                         if replays_history {
                             loaded_thread.update(cx, |thread, cx| {
+                                thread.set_replaying_history(false);
                                 thread.invalidate_replayed_subagent_state(cx)
                             });
                         }

@@ -3526,6 +3526,23 @@ struct RunningTurn {
     send_task: Task<()>,
 }
 
+/// How long an agent-initiated turn may go without an update before it reads
+/// as ended. The agent never says so: no prompt request is open to answer.
+const UNPROMPTED_TURN_QUIET: Duration = Duration::from_secs(20);
+/// A tool call still marked running holds the turn open up to this long (a
+/// long build sends nothing while it runs); past it the call is presumed dead.
+const UNPROMPTED_TURN_MAX_QUIET: Duration = Duration::from_secs(30 * 60);
+const UNPROMPTED_TURN_POLL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct UnpromptedTurn {
+    active: bool,
+    /// Set while a load replays history: replayed updates are the past.
+    replaying_history: bool,
+    last_update: Option<Instant>,
+    watcher: Option<Task<()>>,
+}
+
 fn stop_reason_from_v1(reason: &acp_v1::StopReason) -> Option<acp_v2::StopReason> {
     Some(match reason {
         acp_v1::StopReason::EndTurn => acp_v2::StopReason::EndTurn,
@@ -3558,6 +3575,9 @@ pub struct AcpThread {
     shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
     turn_id: u32,
     running_turn: Option<RunningTurn>,
+    /// Fork: an agent-initiated turn on a completion transport (see
+    /// [`AcpThread::observe_unprompted_activity`]).
+    unprompted_turn: UnpromptedTurn,
     connection: Rc<dyn AgentConnection>,
     submissions: SessionSubmissions,
     activity: SessionActivity,
@@ -3929,6 +3949,7 @@ impl AcpThread {
             provisional_title: None,
             project,
             running_turn: None,
+            unprompted_turn: UnpromptedTurn::default(),
             turn_id: 0,
             submissions: SessionSubmissions::new(
                 receipt_submissions.map_or(SubmissionTransport::Completion, |transport| {
@@ -4801,6 +4822,110 @@ impl AcpThread {
     }
 
     pub fn handle_session_update(
+        &mut self,
+        update: acp_v1::SessionUpdate,
+        cx: &mut Context<Self>,
+    ) -> Result<(), acp_v1::Error> {
+        // Plan and tool-call updates trail a finished turn routinely, so they
+        // only keep an agent-initiated turn alive; new output starts one.
+        let agent_work = match &update {
+            acp_v1::SessionUpdate::AgentMessageChunk(_)
+            | acp_v1::SessionUpdate::AgentThoughtChunk(_)
+            | acp_v1::SessionUpdate::ToolCall(_) => Some(true),
+            acp_v1::SessionUpdate::ToolCallUpdate(_) | acp_v1::SessionUpdate::Plan(_) => {
+                Some(false)
+            }
+            _ => None,
+        };
+        self.apply_session_update(update, cx)?;
+        if let Some(starts_turn) = agent_work {
+            self.observe_unprompted_activity(starts_turn, cx);
+        }
+        Ok(())
+    }
+
+    /// Fork: whether a load is replaying this session's history, so its
+    /// updates are not mistaken for an agent-initiated turn.
+    pub fn set_replaying_history(&mut self, replaying: bool) {
+        self.unprompted_turn.replaying_history = replaying;
+    }
+
+    /// Fork: Claude Code starts turns on its own — a background shell
+    /// finishing re-wakes the session — and streams them with no prompt
+    /// request open. A completion transport derives Running only from Zed's own
+    /// prompts, so such a turn showed no spinner anywhere. Agent work arriving
+    /// while idle is shown as a running turn until the agent goes quiet.
+    fn observe_unprompted_activity(&mut self, starts_turn: bool, cx: &mut Context<Self>) {
+        if self.uses_reported_activity()
+            || self.unprompted_turn.replaying_history
+            || self.running_turn.is_some()
+        {
+            return;
+        }
+        if self.unprompted_turn.active {
+            self.unprompted_turn.last_update = Some(cx.background_executor().now());
+            return;
+        }
+        if !starts_turn || self.foreground_activity() != ForegroundActivity::Idle {
+            return;
+        }
+        self.unprompted_turn.last_update = Some(cx.background_executor().now());
+        self.unprompted_turn.active = true;
+        self.set_foreground_state(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx,
+        );
+        cx.emit(AcpThreadEvent::StatusChanged);
+        self.unprompted_turn.watcher = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UNPROMPTED_TURN_POLL).await;
+                match this.update(cx, |this, cx| this.settle_unprompted_turn(cx)) {
+                    Ok(false) => continue,
+                    Ok(true) | Err(_) => break,
+                }
+            }
+        }));
+    }
+
+    /// Ends the agent-initiated turn once it has gone quiet. Returns whether
+    /// there is nothing left to watch.
+    fn settle_unprompted_turn(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.unprompted_turn.active {
+            return true;
+        }
+        if self.running_turn.is_some() {
+            // A prompt from Zed took the turn over; its response ends it.
+            self.unprompted_turn.active = false;
+            return true;
+        }
+        let now = cx.background_executor().now();
+        let quiet = self
+            .unprompted_turn
+            .last_update
+            .map_or(UNPROMPTED_TURN_MAX_QUIET, |last| {
+                now.saturating_duration_since(last)
+            });
+        let holds_open = self.has_in_progress_tool_calls() && quiet < UNPROMPTED_TURN_MAX_QUIET;
+        if quiet < UNPROMPTED_TURN_QUIET || holds_open {
+            return false;
+        }
+        self.end_unprompted_turn(cx);
+        true
+    }
+
+    fn end_unprompted_turn(&mut self, cx: &mut Context<Self>) {
+        self.unprompted_turn.active = false;
+        self.flush_streaming_text(cx);
+        if self.foreground_activity() == ForegroundActivity::Running {
+            self.set_foreground_state(
+                acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+                cx,
+            );
+            cx.emit(AcpThreadEvent::StatusChanged);
+        }
+    }
+
+    fn apply_session_update(
         &mut self,
         update: acp_v1::SessionUpdate,
         cx: &mut Context<Self>,
@@ -7227,6 +7352,8 @@ impl AcpThread {
                 }
             }),
         });
+        // This prompt's response now ends the turn, not the agent going quiet.
+        self.unprompted_turn.active = false;
         self.set_foreground_state(
             acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
             cx,
@@ -7420,12 +7547,22 @@ impl AcpThread {
                     .context("Agent connection lost before cancellation was confirmed")
             }));
         }
-        if self.running_turn.is_some() {
+        // A follow-up prompt must not abort an agent-initiated turn: the agent
+        // queues it, and the prompt's own turn takes the status over.
+        let stops_unprompted_turn = self.unprompted_turn.active
+            && self.running_turn.is_none()
+            && matches!(permission_outcome, RequestPermissionOutcome::Cancelled);
+        if self.running_turn.is_some() || stops_unprompted_turn {
             self.connection.cancel(self.session_id(), cx)?;
         }
         self.cancel_outstanding_elicitations(cx);
 
         let Some(turn) = self.running_turn.take() else {
+            if stops_unprompted_turn {
+                self.mark_pending_entries_as_canceled(permission_outcome, cx);
+                self.end_unprompted_turn(cx);
+                return Ok(Task::ready(Ok(())));
+            }
             let request_ids = self.permission_requests.keys().copied().collect::<Vec<_>>();
             for id in request_ids {
                 self.cancel_permission_request_with_outcome(id, permission_outcome.clone(), cx);
@@ -25273,5 +25410,127 @@ mod tests {
             .expect("backend should still be running");
         request.await.expect("turn should complete");
         assert_eq!(cx.active_idle_sleep_preventions(), 0);
+    }
+
+    async fn unprompted_test_thread(
+        cx: &mut TestAppContext,
+    ) -> (Rc<StubAgentConnection>, Entity<AcpThread>) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("legacy session");
+        (connection, thread)
+    }
+
+    fn agent_chunk(thread: &Entity<AcpThread>, text: &str, cx: &mut TestAppContext) {
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        text.into(),
+                    )),
+                    cx,
+                )
+                .unwrap();
+        });
+    }
+
+    fn thread_status(thread: &Entity<AcpThread>, cx: &mut TestAppContext) -> ThreadStatus {
+        thread.read_with(cx, |thread, _| thread.status())
+    }
+
+    /// Fork: Claude Code re-wakes itself when a background shell finishes and
+    /// streams that turn with no prompt from Zed. It read as idle: no spinner
+    /// in the thread, the sidebar, or the project header.
+    #[gpui::test]
+    async fn test_agent_initiated_turn_runs_until_the_agent_goes_quiet(cx: &mut TestAppContext) {
+        let (_connection, thread) = unprompted_test_thread(cx).await;
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
+
+        agent_chunk(&thread, "background task finished; ", cx);
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Generating);
+
+        cx.executor().advance_clock(UNPROMPTED_TURN_QUIET / 2);
+        agent_chunk(&thread, "continuing", cx);
+        cx.executor()
+            .advance_clock(UNPROMPTED_TURN_QUIET / 2 + UNPROMPTED_TURN_POLL);
+        cx.run_until_parked();
+        assert_eq!(
+            thread_status(&thread, cx),
+            ThreadStatus::Generating,
+            "each update restarts the quiet window"
+        );
+
+        cx.executor()
+            .advance_clock(UNPROMPTED_TURN_QUIET + UNPROMPTED_TURN_POLL);
+        cx.run_until_parked();
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
+    }
+
+    #[gpui::test]
+    async fn test_a_trailing_plan_update_does_not_start_a_turn(cx: &mut TestAppContext) {
+        let (_connection, thread) = unprompted_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::Plan(acp_v1::Plan::new(vec![])), cx)
+                .unwrap();
+        });
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
+    }
+
+    #[gpui::test]
+    async fn test_replayed_history_is_not_an_agent_initiated_turn(cx: &mut TestAppContext) {
+        let (_connection, thread) = unprompted_test_thread(cx).await;
+        thread.update(cx, |thread, _| thread.set_replaying_history(true));
+        agent_chunk(&thread, "an old reply", cx);
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
+
+        thread.update(cx, |thread, _| thread.set_replaying_history(false));
+        agent_chunk(&thread, "a new one", cx);
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Generating);
+    }
+
+    #[gpui::test]
+    async fn test_stop_cancels_an_agent_initiated_turn_but_a_follow_up_does_not(
+        cx: &mut TestAppContext,
+    ) {
+        let (connection, thread) = unprompted_test_thread(cx).await;
+        agent_chunk(&thread, "working", cx);
+        connection.take_cancel_calls();
+
+        // A follow-up prompt is queued by the agent, not an abort.
+        let complete = connection.defer_next_prompt_response();
+        let follow_up = thread.update(cx, |thread, cx| thread.send(vec!["also".into()], cx));
+        cx.run_until_parked();
+        assert!(connection.take_cancel_calls().is_empty());
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Generating);
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("prompt pending");
+        follow_up.await.expect("follow-up turn");
+        cx.run_until_parked();
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
+
+        agent_chunk(&thread, "re-woken again", cx);
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Generating);
+        thread
+            .update(cx, |thread, cx| thread.cancel(cx))
+            .await
+            .expect("cancel");
+        assert_eq!(
+            connection.take_cancel_calls().len(),
+            1,
+            "Stop reaches the agent"
+        );
+        assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
     }
 }

@@ -16067,6 +16067,10 @@ pub(crate) mod tests {
             });
             let display_terminal = terminal.clone();
             thread.update(cx, |thread, cx| {
+                // Only the terminal card is under test; without this the
+                // unprompted tool call reads as an agent-initiated turn and
+                // shows the generation Stop button.
+                thread.set_replaying_history(true);
                 thread.on_terminal_provider_event(
                     acp_thread::TerminalProviderEvent::Created {
                         terminal_id: terminal_id.clone(),
@@ -21059,6 +21063,8 @@ pub(crate) mod tests {
 
         let reply = "Long reply line.\n\n".repeat(200);
         let result = thread.update(cx, |thread, cx| -> Result<()> {
+            // Restored history, as a load replays it.
+            thread.set_replaying_history(true);
             for turn in 0..4 {
                 thread.handle_session_update(
                     acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
