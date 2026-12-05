@@ -913,16 +913,17 @@ pub(crate) fn looks_like_voluntary_summary(text: &str) -> bool {
 /// Detect auto_prompt's own ContextOverflow Phase 1 summary responses.
 ///
 /// When context overflows, auto_prompt sends:
-///   "Stop what you are doing and provide a concise summary of your progress.
-///    Include: (1) what was the original task, (2) what was accomplished,
-///    (3) what remains to be done, (4) the current state of any active plans."
+///   "Stop what you are doing and provide a concise summary of your progress
+///    under a `## Summary` heading: (1) original task, (2) accomplished,
+///    (3) what remains, (4) active plan state, (5) suggested next actions."
 ///
 /// The worker responds with a structured summary that naturally has "What Remains"
 /// sections with unchecked items. Both `detect_remaining_work` and
 /// `llm_acknowledged_all_tasks_blocked` must skip these to avoid false positives.
 pub(crate) fn is_auto_prompt_summary_response(text: &str) -> bool {
     let lower = text.to_lowercase();
-    // Phase 1 prompt asks for exactly these 4 sections
+    // The first four of the Phase 1 prompt's five sections; (5) next
+    // actions adds no signal over them.
     let has_original_task = lower.contains("original task");
     let has_accomplished =
         lower.contains("what was accomplished") || lower.contains("accomplished");

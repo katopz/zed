@@ -65,7 +65,7 @@ fn fork_allowed() -> bool {
 
 /// Phase 1 request sent to the SAME thread — no `## 1/## 2/## 3` headers
 /// since the AI already has full conversation context. Raw instruction only.
-pub(crate) const CONTEXT_OVERFLOW_SUMMARY_PROMPT: &str = "Stop what you are doing and provide a concise summary of your progress. Include: (1) what was the original task, (2) what was accomplished, (3) what remains to be done, (4) the current state of any active plans (reference by filename). Be thorough — this summary will be used to continue in a fresh context. If nothing remains to be done, end the summary with a single line containing only <stop> so the chain halts instead of continuing.";
+pub(crate) const CONTEXT_OVERFLOW_SUMMARY_PROMPT: &str = "Stop what you are doing and provide a concise summary of your progress under a `## Summary` heading with these five parts: (1) original task; (2) accomplished (commits, files, decisions); (3) what remains (unchecked/deferred items + plan refs); (4) active plan state (`.plans/`/`.issues/` files in flight, by filename); (5) suggested next actions (one line per item in (3): why it is blocked/gated/sibling-owned + the concrete unblock — who, when, what; advisory only, never committed remaining work). Be thorough — this summary will be used to continue in a fresh context. If nothing remains to be done, end the summary with a single line containing only <stop> so the chain halts instead of continuing.";
 
 /// Same-thread continuation for a MaxTokens stop where the window still has
 /// room: the generation hit the model's OUTPUT cap, not the context window,
@@ -809,6 +809,26 @@ mod tests {
     use super::*;
     use crate::auto_prompt_tests::overflow_test_data;
     use crate::extract_decision_prompt;
+
+    #[test]
+    fn summary_prompt_asks_for_the_five_part_summary_format() {
+        // The successor thread and the remaining-work scan read this format;
+        // (5) next actions was once missing from the prompt.
+        for part in [
+            "## Summary",
+            "(1) original task",
+            "(2) accomplished",
+            "(3) what remains",
+            "(4) active plan state",
+            "(5) suggested next actions",
+            "<stop>",
+        ] {
+            assert!(
+                CONTEXT_OVERFLOW_SUMMARY_PROMPT.contains(part),
+                "summary prompt is missing {part:?}"
+            );
+        }
+    }
 
     #[test]
     fn fork_ceiling_refuses_after_the_budget_and_recovers_by_pruning() {
