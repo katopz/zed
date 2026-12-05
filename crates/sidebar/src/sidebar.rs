@@ -6230,6 +6230,13 @@ impl Sidebar {
         self.update_entries(cx);
     }
 
+    fn promote_to_separate_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.clear_continued_from(thread_id, cx);
+        });
+        self.update_entries(cx);
+    }
+
     fn toggle_pin_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         let pinned = ThreadMetadataStore::global(cx)
             .read(cx)
@@ -7234,10 +7241,15 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
-                    let is_pinned = ThreadMetadataStore::global(cx)
+                    let (is_pinned, is_continuation) = ThreadMetadataStore::global(cx)
                         .read(cx)
                         .entry(thread_id)
-                        .is_some_and(|metadata| metadata.pinned);
+                        .map_or((false, false), |metadata| {
+                            (
+                                metadata.pinned,
+                                metadata.continued_from_session_id.is_some(),
+                            )
+                        });
                     let mail_address = is_zed_thread
                         .then(|| {
                             Self::native_thread_mail_address(
@@ -7266,6 +7278,19 @@ impl Sidebar {
                                 }
                             },
                         );
+
+                        if is_continuation {
+                            menu = menu.entry("Promote to Separate Thread", None, {
+                                let sidebar = sidebar.clone();
+                                move |_window, cx| {
+                                    sidebar
+                                        .update(cx, |sidebar, cx| {
+                                            sidebar.promote_to_separate_thread(thread_id, cx);
+                                        })
+                                        .ok();
+                                }
+                            });
+                        }
 
                         menu = menu.entry("Rename Title", None, {
                             let sidebar = sidebar.clone();

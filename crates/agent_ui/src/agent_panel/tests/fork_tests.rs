@@ -518,7 +518,10 @@ async fn test_waiting_for_mail_thread_not_cleaned_up(cx: &mut TestAppContext) {
             .get(&thread_id_b)
             .expect("thread B still present")
             .clone();
-        let thread_view_entity = view.read(cx).root_thread_view().expect("thread B connected");
+        let thread_view_entity = view
+            .read(cx)
+            .root_thread_view()
+            .expect("thread B connected");
         thread_view_entity.update(cx, |tv, cx| {
             tv.thread.update(cx, |thread, cx| {
                 thread.set_waiting_for_mail(false, cx);

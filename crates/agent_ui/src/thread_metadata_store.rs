@@ -817,6 +817,24 @@ impl ThreadMetadataStore {
         self.save(metadata, cx);
     }
 
+    /// Detaches `thread_id` from the thread it continues, so it (and the
+    /// threads continuing it) stop folding under that chain. For a
+    /// continuation that has moved on to other work and got buried.
+    pub fn clear_continued_from(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.pending_continuations.remove(&thread_id);
+        let Some(existing) = self.entry(thread_id) else {
+            return;
+        };
+        if existing.continued_from_session_id.is_none() {
+            return;
+        }
+        let metadata = ThreadMetadata {
+            continued_from_session_id: None,
+            ..existing.clone()
+        };
+        self.save(metadata, cx);
+    }
+
     /// Reverse lookup: find the thread that continues from `session_id`
     /// (i.e. was created as a summary continuation of it). Returns the
     /// continuation thread's id + title if one exists.

@@ -7513,6 +7513,82 @@ async fn test_chain_head_follows_a_member_whose_wake_is_armed_then_cleared(
 }
 
 #[gpui::test]
+async fn test_promoting_a_member_splits_it_and_its_continuations_out_of_the_chain(
+    cx: &mut TestAppContext,
+) {
+    // Root <- Middle <- Tip. Middle moved on to other work, so the user
+    // promotes it: Middle and its continuation Tip become their own chain,
+    // and Root stands alone.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let sessions = ["root", "middle", "tip"].map(|name| acp::SessionId::new(Arc::from(name)));
+    for (day, (session, title)) in sessions.iter().zip(["Root", "Middle", "Tip"]).enumerate() {
+        save_thread_metadata(
+            session.clone(),
+            Some(title.into()),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, day as u32 + 1, 0, 0, 0).unwrap(),
+            None,
+            None,
+            &project,
+            cx,
+        );
+    }
+    cx.run_until_parked();
+    let [root_id, middle_id, tip_id] = sessions.clone().map(|session| {
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry_by_session(&session)
+                .expect("saved thread")
+                .thread_id
+        })
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(middle_id, sessions[0].clone(), cx);
+            store.set_continued_from(tip_id, sessions[1].clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx).len(),
+        2,
+        "one folded chain under the project header"
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.promote_to_separate_thread(middle_id, cx);
+    });
+    cx.run_until_parked();
+
+    // The new chain is headed by its newest member (Tip), Middle folds under it.
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(entries, vec!["v [my-project]", "  Tip", "  Root"]);
+    let roles = sidebar.read_with(cx, |sidebar, _| sidebar.contents.continuation_rows.clone());
+    assert_eq!(
+        roles.get(&tip_id),
+        Some(&continuation_chains::ContinuationRow::Head {
+            root: middle_id,
+            earlier: vec![middle_id],
+            expanded: false,
+        })
+    );
+    assert_eq!(roles.get(&root_id), None, "the old root stands alone");
+    let cleared = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(middle_id)
+            .expect("middle thread")
+            .continued_from_session_id
+            .clone()
+    });
+    assert_eq!(cleared, None, "the detach is stored, not just a view fold");
+}
+
+#[gpui::test]
 async fn test_running_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
     // The reported bug: a folded chain was headed by its newest (idle) thread
     // wearing a hidden member's running icon. The running member must head
