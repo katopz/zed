@@ -2343,10 +2343,8 @@ sshd 200 katopz  9u  IPv6 0xtw6     0t0  TCP *:22 (LISTEN)\n";
     fn starvation_is_rendered_under_the_queue_it_explains() {
         // Sprint!346 (issue 100): the starvation line rides the probe and
         // renders only when present; probes without it keep their bytes.
-        let rigs: crate::Rigs = serde_json::from_str(
-            r#"{"self":"amo","rigs":{"amo":{"ssh":[]}}}"#,
-        )
-        .unwrap();
+        let rigs: crate::Rigs =
+            serde_json::from_str(r#"{"self":"amo","rigs":{"amo":{"ssh":[]}}}"#).unwrap();
         let starved: RigProbe = serde_json::from_str(
             r##"{"rig":"amo","os":"macos","at":"","cores":30,"quiet":false,
                 "not_quiet_because":["2 contender(s)"],
