@@ -40,6 +40,8 @@ pub const ANY_NAME: &str = "_any";
 /// Broadcast inbox: `all@rig` reaches every agent on the rig. Never claimed;
 /// each reader keeps its own cursor, so each agent sees each broadcast once.
 pub const ALL_NAME: &str = "_all";
+/// Longest forward chain `deliver` follows (old → continuation → ...).
+const MAX_FORWARD_HOPS: usize = 8;
 /// A reader with no cursor yet (a new session) still sees broadcasts this recent.
 const BROADCAST_LOOKBACK: chrono::Duration = chrono::Duration::minutes(10);
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -618,7 +620,7 @@ impl Mailroom {
                 .map(|agent| validate_name(&agent.name).map(|name| name.to_string()))
                 .transpose()?
                 .unwrap_or_else(|| ANY_NAME.to_string()),
-            name => name.to_string(),
+            name => self.forward_target(name),
         };
         let resolved = (inbox_name != address.name).then_some(inbox_name.clone());
         // `*@rig` may resolve to a different inbox on each attempt, so the
@@ -1323,6 +1325,82 @@ impl Mailroom {
     /// Every name the Claude session `session_id` has had, recording
     /// `current` the first time it is seen. Session names are per process
     /// (a resume gets a new one); the session id survives the resume.
+    fn forward_path(&self, name: &str) -> PathBuf {
+        self.home.join("forward").join(name)
+    }
+
+    /// The inbox mail addressed to `name` lands in: `name` itself, or the end
+    /// of its forward chain. A thread continued into a new one (its context
+    /// ran out) forwards its inbox, so mail and wakes reach the thread doing
+    /// the work instead of the full one. Bounded and cycle-safe: a corrupt
+    /// chain resolves to the last name before the loop.
+    pub fn forward_target(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        let mut seen = vec![current.clone()];
+        for _ in 0..MAX_FORWARD_HOPS {
+            let Some(next) = fs::read_to_string(self.forward_path(&current))
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|next| validate_name(next).is_ok())
+            else {
+                break;
+            };
+            if seen.contains(&next) {
+                break;
+            }
+            seen.push(next.clone());
+            current = next;
+        }
+        current
+    }
+
+    /// Forwards `from`'s inbox to `to`: later mail resolves through it, and
+    /// mail already pending in `from` (`new/`, and scheduled `later/` rows —
+    /// armed wakes included) moves over now. Claimed history (`cur/`) stays.
+    /// Returns how many pending rows moved.
+    pub fn set_forward(&self, from: &str, to: &str) -> Result<usize> {
+        validate_name(from)?;
+        validate_name(to)?;
+        if from == to || [ANY_NAME, ALL_NAME].contains(&from) {
+            bail!("cannot forward inbox {from:?} to {to:?}");
+        }
+        if self.forward_target(to) == from {
+            bail!("forwarding {from:?} to {to:?} would make a cycle");
+        }
+        let dir = self.home.join("forward");
+        fs::create_dir_all(&dir)?;
+        let staged = dir.join(format!(".{from}.tmp"));
+        fs::write(&staged, format!("{to}\n"))?;
+        fs::rename(&staged, self.forward_path(from))?;
+
+        let target = self.inbox(&self.forward_target(to));
+        let mut moved = 0;
+        for sub in ["new", "later"] {
+            let Ok(entries) = fs::read_dir(self.inbox(from).join(sub)) else {
+                continue;
+            };
+            fs::create_dir_all(target.join(sub))?;
+            for entry in entries.flatten() {
+                // A concurrent claim may win the rename; either way it lands once.
+                if fs::rename(entry.path(), target.join(sub).join(entry.file_name())).is_ok() {
+                    moved += 1;
+                }
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Drops `from`'s forward, but only while it still points at `to` (a
+    /// newer forward someone else set is left alone).
+    pub fn clear_forward(&self, from: &str, to: &str) -> Result<()> {
+        validate_name(from)?;
+        let path = self.forward_path(from);
+        match fs::read_to_string(&path) {
+            Ok(current) if current.trim() == to => Ok(fs::remove_file(&path)?),
+            _ => Ok(()),
+        }
+    }
+
     pub fn session_aliases(&self, session_id: &str, current: Option<&str>) -> Vec<String> {
         if validate_name(session_id).is_err() {
             return Vec::new();
@@ -2013,6 +2091,42 @@ mod tests {
             room.compose(&to, "y", "a".repeat(MAX_BODY_BYTES + 1), None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn forwarded_inbox_moves_pending_mail_and_redirects_new_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let old = vec!["zed-old".to_string()];
+        let new = vec!["zed-new".to_string()];
+        let to_old = Address::parse("zed-old").unwrap();
+
+        let pending = room.compose(&to_old, "me", "before".into(), None).unwrap();
+        room.send(&pending).unwrap();
+        let mut wake = room.compose(&to_old, "me", "wake".into(), None).unwrap();
+        wake.deliver_at = Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+        room.send(&wake).unwrap();
+
+        assert_eq!(room.set_forward("zed-old", "zed-new").unwrap(), 2);
+        assert!(!room.has_mail(&old));
+        assert!(room.scheduled(&old).is_empty());
+        assert_eq!(room.scheduled(&new), vec![wake]);
+
+        let after = room.compose(&to_old, "me", "after".into(), None).unwrap();
+        let report = room.send(&after).unwrap();
+        assert_eq!(report.resolved_to.as_deref(), Some("zed-new"));
+        assert_eq!(room.claim(&new).unwrap(), vec![pending, after]);
+
+        // Chains resolve to the end; cycles are refused.
+        room.set_forward("zed-new", "zed-newer").unwrap();
+        assert_eq!(room.forward_target("zed-old"), "zed-newer");
+        assert!(room.set_forward("zed-newer", "zed-old").is_err());
+
+        // Clearing only drops a forward that still points where expected.
+        room.clear_forward("zed-new", "zed-other").unwrap();
+        assert_eq!(room.forward_target("zed-new"), "zed-newer");
+        room.clear_forward("zed-new", "zed-newer").unwrap();
+        assert_eq!(room.forward_target("zed-old"), "zed-new");
     }
 
     #[test]

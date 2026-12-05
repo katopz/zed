@@ -85,6 +85,17 @@ pub(crate) fn run_thread_metadata_migrations(connection: &db::sqlez::connection:
         .expect("thread metadata migrations should succeed");
 }
 
+/// A native thread's continuation link change, as agent-mail inbox names.
+#[derive(Debug, PartialEq, Eq)]
+struct MailForwardChange {
+    /// The thread's own inbox.
+    inbox: String,
+    /// The predecessor it no longer continues (its forward is dropped).
+    unlinked: Option<String>,
+    /// The predecessor it now continues (that inbox forwards here).
+    linked: Option<String>,
+}
+
 pub fn init(cx: &mut App) {
     ThreadMetadataStore::init_global(cx);
     let migration_task = migrate_thread_metadata(cx);
@@ -743,8 +754,79 @@ impl ThreadMetadataStore {
     }
 
     pub fn save(&mut self, metadata: ThreadMetadata, cx: &mut Context<Self>) {
+        let thread_id = metadata.thread_id;
+        let linked_before = self
+            .entry(thread_id)
+            .and_then(|existing| existing.continued_from_session_id.clone());
         self.save_internal(metadata);
+        self.sync_mail_forward(thread_id, linked_before, cx);
         cx.notify();
+    }
+
+    /// What a save changed in a native thread's continuation link, as inbox
+    /// names: `None` when nothing mail-relevant changed.
+    fn mail_forward_change(
+        &self,
+        thread_id: ThreadId,
+        linked_before: Option<acp::SessionId>,
+    ) -> Option<MailForwardChange> {
+        let thread = self.entry(thread_id)?;
+        let linked_after = thread.continued_from_session_id.clone();
+        if linked_after == linked_before || thread.agent_id != *ZED_AGENT_ID {
+            return None;
+        }
+        let session_id = thread.session_id.as_ref()?;
+        let native_inbox = |session: acp::SessionId| {
+            self.entry_by_session(&session)
+                .is_some_and(|source| source.agent_id == *ZED_AGENT_ID)
+                .then(|| agent::native_thread_mail_name(&session))
+        };
+        Some(MailForwardChange {
+            inbox: agent::native_thread_mail_name(session_id),
+            unlinked: linked_before.and_then(native_inbox),
+            linked: linked_after.and_then(native_inbox),
+        })
+    }
+
+    /// Keeps agent-mail routing in step with continuation links between
+    /// native threads: once a thread continues another (its context ran
+    /// out), the old thread's inbox forwards to the new one, so mail and
+    /// wakes reach the thread doing the work instead of piling onto the full
+    /// one. Promoting the thread out of the chain drops the forward again.
+    fn sync_mail_forward(
+        &self,
+        thread_id: ThreadId,
+        linked_before: Option<acp::SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        // Tests must never touch the real `~/.agent-mail` (the mail bridge
+        // gates the same way).
+        if cfg!(any(test, feature = "test-support")) {
+            return;
+        }
+        let Some(MailForwardChange {
+            inbox,
+            unlinked,
+            linked,
+        }) = self.mail_forward_change(thread_id, linked_before)
+        else {
+            return;
+        };
+        cx.background_spawn(async move {
+            let mailroom = agent_mail::Mailroom::from_env()?;
+            if let Some(from) = unlinked {
+                mailroom.clear_forward(&from, &inbox)?;
+                log::info!("[agent-mail] inbox forward {from} -> {inbox} dropped");
+            }
+            if let Some(from) = linked {
+                let moved = mailroom.set_forward(&from, &inbox)?;
+                log::info!(
+                    "[agent-mail] inbox {from} now forwards to its continuation {inbox} ({moved} pending row(s) moved)"
+                );
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Set or clear the user-supplied title for a thread.
@@ -2441,6 +2523,55 @@ mod tests {
             assert_eq!(metadata.title.as_deref(), Some("New Generated Title"));
             assert_eq!(metadata.title_override, None);
             assert_eq!(metadata.display_title().as_ref(), "New Generated Title");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_continuation_link_changes_name_the_inboxes_to_forward(cx: &mut TestAppContext) {
+        init_test(cx);
+        let old = make_metadata("old-session", "Old", Utc::now(), PathList::default());
+        let new = make_metadata("new-session", "New", Utc::now(), PathList::default());
+        let old_session = old.session_id.clone().unwrap();
+        let new_session = new.session_id.clone().unwrap();
+        let new_thread = new.thread_id;
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(old, cx);
+                store.save(new, cx);
+            });
+        });
+        cx.run_until_parked();
+        let inbox = |session: &acp::SessionId| agent::native_thread_mail_name(session);
+
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                assert_eq!(store.mail_forward_change(new_thread, None), None);
+                store.set_continued_from(new_thread, old_session.clone(), cx);
+                assert_eq!(
+                    store.mail_forward_change(new_thread, None),
+                    Some(MailForwardChange {
+                        inbox: inbox(&new_session),
+                        unlinked: None,
+                        linked: Some(inbox(&old_session)),
+                    }),
+                    "a new link forwards the old inbox to the continuation"
+                );
+                assert_eq!(
+                    store.mail_forward_change(new_thread, Some(old_session.clone())),
+                    None,
+                    "re-saving an unchanged link does nothing"
+                );
+                store.clear_continued_from(new_thread, cx);
+                assert_eq!(
+                    store.mail_forward_change(new_thread, Some(old_session.clone())),
+                    Some(MailForwardChange {
+                        inbox: inbox(&new_session),
+                        unlinked: Some(inbox(&old_session)),
+                        linked: None,
+                    }),
+                    "promoting the thread out of the chain drops the forward"
+                );
+            });
         });
     }
 
