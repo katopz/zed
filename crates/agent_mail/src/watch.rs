@@ -1493,14 +1493,17 @@ pub fn detect(
                 reset_key: None,
             });
         }
-        if !accepts_jobs(name) && !probe.contenders.is_empty() {
-            let commands = summarize_contenders(probe);
-            incidents.push(Incident {
-                fingerprint: format!("no-jobs-rig-busy:{name}"),
-                detail: format!("{name} takes no jobs but runs heavy work: {commands}"),
-                min_ticks: 1,
-                reset_key: None,
-            });
+        if !accepts_jobs(name) {
+            let queue_worthy = queue_worthy_contenders(probe);
+            if !queue_worthy.is_empty() {
+                let commands = summarize_contenders(queue_worthy);
+                incidents.push(Incident {
+                    fingerprint: format!("no-jobs-rig-busy:{name}"),
+                    detail: format!("{name} takes no jobs but runs heavy work: {commands}"),
+                    min_ticks: 1,
+                    reset_key: None,
+                });
+            }
         }
         for (target, count) in &probe.outbox {
             incidents.push(Incident {
@@ -1539,7 +1542,7 @@ pub fn detect(
     // The same heavy command on two rigs is duplicated work.
     let mut commands: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, probe) in &online {
-        for contender in &probe.contenders {
+        for contender in queue_worthy_contenders(probe) {
             if contender.name == "rustc" {
                 continue;
             }
@@ -1822,9 +1825,21 @@ fn short(head: &str) -> &str {
     head.get(..10).unwrap_or(head)
 }
 
-fn summarize_contenders(probe: &RigProbe) -> String {
-    let mut names: Vec<String> = probe
+/// The contenders a watch incident may nag about: everything except the
+/// `editor-hot` class. An exempt-vocabulary process hot enough to cross the
+/// editor threshold (the owner's interactive editor on their own rig) is
+/// legitimate work no lane can pick up; only the benchmark quiet gate still
+/// counts it.
+fn queue_worthy_contenders(probe: &RigProbe) -> Vec<&rig::Contender> {
+    probe
         .contenders
+        .iter()
+        .filter(|contender| contender.arm != "editor-hot")
+        .collect()
+}
+
+fn summarize_contenders(contenders: Vec<&rig::Contender>) -> String {
+    let mut names: Vec<String> = contenders
         .iter()
         .filter(|contender| contender.name != "rustc")
         .map(|contender| {
@@ -1836,7 +1851,7 @@ fn summarize_contenders(probe: &RigProbe) -> String {
         .collect();
     names.dedup();
     match names.is_empty() {
-        true => format!("{} compiler worker(s)", probe.contenders.len()),
+        true => format!("{} compiler worker(s)", contenders.len()),
         false => names.join("; "),
     }
 }
@@ -2004,15 +2019,18 @@ pub fn digest(
     text.push_str("\n## Rigs\n");
     for (name, outcome, _) in results {
         let line = match outcome {
-            Ok(probe) => format!(
-                "{name}: {} · {} agent(s) · {}",
-                crate::rig::rig_facts(probe, true),
-                probe.agents.len(),
-                match probe.contenders.is_empty() {
-                    true => "no heavy work".to_string(),
-                    false => summarize_contenders(probe),
-                }
-            ),
+            Ok(probe) => {
+                let queue_worthy = queue_worthy_contenders(probe);
+                format!(
+                    "{name}: {} · {} agent(s) · {}",
+                    crate::rig::rig_facts(probe, true),
+                    probe.agents.len(),
+                    match queue_worthy.is_empty() {
+                        true => "no heavy work".to_string(),
+                        false => summarize_contenders(queue_worthy),
+                    }
+                )
+            }
             Err(_) => format!("{name}: offline"),
         };
         text.push_str(&format!("- {line}\n"));

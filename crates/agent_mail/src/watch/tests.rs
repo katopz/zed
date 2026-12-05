@@ -512,6 +512,67 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
 }
 
 #[test]
+fn no_jobs_rig_ignores_editor_hot_contenders() {
+    // The owner's interactive editor on a no-jobs rig is never queue-worthy
+    // work, however hot it runs.
+    let mut editor = heavy("/Applications/Zed Dev.app/Contents/MacOS/zed");
+    editor.name = "zed".into();
+    editor.arm = "editor-hot".into();
+    let mut m3 = probe("m3");
+    m3.contenders.push(editor);
+    let results = vec![("m3".to_string(), Ok(m3), Duration::ZERO)];
+    let incidents = detect(&results, &rigs(), &[], 10 * 60_000);
+    assert!(
+        !incidents
+            .iter()
+            .any(|incident| incident.fingerprint == "no-jobs-rig-busy:m3"),
+        "{incidents:?}"
+    );
+}
+
+#[test]
+fn no_jobs_rig_still_flags_queue_worthy_work_beside_editor_hot() {
+    let mut editor = heavy("/Applications/Zed Dev.app/Contents/MacOS/zed");
+    editor.name = "zed".into();
+    editor.arm = "editor-hot".into();
+    let mut m3 = probe("m3");
+    m3.contenders.push(editor);
+    m3.contenders.push(heavy("/tmp/flashmemory_decode_gate"));
+    let results = vec![("m3".to_string(), Ok(m3), Duration::ZERO)];
+    let incidents = detect(&results, &rigs(), &[], 10 * 60_000);
+    let busy = incidents
+        .iter()
+        .find(|incident| incident.fingerprint == "no-jobs-rig-busy:m3")
+        .unwrap();
+    assert!(busy.detail.contains("flashmemory_decode_gate"), "{busy:?}");
+    assert!(!busy.detail.contains("Zed Dev"), "{busy:?}");
+}
+
+#[test]
+fn editor_hot_is_not_duplicated_work() {
+    // The owner running their editor on two rigs is normal, not duplicated
+    // fleet work.
+    let mut editor = heavy("/Applications/Zed Dev.app/Contents/MacOS/zed");
+    editor.name = "zed".into();
+    editor.arm = "editor-hot".into();
+    let mut m3 = probe("m3");
+    m3.contenders.push(editor.clone());
+    let mut bmo = probe("bmo");
+    bmo.contenders.push(editor);
+    let results = vec![
+        ("m3".to_string(), Ok(m3), Duration::ZERO),
+        ("bmo".to_string(), Ok(bmo), Duration::ZERO),
+    ];
+    let incidents = detect(&results, &rigs(), &[], 10 * 60_000);
+    assert!(
+        !incidents
+            .iter()
+            .any(|incident| incident.fingerprint.starts_with("duplicate:")),
+        "{incidents:?}"
+    );
+}
+
+#[test]
 fn owner_waiting_wording_is_not_a_stall() {
     assert!(waits_on_owner("Should I proceed?"));
     assert!(waits_on_owner(
