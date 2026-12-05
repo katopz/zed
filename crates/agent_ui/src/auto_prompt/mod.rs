@@ -1237,6 +1237,23 @@ fn run_auto_prompt(
         }
     }
 
+    // A turn started by an all-fyi mail batch (a job STARTED notice, a
+    // progress note) read information that asked for no action. fyi mail is
+    // delivered right after the thread's own turn ends, so continuing here
+    // would turn every progress note into a fresh, diverging work order for
+    // a thread that had stopped to wait. The thread's own turn end before it
+    // already had its chance; its wake or a reply-expecting mail resumes it.
+    if !is_manual
+        && matches!(stop_reason, acp::StopReason::EndTurn)
+        && thread.read(cx).latest_submission_was_fyi_mail()
+    {
+        log::info!(
+            "[auto_prompt] turn was an fyi-only mail delivery — no continuation (session={})",
+            thread.read(cx).session_id()
+        );
+        return None;
+    }
+
     // A turn that ended with mail still coming (a wake it armed, a delivery
     // scheduled to its inbox) already chose when it resumes; a continuation on
     // top would run a second, diverging line of work and burn tokens while

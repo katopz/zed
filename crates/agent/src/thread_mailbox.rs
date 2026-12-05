@@ -116,6 +116,8 @@ pub(crate) struct MailboxMessage {
     /// touches the store and says so (`via="thread"`) instead of looking
     /// like unbacked mail.
     pub backing: MailBacking,
+    /// Sent as fyi: information that expects no reply and no action.
+    pub fyi: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,10 +226,16 @@ pub(crate) fn last_agent_message_text(thread: &Thread) -> Option<String> {
 pub(crate) struct MailboxDelivery {
     acp_thread: Entity<AcpThread>,
     prompt: String,
+    /// Every message in the batch is fyi, so the turn is no work order.
+    fyi_only: bool,
 }
 
 impl MailboxDelivery {
     pub(crate) fn start(self, cx: &mut App) -> Task<Result<acp::StopReason>> {
+        if self.fyi_only {
+            self.acp_thread
+                .update(cx, |thread, _| thread.mark_next_submission_fyi_mail());
+        }
         let connection = self
             .acp_thread
             .read(cx)
@@ -369,6 +377,7 @@ impl NativeAgent {
                 from_title,
                 body: request.message,
                 backing: MailBacking::LocalThread,
+                fyi: request.mode == ::agent_mail::MailMode::Fyi,
             });
         // Read before the mutable `deliver_mailbox` borrow below.
         let busy = target_session
@@ -440,6 +449,7 @@ impl NativeAgent {
         Some(MailboxDelivery {
             acp_thread,
             prompt: format_mailbox_prompt(&messages, preempting),
+            fyi_only: messages.iter().all(|message| message.fyi),
         })
     }
 
@@ -523,6 +533,7 @@ mod tests {
                     from_title: "Planner".into(),
                     body: "Start on step 2".into(),
                     backing: MailBacking::LocalThread,
+                    fyi: false,
                 },
                 MailboxMessage {
                     from_session_id: session("s2"),
@@ -532,6 +543,7 @@ mod tests {
                         id: "01a2".into(),
                         sent_at: "2026-12-04T03:35:35Z".into(),
                     },
+                    fyi: false,
                 },
             ],
             false,

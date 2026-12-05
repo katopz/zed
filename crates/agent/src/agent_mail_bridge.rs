@@ -70,8 +70,11 @@ pub struct ScheduledWake {
 
 impl ScheduledWake {
     pub fn is_overdue(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        self.overdue_since
-            .is_some_and(|since| now.signed_duration_since(since) > chrono::Duration::from_std(WAKE_OVERDUE_GRACE).unwrap_or(chrono::Duration::seconds(60)))
+        self.overdue_since.is_some_and(|since| {
+            now.signed_duration_since(since)
+                > chrono::Duration::from_std(WAKE_OVERDUE_GRACE)
+                    .unwrap_or(chrono::Duration::seconds(60))
+        })
     }
 }
 
@@ -149,10 +152,7 @@ impl MailInboxes {
         let overdue_since = self
             .agents()
             .find_map(|agent| agent.undelivered.get(inbox).copied());
-        Some(ScheduledWake {
-            due,
-            overdue_since,
-        })
+        Some(ScheduledWake { due, overdue_since })
     }
 
     /// The live sessions of one agent (one workspace panel's), view or not.
@@ -190,7 +190,6 @@ impl MailInboxes {
     pub fn test_publish(&mut self, agent: EntityId, inboxes: AgentInboxes) {
         self.publish(agent, inboxes);
     }
-
 }
 
 pub(crate) struct AgentMailState {
@@ -399,10 +398,7 @@ struct SpoolWake {
 /// because `scheduled` returns envelopes without the inbox they came from, and
 /// a `*@rig` envelope is filed under the inbox it resolved to while still
 /// addressed `*@rig`.
-fn spool_wakes(
-    mailroom: &Mailroom,
-    names: &[String],
-) -> HashMap<String, Option<SpoolWake>> {
+fn spool_wakes(mailroom: &Mailroom, names: &[String]) -> HashMap<String, Option<SpoolWake>> {
     let arm_after = chrono::Utc::now() + MAIL_POLL_INTERVAL;
     let mut wakes = HashMap::default();
     for name in names {
@@ -1519,7 +1515,8 @@ impl NativeAgent {
                     log::warn!(
                         "agent-mail: [stall] wake for inbox {} (thread {}) is due but no open \
                          project can host the thread; it stays in the inbox",
-                        target.inbox, target.session_id
+                        target.inbox,
+                        target.session_id
                     );
                 }
                 hostable
@@ -1575,7 +1572,9 @@ impl NativeAgent {
     fn record_undelivered(&mut self, unrouted: &[String], cx: &mut Context<Self>) {
         let now = chrono::Utc::now();
         if let Some(state) = self.agent_mail.as_mut() {
-            state.undelivered.retain(|inbox, _| unrouted.contains(inbox));
+            state
+                .undelivered
+                .retain(|inbox, _| unrouted.contains(inbox));
             for inbox in unrouted {
                 state.undelivered.entry(inbox.clone()).or_insert(now);
             }
@@ -1857,8 +1856,12 @@ impl NativeAgent {
                 acp_thread.update(cx, |thread, cx| thread.set_waiting_for_mail(false, cx));
             }
         }
-        let urgent = mail.iter().any(|envelope| envelope.mode == MailMode::Urgent);
-        let steering = mail.iter().any(|envelope| envelope.mode == MailMode::Steering);
+        let urgent = mail
+            .iter()
+            .any(|envelope| envelope.mode == MailMode::Urgent);
+        let steering = mail
+            .iter()
+            .any(|envelope| envelope.mode == MailMode::Steering);
         // sprint!327 T3: every claimed envelope must name its store record —
         // an id-less one is unbacked attribution (poison-class input); log it
         // loud instead of passing it silently.
@@ -1872,6 +1875,7 @@ impl NativeAgent {
         let messages = mail
             .into_iter()
             .map(|envelope| thread_mailbox::MailboxMessage {
+                fyi: envelope.mode == MailMode::Fyi,
                 from_title: match envelope.mode {
                     MailMode::Fyi => format!(
                         "{} via agent-mail, to {} (fyi — no reply needed)",
@@ -2172,7 +2176,10 @@ impl NativeThreadEnvironment {
             // repaint its row without waiting for an unrelated event).
             let self_rig = agent
                 .read_with(cx, |agent, _| {
-                    agent.agent_mail.as_ref().map(|state| state.self_rig.clone())
+                    agent
+                        .agent_mail
+                        .as_ref()
+                        .map(|state| state.self_rig.clone())
                 })
                 .ok()
                 .flatten();
@@ -2349,7 +2356,10 @@ mod tests {
             route_orphan_targets(candidates, resolved, true, 2, &mut HashMap::default(), 2);
         assert!(spawn.is_empty());
         assert_eq!(
-            resume.iter().map(|target| target.inbox.as_str()).collect::<Vec<_>>(),
+            resume
+                .iter()
+                .map(|target| target.inbox.as_str())
+                .collect::<Vec<_>>(),
             vec!["zed-new00000", "zed-mid00000"]
         );
     }

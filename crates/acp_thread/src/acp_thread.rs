@@ -3578,6 +3578,12 @@ pub struct AcpThread {
     /// state (never persisted); the sidebar shows a waiting indicator for such
     /// threads so a parked thread reads as "waiting", not finished.
     waiting_for_mail: bool,
+    /// Fork: the next submission is a mail delivery made only of fyi
+    /// messages; taken by `register_submission` into the field below.
+    next_submission_fyi_mail: bool,
+    /// Fork: the latest submission was an all-fyi mail delivery. Any other
+    /// submission (the user, auto_prompt, mail that expects a reply) clears it.
+    latest_submission_fyi_mail: bool,
     api_error: fork::TurnApiError,
     /// Fork: the turn adopted from zed-agentd's turn state (`fork.rs`).
     detached_turn: Option<u32>,
@@ -3947,6 +3953,8 @@ impl AcpThread {
             pending_terminal_exit: HashMap::default(),
             had_error: false,
             waiting_for_mail: false,
+            next_submission_fyi_mail: false,
+            latest_submission_fyi_mail: false,
             api_error: fork::TurnApiError::default(),
             detached_turn: None,
             local_execution_error: None,
@@ -4264,6 +4272,19 @@ impl AcpThread {
         }
     }
 
+    /// Fork: marks the next submission as an all-fyi mail delivery (the mail
+    /// bridge calls this right before submitting one).
+    pub fn mark_next_submission_fyi_mail(&mut self) {
+        self.next_submission_fyi_mail = true;
+    }
+
+    /// Fork: whether the latest submission was an all-fyi mail delivery —
+    /// information that asked for no action, so the turn it started is no
+    /// work order to continue from.
+    pub fn latest_submission_was_fyi_mail(&self) -> bool {
+        self.latest_submission_fyi_mail
+    }
+
     pub fn local_execution_error(&self) -> Option<&Arc<anyhow::Error>> {
         self.local_execution_error.as_ref()
     }
@@ -4453,6 +4474,7 @@ impl AcpThread {
         content: Arc<[acp_v2::ContentBlock]>,
         cx: &mut Context<Self>,
     ) -> SubmissionId {
+        self.latest_submission_fyi_mail = std::mem::take(&mut self.next_submission_fyi_mail);
         let id = self.submissions.register(content);
         cx.emit(AcpThreadEvent::SubmissionUpdated(id));
         cx.notify();

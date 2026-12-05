@@ -1124,6 +1124,67 @@ async fn test_auto_prompt_skips_a_turn_that_ended_with_a_wake_armed(cx: &mut Tes
     });
 }
 
+/// fyi mail is delivered as an extra turn right after the thread's own turn
+/// ends. That turn read information that asked for no action, so auto-prompt
+/// must not continue from it; the next ordinary submission clears the mark.
+#[gpui::test]
+async fn test_auto_prompt_skips_a_turn_started_by_fyi_mail(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let connection = StubAgentConnection::new();
+    let (conversation_view, cx) =
+        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+    add_to_workspace(conversation_view.clone(), cx);
+    active_thread(&conversation_view, cx).update(cx, |view, cx| {
+        view.fork.auto_prompt_enabled = true;
+        cx.notify();
+    });
+    let (thread, session_id) = active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+        (
+            view.thread.clone(),
+            view.thread.read(cx).session_id().clone(),
+        )
+    });
+
+    // The mail bridge marks the delivery right before submitting it.
+    thread.update(cx, |thread, _| thread.mark_next_submission_fyi_mail());
+    message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+        editor.set_text("job 1816d035 STARTED on amo", window, cx);
+    });
+    active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+    cx.run_until_parked();
+    assert!(thread.read_with(cx, |thread, _| thread.latest_submission_was_fyi_mail()));
+
+    cx.update(|_, _cx| {
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+    });
+    cx.run_until_parked();
+    active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+        assert!(
+            view.fork._auto_prompt_task.is_none(),
+            "no continuation may start from an fyi-only mail turn"
+        );
+        assert_eq!(
+            view.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::Idle
+        );
+    });
+
+    message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+        editor.set_text("a real instruction", window, cx);
+    });
+    active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+    cx.run_until_parked();
+    assert!(
+        !thread.read_with(cx, |thread, _| thread.latest_submission_was_fyi_mail()),
+        "an ordinary submission clears the fyi mark"
+    );
+    cx.update(|_, _cx| {
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    });
+    cx.run_until_parked();
+}
+
 /// Override the watchdog config for THIS test's app only. The env-var
 /// route is process-global: tests running in parallel threads of one
 /// binary race their config loads against a sibling's `set_var` and arm
