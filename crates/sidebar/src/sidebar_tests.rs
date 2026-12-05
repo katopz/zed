@@ -7589,6 +7589,94 @@ async fn test_promoting_a_member_splits_it_and_its_continuations_out_of_the_chai
 }
 
 #[gpui::test]
+async fn test_running_pinned_member_heads_over_a_later_pinned_idle_one(cx: &mut TestAppContext) {
+    // Issue 099 (m3, 2026-12-05): both members pinned; the idle one, which
+    // errored hours ago, was pinned later. Pin recency alone picked it as the
+    // head, burying the generating member as a folded child. Inside a pin
+    // class, state ranks before pin time.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let now = Utc::now();
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("stale-pinned")),
+        Some("Stale Pinned Head".into()),
+        now - chrono::Duration::hours(8),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let running_session = active_session_id(&panel, cx);
+    save_thread_metadata(
+        running_session.clone(),
+        Some("Live Member".into()),
+        now - chrono::Duration::minutes(1),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.update(|_, cx| {
+        connection.send_update(
+            running_session.clone(),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "working...".into(),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    set_pinned_at(
+        &running_session.0,
+        Some(now - chrono::Duration::minutes(90)),
+        cx,
+    );
+    set_pinned_at(
+        "stale-pinned",
+        Some(now - chrono::Duration::minutes(60)),
+        cx,
+    );
+    let running_thread_id = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&running_session)
+            .expect("running thread")
+            .thread_id
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(
+                running_thread_id,
+                acp::SessionId::new(Arc::from("stale-pinned")),
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries[1].contains("(running)"),
+        "the generating pinned member heads the chain, got {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|row| row.contains("Stale Pinned Head")),
+        "the idle pinned member folds under it, got {entries:?}"
+    );
+    let roles = sidebar.read_with(cx, |sidebar, _| sidebar.contents.continuation_rows.clone());
+    assert!(matches!(
+        roles.get(&running_thread_id),
+        Some(continuation_chains::ContinuationRow::Head { .. })
+    ));
+}
+
+#[gpui::test]
 async fn test_running_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
     // The reported bug: a folded chain was headed by its newest (idle) thread
     // wearing a hidden member's running icon. The running member must head
@@ -17927,6 +18015,8 @@ fn test_chain_members_rank_pinned_running_scheduled_inactive() {
     use continuation_chains::member_tier;
     let ranked = [
         member_tier(true, false, AgentThreadStatus::Completed),
+        member_tier(false, true, AgentThreadStatus::Running),
+        member_tier(false, true, AgentThreadStatus::Waiting),
         member_tier(false, true, AgentThreadStatus::Completed),
         member_tier(false, false, AgentThreadStatus::Running),
         member_tier(false, false, AgentThreadStatus::Waiting),

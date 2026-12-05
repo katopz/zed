@@ -59,23 +59,26 @@ pub(crate) fn chain_status(
 }
 
 /// Ordering tier of a chain member, lower first: drafts (as in the list
-/// sort), pinned, running or awaiting the user, parked on a scheduled wake
-/// or mail, then inactive. The head is the first member, so a folded chain
-/// is headed by the thread whose state its row shows — not by the newest
-/// thread wearing a hidden member's running icon.
+/// sort), then pinned members, then the rest — and inside each pin class by
+/// state: running or awaiting the user, parked on a scheduled wake or mail,
+/// then inactive. The head is the first member, so a folded chain is headed
+/// by the thread whose state its row shows: a pinned member that is working
+/// outranks a pinned one that sat idle (or errored) hours ago, however
+/// recently that one was pinned (issue 099).
 pub(crate) fn member_tier(is_draft: bool, pinned: bool, status: AgentThreadStatus) -> u8 {
     if is_draft {
         return 0;
     }
-    if pinned {
-        return 1;
-    }
-    match status {
+    let state = match status {
         AgentThreadStatus::WaitingForConfirmation
         | AgentThreadStatus::Running
-        | AgentThreadStatus::Unconfirmed => 2,
-        AgentThreadStatus::Waiting => 3,
-        AgentThreadStatus::Completed | AgentThreadStatus::Error => 4,
+        | AgentThreadStatus::Unconfirmed => 0,
+        AgentThreadStatus::Waiting => 1,
+        AgentThreadStatus::Completed | AgentThreadStatus::Error => 2,
+    };
+    match pinned {
+        true => 1 + state,
+        false => 4 + state,
     }
 }
 
