@@ -520,6 +520,17 @@ fn owner_waiting_wording_is_not_a_stall() {
     assert!(waits_on_owner("Plan 037: GUI test awaiting you."));
     assert!(!waits_on_owner("Done: shipped c911487602; next is P1."));
     assert!(waits_on_owner("<stop>"));
+    assert!(waits_on_owner(
+        "Ack, already stood down (4th identical idle ping). Holds no work, won't claim 730."
+    ));
+    assert!(waits_on_owner("Standing down until the owner queues more."));
+    assert!(waits_on_owner(
+        "Marked this inbox idle-by-design so the 20-min idle nudge stops re-firing."
+    ));
+    assert!(waits_on_owner("Watchdog asked me to STAND DOWN; done."));
+    assert!(!waits_on_owner(
+        "Stood up a new bench; sweeping the queue now."
+    ));
 }
 
 #[test]

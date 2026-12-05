@@ -1776,8 +1776,11 @@ fn agent_mail_jobs_move(quiet: &str, force: bool) -> crate::jobs::JobAction {
     }
 }
 
-/// Parked on the owner: a question, or the parked/awaiting wording session
-/// summaries use. Nudging these agents only spends their tokens.
+/// Parked on the owner: a question, the parked/awaiting wording session
+/// summaries use, or a stand-down declaration — the agent holds no work and
+/// idles until the owner assigns more, so nudging it only spends its tokens.
+/// Its own last paragraph is the marker, so new work spoken later un-parks
+/// it automatically (no skip-list to go stale).
 pub fn waits_on_owner(paragraph: &str) -> bool {
     let text = paragraph.trim_end();
     if text.ends_with('?') {
@@ -1798,6 +1801,14 @@ pub fn waits_on_owner(paragraph: &str) -> bool {
         "needs you",
         // auto_prompt's halt keyword: the agent ended its chain on purpose.
         "<stop>",
+        // Stand-down declarations: the agent declared itself out of work
+        // (incident 2026-12-03: four identical nudges re-fired at a
+        // stood-down agent by successive orchestrator incarnations).
+        "stood down",
+        "standing down",
+        "stand down",
+        "stand-down",
+        "idle-by-design",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
