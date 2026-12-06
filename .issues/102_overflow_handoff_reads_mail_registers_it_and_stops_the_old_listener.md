@@ -33,3 +33,11 @@ When an agent thread hits context overflow and there are received/unhandled mail
 ## Workaround in use (manual, until implemented)
 
 The dying thread (a) reads the mails itself, (b) writes the merged summary with an explicit "pending wakes/mails: stale, superseded by <newest wake id>" line, (c) instructs the successor (via the summary) to re-arm every timer from ITS OWN live inbox and to ignore any mail older than the handoff timestamp.
+
+## Store note (measured while executing the workaround)
+
+Scheduled (not-yet-due) mail lives as plain files: `~/.agent-mail/inbox/<name>/later/<due-epoch>_<id>.json`.
+There is no CLI verb to cancel one (`scheduled` is print-only), so step 3's listener teardown today means
+deleting those files (a one-liner the handoff could run itself: `rm ~/.agent-mail/inbox/<name>/later/*` —
+or better, a `scheduled --cancel <id>` verb). Back up first if the mail content matters; `agent-mail
+scheduled` immediately reflects the removal.
