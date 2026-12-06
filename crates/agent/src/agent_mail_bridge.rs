@@ -1283,8 +1283,12 @@ fn route_orphan_targets(
 /// Inbox names with pending mail that no live session claims, minus the
 /// machine-reserved inboxes: `zed-*` names a specific (historical) session,
 /// `_any` is the shared `*@rig` fallback claimed by whichever agent gets
-/// there first. A name another poller's session claims is left to that
-/// poller: resuming it here would open a second copy of a live thread.
+/// there first, and the system inboxes (`watch-*` waiters, `jobs`, `_*`)
+/// are send-only senders whose replies nobody reads — opening a thread for
+/// one spawned an `[M] watch-xx` thread per stray reply, a batch of them
+/// after every restart, and such a thread acted on mail meant for no one.
+/// A name another poller's session claims is left to that poller: resuming
+/// it here would open a second copy of a live thread.
 fn orphan_names(
     mailroom: &Mailroom,
     live_names: &[String],
@@ -1294,6 +1298,7 @@ fn orphan_names(
         .pending_names()
         .into_iter()
         .filter(|name| name != ANY_NAME)
+        .filter(|name| !::agent_mail::boss::is_system_inbox(name))
         .filter(|name| !live_names.contains(name))
         .filter(|name| !live_elsewhere.contains(name))
         .collect()
@@ -2033,6 +2038,25 @@ mod workspace_directive_tests {
             mode: MailMode::Queued,
             body: body.into(),
         }
+    }
+
+    #[test]
+    fn system_inboxes_never_become_orphan_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let mailroom = Mailroom::new(home.path().to_path_buf());
+        mailroom.init("amo").unwrap();
+        for name in ["watch-c8", "jobs", "task-foo"] {
+            let to = Address::parse(&format!("{name}@amo")).unwrap();
+            let envelope = mailroom
+                .compose(&to, "katgpt-rs-54@amo", "not mine".to_string(), None)
+                .unwrap();
+            mailroom.send(&envelope).unwrap();
+        }
+        assert_eq!(
+            orphan_names(&mailroom, &[], &HashSet::default()),
+            vec!["task-foo".to_string()],
+            "a reply to a watchdog waiter must not spawn an [M] thread"
+        );
     }
 
     #[test]
