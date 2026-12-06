@@ -6320,9 +6320,9 @@ impl Sidebar {
         // Chain membership is metadata-only, so units are built before
         // ordering and each chain sorts as one row represented by its head
         // (its top-ranked member, which is what the list renders). A chain's
-        // tier comes from the head's pinned flag plus the chain's aggregate
-        // status. Members rank pinned first, so a pinned member is the head
-        // and the chain's pinned tier is visible on the row itself.
+        // tier comes from whether any member is pinned plus the chain's
+        // aggregate status. Members rank by state before pin, so a working
+        // continuation heads a chain whose pinned member went idle.
         enum SortItem {
             Terminal(TerminalEntry),
             Chain(continuation_chains::ChainUnit),
@@ -6339,14 +6339,14 @@ impl Sidebar {
             fn pinned(&self) -> bool {
                 match self {
                     SortItem::Terminal(_) => false,
-                    SortItem::Chain(unit) => unit.head.metadata.pinned,
+                    SortItem::Chain(unit) => unit.pinned(),
                 }
             }
 
             fn pin_time(&self) -> DateTime<Utc> {
                 match self {
                     SortItem::Terminal(_) => DateTime::<Utc>::MIN_UTC,
-                    SortItem::Chain(unit) => Sidebar::thread_pin_time(&unit.head.metadata),
+                    SortItem::Chain(unit) => unit.pin_time().unwrap_or(DateTime::<Utc>::MIN_UTC),
                 }
             }
 
@@ -8994,7 +8994,7 @@ fn live_thread_status(thread: &acp_thread::AcpThread, wake_armed: bool) -> Agent
         ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
         ThreadStatus::Generating => AgentThreadStatus::Running,
         ThreadStatus::Idle if wake_armed => AgentThreadStatus::Waiting,
-        ThreadStatus::Idle if thread.had_error() => AgentThreadStatus::Error,
+        ThreadStatus::Idle if thread.turn_failed() => AgentThreadStatus::Error,
         // Idle with agent-mail outstanding (a reply still owed)
         ThreadStatus::Idle if thread.is_waiting_for_mail() => AgentThreadStatus::Waiting,
         ThreadStatus::Idle => AgentThreadStatus::Completed,
@@ -9013,7 +9013,7 @@ fn snapshot_thread_status(
         AgentThreadStatus::Running
     } else if wake_armed {
         AgentThreadStatus::Waiting
-    } else if snapshot.had_error {
+    } else if snapshot.turn_failed {
         AgentThreadStatus::Error
     } else if snapshot.waiting_for_mail {
         AgentThreadStatus::Waiting

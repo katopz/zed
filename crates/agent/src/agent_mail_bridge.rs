@@ -89,7 +89,7 @@ pub struct MailSessionSnapshot {
     pub title_generating: bool,
     pub generating: bool,
     pub unconfirmed: bool,
-    pub had_error: bool,
+    pub turn_failed: bool,
     pub waiting_for_mail: bool,
 }
 
@@ -1478,7 +1478,7 @@ impl NativeAgent {
                     title_generating: thread.is_generating_title(),
                     generating: status == ThreadStatus::Generating,
                     unconfirmed: status == ThreadStatus::Unconfirmed,
-                    had_error: acp_thread.had_error(),
+                    turn_failed: acp_thread.turn_failed(),
                     waiting_for_mail: acp_thread.is_waiting_for_mail(),
                 },
             );

@@ -59,12 +59,12 @@ pub(crate) fn chain_status(
 }
 
 /// Ordering tier of a chain member, lower first: drafts (as in the list
-/// sort), then pinned members, then the rest — and inside each pin class by
-/// state: running or awaiting the user, parked on a scheduled wake or mail,
-/// then inactive. The head is the first member, so a folded chain is headed
-/// by the thread whose state its row shows: a pinned member that is working
-/// outranks a pinned one that sat idle (or errored) hours ago, however
-/// recently that one was pinned (issue 099).
+/// sort), then by state — running or awaiting the user, parked on a scheduled
+/// wake or mail, then inactive — and inside each state pinned before unpinned.
+/// The head is the first member, so a folded chain is headed by the thread
+/// whose state its row shows: a working continuation takes the head from a
+/// pinned member that went idle or errored, rather than hiding under it while
+/// the rollup paints the idle member as running (issue 099).
 pub(crate) fn member_tier(is_draft: bool, pinned: bool, status: AgentThreadStatus) -> u8 {
     if is_draft {
         return 0;
@@ -76,10 +76,7 @@ pub(crate) fn member_tier(is_draft: bool, pinned: bool, status: AgentThreadStatu
         AgentThreadStatus::Waiting => 1,
         AgentThreadStatus::Completed | AgentThreadStatus::Error => 2,
     };
-    match pinned {
-        true => 1 + state,
-        false => 4 + state,
-    }
+    1 + state * 2 + u8::from(!pinned)
 }
 
 fn thread_member_tier(thread: &ThreadEntry) -> u8 {
@@ -112,6 +109,24 @@ pub(crate) struct ChainUnit {
 }
 
 impl ChainUnit {
+    fn members(&self) -> impl Iterator<Item = &Arc<ThreadEntry>> {
+        std::iter::once(&self.head).chain(&self.children)
+    }
+
+    /// A chain holds its pinned slot while any member is pinned, so a working
+    /// continuation heading it doesn't drop the chain out of the pinned tier.
+    pub(crate) fn pinned(&self) -> bool {
+        self.members().any(|member| member.metadata.pinned)
+    }
+
+    /// The latest pin among the chain's pinned members.
+    pub(crate) fn pin_time(&self) -> Option<DateTime<Utc>> {
+        self.members()
+            .filter(|member| member.metadata.pinned)
+            .map(|member| Sidebar::thread_pin_time(&member.metadata))
+            .max()
+    }
+
     /// The status the chain's row shows: the head's own, upgraded when a
     /// hidden thread needs attention more (so folding never hides work).
     pub(crate) fn status(&self) -> AgentThreadStatus {

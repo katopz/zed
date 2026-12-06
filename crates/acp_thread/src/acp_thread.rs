@@ -3593,6 +3593,10 @@ pub struct AcpThread {
     pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
     had_error: bool,
+    /// Fork: the last turn itself failed (API error, refusal, max tokens) —
+    /// narrower than `had_error`, which a single failed tool call the agent
+    /// then recovered from also sets. The sidebar's error icon keys on this.
+    turn_failed: bool,
     /// Fork: the thread ended its turn with agent-mail outstanding — a reply
     /// or a scheduled `deliver_at` wake it expects to receive. Purely live
     /// state (never persisted); the sidebar shows a waiting indicator for such
@@ -3973,6 +3977,7 @@ impl AcpThread {
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
             had_error: false,
+            turn_failed: false,
             waiting_for_mail: false,
             next_submission_fyi_mail: false,
             latest_submission_fyi_mail: false,
@@ -4277,6 +4282,13 @@ impl AcpThread {
 
     pub fn had_error(&self) -> bool {
         self.had_error
+    }
+
+    /// Fork: whether the last turn ended in failure. Unlike [`Self::had_error`]
+    /// a tool call that failed mid-turn doesn't count: the agent usually
+    /// retries and finishes the turn fine.
+    pub fn turn_failed(&self) -> bool {
+        self.turn_failed
     }
 
     /// Fork: whether the thread ended its turn with agent-mail outstanding
@@ -4607,6 +4619,7 @@ impl AcpThread {
             .update(state, self.entries.len().saturating_sub(1));
         if self.activity.generation() != previous_generation {
             self.had_error = false;
+            self.turn_failed = false;
             self.local_execution_error = None;
             self.api_error = fork::TurnApiError::default();
         }
@@ -4685,6 +4698,7 @@ impl AcpThread {
                             | acp_v2::StopReason::Error(_)
                     )
                 );
+                self.turn_failed = self.had_error;
                 // Mirror the legacy turn path's `record_turn_api_error`:
                 // auto_prompt's connectivity/session-limit classifiers read
                 // `last_api_error()`, and without this a native (reported-
@@ -4871,6 +4885,8 @@ impl AcpThread {
         }
         self.unprompted_turn.last_update = Some(cx.background_executor().now());
         self.unprompted_turn.active = true;
+        self.had_error = false;
+        self.turn_failed = false;
         self.set_foreground_state(
             acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
             cx,
@@ -7330,6 +7346,7 @@ impl AcpThread {
         };
         self.clear_completed_plan_entries(cx);
         self.had_error = false;
+        self.turn_failed = false;
         self.api_error = fork::TurnApiError::default();
         self.local_execution_error = None;
 
@@ -7412,6 +7429,7 @@ impl AcpThread {
                                 cx.emit(AcpThreadEvent::StatusChanged);
                             }
                             this.had_error = true;
+                            this.turn_failed = true;
                             cx.emit(AcpThreadEvent::Error);
                             log::error!("Max tokens reached. Usage: {:?}", this.token_usage);
 
@@ -7485,6 +7503,7 @@ impl AcpThread {
                             this.cancel_pending_turn_entries(cx);
                         }
                         this.had_error = true;
+                        this.turn_failed = true;
                         this.record_turn_api_error(&e);
                         cx.emit(AcpThreadEvent::Error);
                         log::error!("Error in run turn: {:?}", e);
@@ -7631,6 +7650,7 @@ impl AcpThread {
             }
             acp_v2::StopReason::Refusal => {
                 self.had_error = true;
+                self.turn_failed = true;
                 if is_same_turn {
                     self.cancel_generic_permission_requests(cx);
                 }
@@ -25532,5 +25552,51 @@ mod tests {
             "Stop reaches the agent"
         );
         assert_eq!(thread_status(&thread, cx), ThreadStatus::Idle);
+    }
+
+    /// Fork: a tool call failing mid-turn sets `had_error` (auto_prompt backs
+    /// off on it), but the agent usually retries and ends the turn fine. The
+    /// sidebar read `had_error` and kept a red x on such threads forever.
+    #[gpui::test]
+    async fn test_a_failed_tool_call_the_turn_recovers_from_is_not_a_failed_turn(
+        cx: &mut TestAppContext,
+    ) {
+        let (connection, thread) = unprompted_test_thread(cx).await;
+        let complete = connection.defer_next_prompt_response();
+        let turn = thread.update(cx, |thread, cx| thread.send(vec!["go".into()], cx));
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            for update in [
+                acp_v1::SessionUpdate::ToolCall(
+                    acp_v1::ToolCall::new(acp_v1::ToolCallId::new("flaky"), "run tests")
+                        .status(acp_v1::ToolCallStatus::InProgress),
+                ),
+                acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                    acp_v1::ToolCallId::new("flaky"),
+                    acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Failed),
+                )),
+            ] {
+                thread.handle_session_update(update, cx).unwrap();
+            }
+        });
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("prompt pending");
+        turn.await.expect("turn");
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.had_error(), "auto_prompt still sees the failure");
+            assert!(!thread.turn_failed(), "the turn itself ended fine");
+        });
+
+        let complete = connection.defer_next_prompt_response();
+        let turn = thread.update(cx, |thread, cx| thread.send(vec!["again".into()], cx));
+        cx.run_until_parked();
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::Refusal)))
+            .expect("prompt pending");
+        turn.await.expect("turn");
+        cx.run_until_parked();
+        assert!(thread.read_with(cx, |thread, _| thread.turn_failed()));
     }
 }

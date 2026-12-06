@@ -6943,7 +6943,7 @@ fn idle_snapshot() -> agent::MailSessionSnapshot {
         title_generating: false,
         generating: false,
         unconfirmed: false,
-        had_error: false,
+        turn_failed: false,
         waiting_for_mail: false,
     }
 }
@@ -7182,7 +7182,7 @@ async fn test_view_less_thread_error_clears_on_its_next_turn(cx: &mut TestAppCon
 
     publish(
         agent::MailSessionSnapshot {
-            had_error: true,
+            turn_failed: true,
             ..idle_snapshot()
         },
         cx,
@@ -7781,6 +7781,95 @@ async fn test_running_pinned_member_heads_over_a_later_pinned_idle_one(cx: &mut 
         roles.get(&running_thread_id),
         Some(continuation_chains::ContinuationRow::Head { .. })
     ));
+}
+
+#[gpui::test]
+async fn test_running_unpinned_continuation_heads_over_its_idle_pinned_root(
+    cx: &mut TestAppContext,
+) {
+    // m3, 2026-12-06: a pinned root errored and went idle while its unpinned
+    // continuation kept working. Pins ranked before state, so the dead root
+    // stayed head and, folded, wore the continuation's spinner. State ranks
+    // first; the chain keeps its pinned slot through the pinned root.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let now = Utc::now();
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("pinned-root")),
+        Some("Pinned Dead Root".into()),
+        now - chrono::Duration::hours(13),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("loose")),
+        Some("Fresh Loose Thread".into()),
+        now,
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let running_session = active_session_id(&panel, cx);
+    save_thread_metadata(
+        running_session.clone(),
+        Some("Live Continuation".into()),
+        now - chrono::Duration::hours(8),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.update(|_, cx| {
+        connection.send_update(
+            running_session.clone(),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "working...".into(),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    set_pinned_at("pinned-root", Some(now - chrono::Duration::hours(1)), cx);
+    let running_thread_id = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&running_session)
+            .expect("running thread")
+            .thread_id
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(
+                running_thread_id,
+                acp::SessionId::new(Arc::from("pinned-root")),
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries[1].contains("(running)"),
+        "the working continuation heads the chain, got {entries:?}"
+    );
+    assert!(
+        entries[2].contains("Fresh Loose Thread"),
+        "the chain keeps its pinned slot above a newer unpinned thread, got {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|row| row.contains("Pinned Dead Root")),
+        "the idle pinned root folds under the continuation, got {entries:?}"
+    );
 }
 
 #[gpui::test]
@@ -18118,15 +18207,15 @@ fn thread_id_of_sync(sidebar: &Sidebar, session: &str) -> ThreadId {
 }
 
 #[test]
-fn test_chain_members_rank_pinned_running_scheduled_inactive() {
+fn test_chain_members_rank_running_scheduled_inactive_then_pinned() {
     use continuation_chains::member_tier;
     let ranked = [
         member_tier(true, false, AgentThreadStatus::Completed),
         member_tier(false, true, AgentThreadStatus::Running),
-        member_tier(false, true, AgentThreadStatus::Waiting),
-        member_tier(false, true, AgentThreadStatus::Completed),
         member_tier(false, false, AgentThreadStatus::Running),
+        member_tier(false, true, AgentThreadStatus::Waiting),
         member_tier(false, false, AgentThreadStatus::Waiting),
+        member_tier(false, true, AgentThreadStatus::Completed),
         member_tier(false, false, AgentThreadStatus::Completed),
     ];
     assert!(ranked.is_sorted() && ranked.windows(2).all(|pair| pair[0] < pair[1]));
