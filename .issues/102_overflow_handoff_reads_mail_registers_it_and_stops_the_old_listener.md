@@ -41,3 +41,5 @@ There is no CLI verb to cancel one (`scheduled` is print-only), so step 3's list
 deleting those files (a one-liner the handoff could run itself: `rm ~/.agent-mail/inbox/<name>/later/*` —
 or better, a `scheduled --cancel <id>` verb). Back up first if the mail content matters; `agent-mail
 scheduled` immediately reflects the removal.
+
+**Claimed:** boss@amo, 1796526458, expires 2026-12-09T00:00Z — boss lane holds the claim; implementation routes to the amo runner lane (the sprint!326/zed-098 lineage) on its next pass; this filing lane lived every failure mode in this issue over the 12-04/05 orchestration day.
