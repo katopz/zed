@@ -555,21 +555,36 @@ pub fn default_movable(
 /// Parses a duration like `90s`, `30m`, `2h`, `1d`.
 pub fn parse_duration(text: &str) -> Result<Duration> {
     let text = text.trim();
-    let split = text
-        .find(|character: char| !character.is_ascii_digit())
-        .with_context(|| format!("{text:?}: add a unit, e.g. {text}m"))?;
-    let (amount, unit) = text.split_at(split);
-    let amount: u64 = amount
-        .parse()
-        .with_context(|| format!("invalid duration {text:?}"))?;
-    let seconds = match unit {
-        "s" => amount,
-        "m" => amount * 60,
-        "h" => amount * 3600,
-        "d" => amount * 86_400,
-        _ => bail!("invalid duration {text:?}: use 90s, 30m, 2h or 1d"),
-    };
-    Ok(Duration::from_secs(seconds))
+    let mut rest = text;
+    let mut seconds = 0u64;
+    loop {
+        let split = rest
+            .find(|character: char| !character.is_ascii_digit())
+            .with_context(|| format!("{text:?}: add a unit, e.g. {text}m"))?;
+        let (amount, tail) = rest.split_at(split);
+        let amount: u64 = amount
+            .parse()
+            .with_context(|| format!("invalid duration {text:?}"))?;
+        let unit_len = tail
+            .find(|character: char| character.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let (unit, tail) = tail.split_at(unit_len);
+        let scale = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86_400,
+            _ => bail!("invalid duration {text:?}: use 90s, 30m, 2h, 1h30m or 1d"),
+        };
+        seconds = amount
+            .checked_mul(scale)
+            .and_then(|segment| seconds.checked_add(segment))
+            .with_context(|| format!("duration {text:?} is too long"))?;
+        if tail.is_empty() {
+            return Ok(Duration::from_secs(seconds));
+        }
+        rest = tail;
+    }
 }
 
 fn now() -> String {
@@ -898,14 +913,20 @@ pub fn job_tier(est_secs: Option<u64>) -> JobTier {
 /// The human form of a seconds estimate ("45s", "30m", "2h", "3d") — what
 /// `parse_duration` accepts back.
 pub fn format_secs(secs: u64) -> String {
-    match secs {
-        s if s >= TIER_DAYS_SECS && s % TIER_DAYS_SECS == 0 => {
-            format!("{}d", s / TIER_DAYS_SECS)
-        }
-        s if s >= 3600 && s % 3600 == 0 => format!("{}h", s / 3600),
-        s if s >= 60 && s % 60 == 0 => format!("{}m", s / 60),
-        s => format!("{s}s"),
+    if secs == 0 {
+        return "0s".to_string();
     }
+    let parts = [
+        (secs / TIER_DAYS_SECS, "d"),
+        (secs % TIER_DAYS_SECS / 3600, "h"),
+        (secs % 3600 / 60, "m"),
+        (secs % 60, "s"),
+    ];
+    parts
+        .iter()
+        .filter(|(amount, _)| *amount > 0)
+        .map(|(amount, unit)| format!("{amount}{unit}"))
+        .collect()
 }
 
 /// The effective queue order, applied everywhere the queue is read (the
@@ -2755,7 +2776,9 @@ impl Mailroom {
                 let mut parts = vec!["rig".to_string(), "set-local".into(), id.to_string()];
                 if let Some(secs) = est_secs {
                     parts.push("--est".into());
-                    parts.push(format_secs(secs));
+                    // Plain seconds: a rig still running an older agent-mail
+                    // parses only single-unit durations like `1h30m`'s `5400s`.
+                    parts.push(format!("{secs}s"));
                 }
                 match urgent {
                     Some(true) => parts.push("--urgent".into()),

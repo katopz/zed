@@ -216,18 +216,36 @@ fn gpu_jobs_need_free_gpu_memory() {
 fn durations_parse() {
     assert_eq!(parse_duration("90s").unwrap(), Duration::from_secs(90));
     assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
+    assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_secs(5400));
+    assert_eq!(parse_duration("1d2h").unwrap(), Duration::from_secs(93_600));
     assert!(parse_duration("5").is_err());
     assert!(parse_duration("5w").is_err());
+    assert!(parse_duration("1h30").is_err());
+    assert!(parse_duration("1hm").is_err());
 }
 
 #[test]
 fn secs_format_round_trips_through_parse_duration() {
-    for secs in [45, 60, 1_800, 3_600, 7_200, 86_400, 3 * TIER_DAYS_SECS] {
+    for secs in [
+        45,
+        60,
+        1_800,
+        3_600,
+        5_400,
+        7_200,
+        15_600,
+        86_400,
+        93_661,
+        3 * TIER_DAYS_SECS,
+    ] {
         assert_eq!(parse_duration(&format_secs(secs)).unwrap().as_secs(), secs);
     }
     assert_eq!(format_secs(45), "45s");
     assert_eq!(format_secs(1_800), "30m");
     assert_eq!(format_secs(7_200), "2h");
+    assert_eq!(format_secs(5_400), "1h30m");
+    assert_eq!(format_secs(15_600), "4h20m");
+    assert_eq!(format_secs(93_661), "1d2h1m1s");
     assert_eq!(format_secs(3 * TIER_DAYS_SECS), "3d");
 }
 
