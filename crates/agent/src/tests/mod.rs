@@ -1573,6 +1573,344 @@ async fn test_tool_loop_guard_allows_non_consecutive_repeats(cx: &mut TestAppCon
     assert!(!markdown.contains("Tool call loop guard"), "{markdown}");
 }
 
+#[gpui::test]
+async fn test_tool_error_loop_guard_stops_varying_args_failures(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    thread.update(cx, |thread, _cx| {
+        thread.add_tool(FailingEchoTool);
+    });
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(
+                ClientUserMessageId::new(),
+                ["Run the failing echo tool"],
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Every call differs in its arguments (a counter, like the incident's
+    // `echo t1`..`echo t700`), but every failure is byte-identical. The
+    // input-keyed guard sees no repeat here; the result-keyed guard counts
+    // the identical failures instead.
+    let failing_tool_use = |round: usize| {
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: format!("call_{round}").into(),
+            name: FailingEchoTool::NAME.into(),
+            raw_input: json!({
+                "text": format!("t{round}"),
+                "message": "'.' is ambiguous in multi-root workspaces."
+            })
+            .to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({
+                "text": format!("t{round}"),
+                "message": "'.' is ambiguous in multi-root workspaces."
+            })),
+            is_input_complete: true,
+            thought_signature: None,
+        })
+    };
+
+    // TOOL_ERROR_LOOP_LIMIT identically-failing calls run normally, one per
+    // completion round.
+    for round in 1..=TOOL_ERROR_LOOP_LIMIT {
+        fake.send_last_event(&model, failing_tool_use(round));
+        fake.end_last(&model);
+        next_tool_call(&mut events).await;
+        cx.run_until_parked();
+    }
+
+    // The next identical failure trips the guard: the turn ends without
+    // issuing another completion request to the model.
+    fake.send_last_event(&model, failing_tool_use(TOOL_ERROR_LOOP_LIMIT + 1));
+    fake.end_last(&model);
+    next_tool_call(&mut events).await;
+    let remaining = events.collect::<Vec<_>>().await;
+    assert_eq!(stop_events(remaining), vec![acp_v2::StopReason::EndTurn]);
+    assert!(
+        fake.pending_completions().is_empty(),
+        "no further completion request should be issued after the error loop guard tripped"
+    );
+
+    let markdown = thread.read_with(cx, |thread, _| thread.to_markdown());
+    assert_eq!(
+        markdown.matches("**Tool Result**: failing_echo").count(),
+        TOOL_ERROR_LOOP_LIMIT + 1,
+        "{markdown}"
+    );
+    assert_eq!(
+        markdown.matches("**ERROR:**").count(),
+        TOOL_ERROR_LOOP_LIMIT + 1,
+        "{markdown}"
+    );
+    assert!(markdown.contains("Tool error loop guard"), "{markdown}");
+    assert!(
+        markdown.contains(&format!(
+            "failed {} times in a row",
+            TOOL_ERROR_LOOP_LIMIT + 1
+        )),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("'.' is ambiguous in multi-root workspaces."),
+        "the notice should name the repeated error: {markdown}"
+    );
+}
+
+#[gpui::test]
+async fn test_tool_error_loop_guard_trips_alternating_failing_calls(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    thread.update(cx, |thread, _cx| {
+        thread.add_tool(FailingEchoTool);
+    });
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(
+                ClientUserMessageId::new(),
+                ["Run the failing echo tool"],
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Alternation between two distinct calls (A, B, A, B) is the input-keyed
+    // guard's second blind spot: no consecutive run of identical inputs ever
+    // forms. As long as both sides fail identically, the result-keyed run
+    // still accumulates.
+    let failing_tool_use = |round: usize| {
+        let text = if round.is_multiple_of(2) {
+            "even"
+        } else {
+            "odd"
+        };
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: format!("call_{round}").into(),
+            name: FailingEchoTool::NAME.into(),
+            raw_input: json!({
+                "text": text,
+                "message": "the operation failed"
+            })
+            .to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({
+                "text": text,
+                "message": "the operation failed"
+            })),
+            is_input_complete: true,
+            thought_signature: None,
+        })
+    };
+
+    for round in 1..=TOOL_ERROR_LOOP_LIMIT {
+        fake.send_last_event(&model, failing_tool_use(round));
+        fake.end_last(&model);
+        next_tool_call(&mut events).await;
+        cx.run_until_parked();
+    }
+
+    fake.send_last_event(&model, failing_tool_use(TOOL_ERROR_LOOP_LIMIT + 1));
+    fake.end_last(&model);
+    next_tool_call(&mut events).await;
+    let remaining = events.collect::<Vec<_>>().await;
+    assert_eq!(stop_events(remaining), vec![acp_v2::StopReason::EndTurn]);
+    assert!(
+        fake.pending_completions().is_empty(),
+        "no further completion request should be issued after the error loop guard tripped"
+    );
+
+    let markdown = thread.read_with(cx, |thread, _| thread.to_markdown());
+    assert!(markdown.contains("Tool error loop guard"), "{markdown}");
+    assert!(
+        markdown.contains(&format!(
+            "failed {} times in a row",
+            TOOL_ERROR_LOOP_LIMIT + 1
+        )),
+        "{markdown}"
+    );
+}
+
+#[gpui::test]
+async fn test_tool_error_loop_guard_resets_when_error_changes(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    thread.update(cx, |thread, _cx| {
+        thread.add_tool(FailingEchoTool);
+    });
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(
+                ClientUserMessageId::new(),
+                ["Run the failing echo tool"],
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // A different error is a different failure mode, not a loop: a run of
+    // identically-failing calls that is interrupted by one differently-failing
+    // call resets the run — so the second run of (limit) failures never
+    // reaches limit + 1. This is the legitimate retry-after-change pattern
+    // the guard must not punish.
+    let failing_tool_use = |round: usize, message: &str| {
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: format!("call_{round}").into(),
+            name: FailingEchoTool::NAME.into(),
+            raw_input: json!({
+                "text": format!("probe {round}"),
+                "message": message
+            })
+            .to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({
+                "text": format!("probe {round}"),
+                "message": message
+            })),
+            is_input_complete: true,
+            thought_signature: None,
+        })
+    };
+
+    for round in 1..=TOOL_ERROR_LOOP_LIMIT {
+        fake.send_last_event(&model, failing_tool_use(round, "the operation failed"));
+        fake.end_last(&model);
+        next_tool_call(&mut events).await;
+        cx.run_until_parked();
+    }
+    // The error text changes here — the run resets.
+    fake.send_last_event(
+        &model,
+        failing_tool_use(TOOL_ERROR_LOOP_LIMIT + 1, "a different error"),
+    );
+    fake.end_last(&model);
+    next_tool_call(&mut events).await;
+    cx.run_until_parked();
+    for round in (TOOL_ERROR_LOOP_LIMIT + 2)..=(2 * TOOL_ERROR_LOOP_LIMIT + 1) {
+        fake.send_last_event(&model, failing_tool_use(round, "the operation failed"));
+        fake.end_last(&model);
+        next_tool_call(&mut events).await;
+        cx.run_until_parked();
+    }
+
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+    );
+    fake.end_last(&model);
+    let remaining = events.collect::<Vec<_>>().await;
+    assert_eq!(stop_events(remaining), vec![acp_v2::StopReason::EndTurn]);
+
+    let markdown = thread.read_with(cx, |thread, _| thread.to_markdown());
+    assert_eq!(
+        markdown.matches("**Tool Result**: failing_echo").count(),
+        2 * TOOL_ERROR_LOOP_LIMIT + 1,
+        "{markdown}"
+    );
+    assert!(!markdown.contains("Tool error loop guard"), "{markdown}");
+}
+
+#[gpui::test]
+async fn test_tool_error_loop_guard_resets_on_success(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    thread.update(cx, |thread, _cx| {
+        thread.add_tool(FailingEchoTool);
+        thread.add_tool(EchoTool);
+    });
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(ClientUserMessageId::new(), ["Run the tools"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // One success in between resets the run: (limit) failures, a success,
+    // then (limit) failures again never trips — without the reset the
+    // second batch's first failure would be failure (limit + 1) overall.
+    let failing_tool_use = |round: usize| {
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: format!("call_{round}").into(),
+            name: FailingEchoTool::NAME.into(),
+            raw_input: json!({
+                "text": format!("t{round}"),
+                "message": "the operation failed"
+            })
+            .to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({
+                "text": format!("t{round}"),
+                "message": "the operation failed"
+            })),
+            is_input_complete: true,
+            thought_signature: None,
+        })
+    };
+    let succeeding_tool_use = |round: usize| {
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: format!("call_{round}").into(),
+            name: EchoTool::NAME.into(),
+            raw_input: json!({"text": "finally"}).to_string(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({"text": "finally"})),
+            is_input_complete: true,
+            thought_signature: None,
+        })
+    };
+
+    for round in 1..=TOOL_ERROR_LOOP_LIMIT {
+        fake.send_last_event(&model, failing_tool_use(round));
+        fake.end_last(&model);
+        next_tool_call(&mut events).await;
+        cx.run_until_parked();
+    }
+    fake.send_last_event(&model, succeeding_tool_use(TOOL_ERROR_LOOP_LIMIT + 1));
+    fake.end_last(&model);
+    next_tool_call(&mut events).await;
+    cx.run_until_parked();
+    for round in (TOOL_ERROR_LOOP_LIMIT + 2)..=(2 * TOOL_ERROR_LOOP_LIMIT + 1) {
+        fake.send_last_event(&model, failing_tool_use(round));
+        fake.end_last(&model);
+        next_tool_call(&mut events).await;
+        cx.run_until_parked();
+    }
+
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+    );
+    fake.end_last(&model);
+    let remaining = events.collect::<Vec<_>>().await;
+    assert_eq!(stop_events(remaining), vec![acp_v2::StopReason::EndTurn]);
+
+    let markdown = thread.read_with(cx, |thread, _| thread.to_markdown());
+    assert!(!markdown.contains("Tool error loop guard"), "{markdown}");
+    assert!(markdown.contains("finally"), "{markdown}");
+}
+
 /// Same bug as `test_tool_call_id_scoped_per_completion_request`, but
 /// exercised through persistence and `Thread::replay()` instead of live
 /// streaming.
@@ -5531,6 +5869,7 @@ async fn setup(cx: &mut TestAppContext, model: TestModel) -> ThreadTest {
                             StreamingEchoTool::NAME: true,
                             StreamingJsonErrorContextTool::NAME: true,
                             StreamingFailingEchoTool::NAME: true,
+                            FailingEchoTool::NAME: true,
                             TerminalTool::NAME: true,
                         }
                     }

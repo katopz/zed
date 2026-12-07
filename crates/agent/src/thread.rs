@@ -80,6 +80,13 @@ const TOOL_CANCELED_MESSAGE: &str = "Tool canceled by user";
 /// stops the turn. Repeats that are not consecutive (e.g. re-running the same
 /// command after an edit) never accumulate toward it.
 const TOOL_LOOP_CALL_LIMIT: usize = 3;
+/// Issue 105: how many consecutive tool results failing with the same error
+/// signature (tool name + a prefix of the error text) a turn may produce
+/// before the error-run guard stops the turn. Higher than
+/// [`TOOL_LOOP_CALL_LIMIT`] because the calls themselves legitimately vary
+/// (the model may be probing); it is the identical *failure* that is the
+/// loop signal.
+pub(crate) const TOOL_ERROR_LOOP_LIMIT: usize = 8;
 /// Issue 078: how many consecutive identical non-empty text chunks a turn
 /// may stream before the generation is declared degenerate. Far above any
 /// legitimate repetition (a table, a repeated heading), far below the
@@ -3343,6 +3350,25 @@ impl Thread {
                 return Ok(());
             }
 
+            let error_loop_guard_notice = this.update(cx, |this, _| {
+                if &this.prompt_id == prompt_id {
+                    this.running_turn
+                        .as_ref()
+                        .and_then(|turn| turn.tool_error_run_guard.tripped.clone())
+                } else {
+                    None
+                }
+            })?;
+            if let Some(notice) = error_loop_guard_notice {
+                log::warn!("Tool error loop guard tripped, ending turn: {notice}");
+                telemetry::event!(
+                    "Agent Tool Error Loop Guard Tripped",
+                    thread_id = this.read_with(cx, |this, _| this.id.to_string())?,
+                    notice
+                );
+                return Ok(());
+            }
+
             if cancelled || *cancellation_rx.borrow() {
                 log::debug!("Turn cancelled by user, exiting");
                 return Ok(());
@@ -3601,6 +3627,26 @@ impl Thread {
         tool_result: LanguageModelToolResult,
     ) -> Result<(), anyhow::Error> {
         log::debug!("Tool finished {:?}", tool_result);
+
+        // The error-run guard must see the result before anything is stored,
+        // because a tripping result is replaced by the guard's notice (the
+        // loop-guard analogue of `loop_guard_refused_task`).
+        let tool_result = this.update(cx, |this, _cx| {
+            if &this.prompt_id == prompt_id {
+                if let Some(turn) = this.running_turn.as_mut()
+                    && let Some(notice) = turn.tool_error_run_guard.record(&tool_result)
+                {
+                    return LanguageModelToolResult {
+                        content: vec![LanguageModelToolResultContent::Text(Arc::from(notice))],
+                        tool_use_id: tool_result.tool_use_id,
+                        tool_name: tool_result.tool_name,
+                        is_error: true,
+                        output: None,
+                    };
+                }
+            }
+            tool_result
+        })?;
 
         event_stream.update_tool_call_fields(
             &scoped_tool_call_id(owning_message_ix, &tool_result.tool_use_id),
@@ -5276,6 +5322,9 @@ struct RunningTurn {
     streaming_tool_inputs: HashMap<LanguageModelToolUseId, ToolInputSender>,
     /// Detects the model repeating identical tool calls within this turn.
     tool_loop_guard: ToolLoopGuard,
+    /// Detects the model grinding identically-failing tool calls within this
+    /// turn, even when the calls' arguments vary.
+    tool_error_run_guard: ToolErrorRunGuard,
     text_loop_guard: TextLoopGuard,
 }
 
@@ -5396,6 +5445,106 @@ impl ToolLoopGuard {
     }
 }
 
+/// How many bytes of a failed result's error text feed the error signature
+/// and the trip notice. Long enough to keep distinct failures distinct (a
+/// counter or timestamp riding in the error would defeat the guard), short
+/// enough that a giant error dump cannot dominate the hash.
+const TOOL_ERROR_SIGNATURE_PREFIX_BYTES: usize = 200;
+
+/// Per-turn guard against a model grinding failing tool calls forever even
+/// when the arguments vary (issue 105: ~700 `echo t1`..`echo t700` calls each
+/// failing with the byte-identical workspace error). The input-keyed
+/// [`ToolLoopGuard`] never saw a repeat there, because every `raw_input`
+/// differed, and no layer read the tool RESULT. This guard is result-keyed:
+/// it counts consecutive failed results by their error signature (tool name
+/// + a prefix of the error text), so both varying-args churn and
+/// alternation between a few calls trip as long as the calls fail
+/// identically. Any successful result or a different error resets the run,
+/// leaving legitimate retry-after-change untouched. Once a run exceeds
+/// [`TOOL_ERROR_LOOP_LIMIT`], the trip notice ends the turn at the
+/// post-result check instead of issuing another model request.
+#[derive(Default)]
+struct ToolErrorRunGuard {
+    last_signature: Option<u64>,
+    consecutive_failures: usize,
+    tripped: Option<String>,
+}
+
+impl ToolErrorRunGuard {
+    /// Records a completed tool result. Returns `Some(notice)` when this
+    /// result trips the guard: the caller replaces the result's content with
+    /// the notice, so the transcript ends with the guard's verdict the same
+    /// way the input-keyed guard's refused call does (its remedy is visible
+    /// to both the user and the model's next turn). Skips results that are
+    /// not the model's error churn: the user's own cancel and the loop
+    /// guards' synthetic refusal results (whose tools never ran).
+    fn record(&mut self, tool_result: &LanguageModelToolResult) -> Option<String> {
+        if Self::is_excluded(tool_result) {
+            return None;
+        }
+        if !tool_result.is_error {
+            self.last_signature = None;
+            self.consecutive_failures = 0;
+            return None;
+        }
+        let error_text = Self::error_text(tool_result);
+        let signature = Self::signature(&tool_result.tool_name, &error_text);
+        if self.last_signature == Some(signature) {
+            self.consecutive_failures += 1;
+        } else {
+            self.last_signature = Some(signature);
+            self.consecutive_failures = 1;
+        }
+        if self.consecutive_failures > TOOL_ERROR_LOOP_LIMIT {
+            let prefix =
+                &error_text[..error_text.floor_char_boundary(TOOL_ERROR_SIGNATURE_PREFIX_BYTES)];
+            let notice = format!(
+                "Tool error loop guard: `{}` failed {} times in a row with the same error (limit \
+                 {}): {}. The turn has been stopped. The same call will keep failing identically \
+                 until the underlying problem is fixed; review the earlier results and change \
+                 approach instead of retrying.",
+                tool_result.tool_name, self.consecutive_failures, TOOL_ERROR_LOOP_LIMIT, prefix
+            );
+            self.tripped = Some(notice.clone());
+            return Some(notice);
+        }
+        None
+    }
+
+    fn is_excluded(tool_result: &LanguageModelToolResult) -> bool {
+        match tool_result.content.as_slice() {
+            [LanguageModelToolResultContent::Text(text)] => {
+                text.as_ref() == TOOL_CANCELED_MESSAGE
+                    || text.starts_with("Tool call loop guard:")
+                    || text.starts_with("Tool error loop guard:")
+            }
+            _ => false,
+        }
+    }
+
+    fn error_text(tool_result: &LanguageModelToolResult) -> String {
+        let mut text = String::new();
+        for part in &tool_result.content {
+            if let LanguageModelToolResultContent::Text(part) = part {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(part);
+            }
+        }
+        text.trim().to_string()
+    }
+
+    fn signature(tool_name: &str, error_text: &str) -> u64 {
+        let prefix =
+            &error_text[..error_text.floor_char_boundary(TOOL_ERROR_SIGNATURE_PREFIX_BYTES)];
+        let mut hasher = DefaultHasher::new();
+        tool_name.hash(&mut hasher);
+        prefix.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 impl RunningTurn {
     fn new(
         prompt_id: PromptId,
@@ -5412,6 +5561,7 @@ impl RunningTurn {
             cancellation_tx,
             streaming_tool_inputs: HashMap::default(),
             tool_loop_guard: ToolLoopGuard::default(),
+            tool_error_run_guard: ToolErrorRunGuard::default(),
             text_loop_guard: TextLoopGuard::default(),
         }
     }

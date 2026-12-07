@@ -224,6 +224,50 @@ impl AgentTool for EchoTool {
     }
 }
 
+/// A tool that always fails with a caller-provided error message. The
+/// `text` argument varies independently of the failure, so tests can model
+/// churn where the calls differ but the failure is byte-identical (issue 105).
+#[derive(JsonSchema, Serialize, Deserialize)]
+pub struct FailingEchoToolInput {
+    /// A varying argument (e.g. a counter in a churn loop).
+    pub text: String,
+    /// The error message the tool fails with.
+    pub message: String,
+}
+
+pub struct FailingEchoTool;
+
+impl AgentTool for FailingEchoTool {
+    type Input = FailingEchoToolInput;
+    type Output = String;
+
+    const NAME: &'static str = "failing_echo";
+
+    fn kind() -> acp::ToolKind {
+        acp::ToolKind::Other
+    }
+
+    fn initial_title(
+        &self,
+        _input: Result<Self::Input, serde_json::Value>,
+        _cx: &mut App,
+    ) -> SharedString {
+        "Failing echo".into()
+    }
+
+    fn run(
+        self: Arc<Self>,
+        input: ToolInput<Self::Input>,
+        _event_stream: ToolCallEventStream,
+        cx: &mut App,
+    ) -> Task<Result<String, String>> {
+        cx.spawn(async move |_cx| {
+            let input = input.recv().await.map_err(|e| e.to_string())?;
+            Err(input.message)
+        })
+    }
+}
+
 /// A tool that waits for a specified delay
 #[derive(JsonSchema, Serialize, Deserialize)]
 pub struct DelayToolInput {
