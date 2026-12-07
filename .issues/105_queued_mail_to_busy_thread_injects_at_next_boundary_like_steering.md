@@ -1,4 +1,4 @@
-# 104 — agent mail: default `queued` mode to a BUSY thread parks until the turn's natural end — inject at the next message boundary like steering
+# 105 — agent mail: default `queued` mode to a BUSY thread parks until the turn's natural end — inject at the next message boundary like steering
 
 **Status:** OPEN 2026-12-07 — filed from a measured delivery trace on m3 (session `zed-cb50914d@m3`, the sender-side lane). Owner verdict on the trace: end-of-turn is too slow to be useful as the default; queued-on-busy must inject at the next message boundary. **Routed:** amo (owner call 2026-12-07 — claim with a `**Claimed:**` lease line before implementing). Docs-only issue, no implementation landed with it.
 

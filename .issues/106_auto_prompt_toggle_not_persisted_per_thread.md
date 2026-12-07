@@ -1,4 +1,4 @@
-# 105 — agent panel: the auto-prompt toggle is not persisted per thread — reopening a thread from history randomly shows it back ON
+# 106 — agent panel: the auto-prompt toggle is not persisted per thread — reopening a thread from history randomly shows it back ON
 
 **Status:** OPEN 2026-12-07 — filed by kat (owner report) with the repro below; triaged on amo same day with the code pointers.
 
