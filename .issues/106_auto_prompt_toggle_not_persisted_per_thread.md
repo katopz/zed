@@ -31,4 +31,4 @@ On recreation, `ThreadView::new` (`conversation_view/thread_view.rs` L1096-1100)
 - The panel-level bool stays as the default for brand-new threads only; it must never override a thread's own saved choice.
 - Guard in tests: toggle off → drop the view → reload the thread from history → toggle reads OFF (deterministic, no randomness); a brand-new thread still follows the panel default; `branch_to_new_thread` keeps its explicit `auto_prompt_enabled: false`.
 
-**Claimed:** — (unowned; fix lane should lease this line per the fleet law before working)
+**Claimed:** zed-fleet@amo (this session), 1796612200, expires 2026-12-08T00:00Z — implementing the fix shape below (per-session-id persistence + the three-step resolution chain).
