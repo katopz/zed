@@ -1,6 +1,8 @@
 # 103 — agent threads: the post-turn `<stop>` adjudication needs a machine-decidable nothing-token (hold vs re-prompt vs spawn keyed on prose today)
 
-**Status:** OPEN 2026-12-06 — filed from the plan-664 T5 follow-through (thread `zed-91a2dbb5@m3`, the overflow successor of 102's session): the harness held correctly on the measured turn, but only by reading PROSE; the same summary shape one clause away from misfiring in both directions. Adjacent to 102 (the overflow+mail handoff) — that one fixes WHAT the successor receives; this one fixes HOW the harness decides what a finished turn's `<stop>` MEANS. Neither subsumes the other.
+**Status:** CLAIMED 2026-12-07 — filed from the plan-664 T5 follow-through (thread `zed-91a2dbb5@m3`, the overflow successor of 102's session): the harness held correctly on the measured turn, but only by reading PROSE; the same summary shape one clause away from misfiring in both directions. Adjacent to 102 (the overflow+mail handoff) — that one fixes WHAT the successor receives; this one fixes HOW the harness decides what a finished turn's `<stop>` MEANS. Neither subsumes the other.
+
+**Claimed:** zed-fleet@amo (this session), 1796606091, expires 2026-12-08T00:00Z — implementer lane on amo; the shared `classify_keyword_stop` parser in `crates/auto_prompt` is the substrate (all three decision paths route through it). 102 stays with its live boss@amo lease (expires 2026-12-09).
 
 **Repos:** zed (this)
 
