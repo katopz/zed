@@ -530,7 +530,7 @@ struct SpoolWake {
 /// a `*@rig` envelope is filed under the inbox it resolved to while still
 /// addressed `*@rig`.
 fn spool_wakes(mailroom: &Mailroom, names: &[String]) -> HashMap<String, Option<SpoolWake>> {
-    let arm_after = chrono::Utc::now() + MAIL_POLL_INTERVAL;
+    let arm_after = mailroom.now() + MAIL_POLL_INTERVAL;
     let mut wakes = HashMap::default();
     for name in names {
         let spool = mailroom.scheduled(std::slice::from_ref(name));

@@ -32,7 +32,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Inbox shared by every agent on a rig: `*@rig` goes here, first claimer wins.
@@ -459,13 +459,31 @@ struct HookInput {
     source: Option<String>,
 }
 
+/// The mailroom's time source. Production rooms read the wall clock; tests
+/// inject a stepped clock so due-ness is decided by the same time the
+/// scheduling lane reads instead of racing a real-clock window.
+pub type MailClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
+
 pub struct Mailroom {
     home: PathBuf,
+    clock: MailClock,
 }
 
 impl Mailroom {
     pub fn new(home: PathBuf) -> Self {
-        Self { home }
+        Self::with_clock(home, Arc::new(chrono::Utc::now))
+    }
+
+    pub fn with_clock(home: PathBuf, clock: MailClock) -> Self {
+        Self { home, clock }
+    }
+
+    /// "Now" for the scheduling lane: `deliver`'s future filter,
+    /// `promote_due`, and the bridge's arm-after horizon. Everything else
+    /// (liveness stamps, outbox backoff, broadcast lookback) keeps the real
+    /// clock.
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        (self.clock)()
     }
 
     pub fn from_env() -> Result<Self> {
@@ -613,7 +631,7 @@ impl Mailroom {
                     .with_context(|| format!("invalid deliver_at {at:?}"))
             })
             .transpose()?
-            .filter(|due| *due > chrono::Utc::now());
+            .filter(|due| *due > self.now());
         let inbox_name = match address.name.as_str() {
             ANY_NAME => self
                 .live_agents()
@@ -838,7 +856,7 @@ impl Mailroom {
 
     /// Moves scheduled mail whose time has come from `later/` into `new/`.
     fn promote_due(&self, names: &[String]) {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = self.now().timestamp_millis();
         for name in names {
             let inbox = self.inbox(name);
             let Ok(entries) = fs::read_dir(inbox.join("later")) else {
@@ -1610,7 +1628,7 @@ impl Mailroom {
                     self.save_last_paragraph(&event_session, cwd, transcript)
                 }
                 (Some("SessionStart"), _) => {
-                    let sensor = Mailroom::new(self.home.clone());
+                    let sensor = Mailroom::with_clock(self.home.clone(), self.clock.clone());
                     let cwd = cwd.to_string();
                     let source = input.source.clone();
                     std::thread::spawn(move || {
@@ -1639,7 +1657,7 @@ impl Mailroom {
         fs::write(&lock, &token)?;
         // Idle sessions are the rig's steady heartbeat, so their waiters also
         // retry mail parked for unreachable rigs (e.g. replies to a closed m3).
-        let flusher = Mailroom::new(self.home.clone());
+        let flusher = Mailroom::with_clock(self.home.clone(), self.clock.clone());
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(OUTBOX_FLUSH_EVERY);

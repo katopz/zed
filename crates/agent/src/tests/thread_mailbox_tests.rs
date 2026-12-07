@@ -298,10 +298,18 @@ fn enable_agent_mail(
     agent: &Entity<NativeAgent>,
     cx: &mut TestAppContext,
 ) -> (tempfile::TempDir, ::agent_mail::Mailroom) {
+    enable_agent_mail_with_clock(agent, cx, Arc::new(chrono::Utc::now))
+}
+
+fn enable_agent_mail_with_clock(
+    agent: &Entity<NativeAgent>,
+    cx: &mut TestAppContext,
+    clock: ::agent_mail::MailClock,
+) -> (tempfile::TempDir, ::agent_mail::Mailroom) {
     let home = tempfile::tempdir().unwrap();
-    let sender = ::agent_mail::Mailroom::new(home.path().to_path_buf());
+    let sender = ::agent_mail::Mailroom::with_clock(home.path().to_path_buf(), clock.clone());
     sender.init("m3").unwrap();
-    let mailroom = ::agent_mail::Mailroom::new(home.path().to_path_buf());
+    let mailroom = ::agent_mail::Mailroom::with_clock(home.path().to_path_buf(), clock);
     agent.update(cx, |agent, cx| {
         agent.agent_mail = Some(agent_mail_bridge::AgentMailState::start(
             mailroom,
@@ -310,6 +318,32 @@ fn enable_agent_mail(
         ));
     });
     (home, sender)
+}
+
+/// A [`MailClock`](::agent_mail::MailClock) the test can step, so due-ness is
+/// decided by the same time source the poller reads. It anchors to the real
+/// clock so absolute stamps stay plausible for code paths that still read the
+/// wall clock (liveness, stale gating).
+#[derive(Clone)]
+struct SteppedClock {
+    now: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
+}
+
+impl SteppedClock {
+    fn starting_now() -> Self {
+        Self {
+            now: Arc::new(std::sync::Mutex::new(chrono::Utc::now())),
+        }
+    }
+
+    fn clock(&self) -> ::agent_mail::MailClock {
+        let now = self.now.clone();
+        Arc::new(move || *now.lock().unwrap())
+    }
+
+    fn step(&self, by: chrono::Duration) {
+        *self.now.lock().unwrap() += by;
+    }
 }
 
 fn mail_to(
@@ -1161,9 +1195,8 @@ fn schedule_mail(
     let mut envelope = sender
         .compose(&to, "zed-bb@m3", body.to_string(), None)
         .unwrap();
-    envelope.deliver_at = Some(
-        (chrono::Utc::now() + deliver_in).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    );
+    envelope.deliver_at =
+        Some((sender.now() + deliver_in).to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     envelope.mode = mode;
     sender.send(&envelope).unwrap();
     envelope
@@ -1299,13 +1332,16 @@ async fn test_fyi_scheduled_mail_does_not_arm_waiting(cx: &mut TestAppContext) {
 
 /// The arm leg skips rows due within the next poll tick: one that comes due
 /// mid-tick is promoted and claimed right away, and arming it would leave a
-/// phantom Waiting state racing the delivery.
+/// phantom Waiting state racing the delivery. The clock is stepped, so both
+/// sides of the old real-wall-clock race (the 100ms not-yet-due window the
+/// poller read against) are decided by the time the poller itself sees.
 #[gpui::test]
 async fn test_scheduled_mail_due_within_a_tick_is_not_armed(cx: &mut TestAppContext) {
     let setup = setup_threads(1, cx).await;
     let (agent, fake) = (&setup.agent, &setup.fake);
     let thread = &setup.threads[0];
-    let (_home, sender) = enable_agent_mail(agent, cx);
+    let clock = SteppedClock::starting_now();
+    let (_home, sender) = enable_agent_mail_with_clock(agent, cx, clock.clock());
 
     schedule_mail(
         &sender,
@@ -1326,7 +1362,25 @@ async fn test_scheduled_mail_due_within_a_tick_is_not_armed(cx: &mut TestAppCont
     assert_eq!(
         fake.pending_completions_for(&thread.model).len(),
         0,
-        "the real clock has not reached the due time yet"
+        "the mailroom clock has not reached the due time yet"
+    );
+
+    // Past the due time the same row is promoted and claimed on the next
+    // tick — the mid-tick leg the arm skip exists for.
+    clock.step(chrono::Duration::seconds(6));
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+
+    assert!(
+        !thread
+            .acp_thread
+            .read_with(cx, |thread, _| thread.is_waiting_for_mail()),
+        "a wake delivered within its first tick never arms the waiting flag"
+    );
+    assert_eq!(
+        fake.pending_completions_for(&thread.model).len(),
+        1,
+        "the promoted wake is claimed once the clock passes its due time"
     );
 }
 
