@@ -27,8 +27,39 @@ if (-not (Test-Path $clangCl)) {
 
 $configPath = Join-Path $RepoRoot ".cargo\config.toml"
 $config = if (Test-Path $configPath) { Get-Content $configPath -Raw } else { "" }
+# The committed repo config may already carry an [env] table (e.g. MACOSX_DEPLOYMENT_TARGET);
+# TOML forbids a second header, so keys must be spliced into the existing table, never appended
+# as a new block (2026-12-07 job eb31c9e7: the appended duplicate [env] broke cargo config parse).
+$envHeaderCount = ([regex]::Matches($config, "(?m)^\[env\]\s*$")).Count
 if ($config -match "(?m)^\s*CC\s*=\s*.*clang-cl") {
-    Write-Host "[env] clang-cl block already present"
+    if ($envHeaderCount -gt 1) {
+        # self-repair a file this script (pre-fix) appended a second [env] header to: drop every
+        # extra bare [env] header -- its keys fall under the first table, which is valid TOML
+        $seen = 0
+        $kept = foreach ($line in ($config -split "\r?\n")) {
+            if ($line -match "^\[env\]\s*$") {
+                $seen++
+                if ($seen -gt 1) { continue }
+            }
+            $line
+        }
+        Set-Content -Path $configPath -Value (($kept -join "`r`n") + "`r`n") -NoNewline -Encoding utf8
+        Write-Host "deduped $($seen - 1) extra [env] header(s) in $configPath (keys kept under the first table)"
+    } else {
+        Write-Host "[env] clang-cl block already present"
+    }
+} elseif ($envHeaderCount -gt 0) {
+    $lines = @($config -split "\r?\n")
+    $ix = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match "^\[env\]\s*$") { $ix = $i; break } }
+    $envKeys = @(
+        "CC = `"C:\\Program Files\\LLVM\\bin\\clang-cl.exe`"",
+        "CXX = `"C:\\Program Files\\LLVM\\bin\\clang-cl.exe`""
+    )
+    $out = @($lines[0..$ix]) + $envKeys
+    if ($ix + 1 -lt $lines.Count) { $out += @($lines[($ix + 1)..($lines.Count - 1)]) }
+    Set-Content -Path $configPath -Value (($out -join "`r`n") + "`r`n") -NoNewline -Encoding utf8
+    Write-Host "added clang-cl CC/CXX into the existing [env] table in $configPath (file is now mirror-local dirty -- expected)"
 } else {
     $block = @"
 
