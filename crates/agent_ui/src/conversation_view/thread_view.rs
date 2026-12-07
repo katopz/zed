@@ -1069,6 +1069,10 @@ impl ThreadView {
         code_span_resolver: AgentCodeSpanResolver,
         thread_store: Option<Entity<ThreadStore>>,
         initial_content: Option<AgentInitialContent>,
+        // The toggle when `initial_content` carries no explicit value
+        // (issue 106): this thread's own last choice from the panel's
+        // per-session map, else the panel default — never a blind `true`.
+        fallback_auto_prompt: bool,
         mut subscriptions: Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1095,7 +1099,7 @@ impl ThreadView {
         let placeholder = placeholder_text(agent_display_name.as_ref(), has_slash_completions);
 
         let mut should_auto_submit = false;
-        let mut should_auto_prompt = true;
+        let mut should_auto_prompt = fallback_auto_prompt;
         let mut show_external_source_prompt_warning = false;
 
         let message_editor = cx.new(|cx| {
@@ -1132,7 +1136,9 @@ impl ThreadView {
                         profile_id,
                     } => {
                         should_auto_submit = auto_submit;
-                        should_auto_prompt = auto_prompt_enabled;
+                        if let Some(enabled) = auto_prompt_enabled {
+                            should_auto_prompt = enabled;
+                        }
                         if let Some(ref id) = profile_id {
                             let connection = thread.read(cx).connection().clone();
                             let session_id = thread.read(cx).session_id().clone();

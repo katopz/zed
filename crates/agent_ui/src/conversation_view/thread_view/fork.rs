@@ -2176,7 +2176,7 @@ impl ThreadView {
                             transcript,
                         ))],
                         auto_submit: false,
-                        auto_prompt_enabled: false,
+                        auto_prompt_enabled: Some(false),
                         profile_id: None,
                     }
                 });

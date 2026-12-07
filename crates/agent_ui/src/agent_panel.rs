@@ -569,7 +569,7 @@ pub fn init(cx: &mut App) {
                             Some(AgentInitialContent::ContentBlock {
                                 blocks: content_blocks,
                                 auto_submit: true,
-                                auto_prompt_enabled: true,
+                                auto_prompt_enabled: Some(true),
                                 profile_id: None,
                             }),
                             true,
@@ -598,7 +598,7 @@ pub fn init(cx: &mut App) {
                                 Some(AgentInitialContent::ContentBlock {
                                     blocks: content_blocks,
                                     auto_submit: true,
-                                    auto_prompt_enabled: true,
+                                    auto_prompt_enabled: Some(true),
                                     profile_id: None,
                                 }),
                                 true,
@@ -629,7 +629,7 @@ pub fn init(cx: &mut App) {
                                 Some(AgentInitialContent::ContentBlock {
                                     blocks: content_blocks,
                                     auto_submit: true,
-                                    auto_prompt_enabled: true,
+                                    auto_prompt_enabled: Some(true),
                                     profile_id: None,
                                 }),
                                 true,
@@ -1922,7 +1922,7 @@ impl AgentPanel {
             AgentInitialContent::ContentBlock {
                 blocks,
                 auto_submit: false,
-                auto_prompt_enabled: self.fork.auto_prompt_enabled,
+                auto_prompt_enabled: None,
                 profile_id: None,
             }
         });
@@ -4583,7 +4583,7 @@ impl AgentPanel {
             .map(|blocks| AgentInitialContent::ContentBlock {
                 blocks,
                 auto_submit: false,
-                auto_prompt_enabled: self.fork.auto_prompt_enabled,
+                auto_prompt_enabled: None,
                 profile_id: None,
             });
 
@@ -4903,9 +4903,11 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                     request.prompt.clone(),
                 ))],
                 auto_submit: true,
-                auto_prompt_enabled: panel
-                    .read_with(cx, |panel, _| panel.fork.auto_prompt_enabled)
-                    .unwrap_or(true),
+                auto_prompt_enabled: Some(
+                    panel
+                        .read_with(cx, |panel, _| panel.fork.auto_prompt_enabled)
+                        .unwrap_or(true),
+                ),
                 profile_id: None,
             };
 
@@ -5350,7 +5352,7 @@ impl AgentPanel {
         Some(AgentInitialContent::ContentBlock {
             blocks,
             auto_submit: false,
-            auto_prompt_enabled: self.fork.auto_prompt_enabled,
+            auto_prompt_enabled: None,
             profile_id: None,
         })
     }

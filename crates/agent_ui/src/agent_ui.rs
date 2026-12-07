@@ -615,7 +615,10 @@ pub enum AgentInitialContent {
     ContentBlock {
         blocks: Vec<acp_v2::ContentBlock>,
         auto_submit: bool,
-        auto_prompt_enabled: bool,
+        /// `None` when no one chose: the view resolves its own last toggle
+        /// (issue 106) and falls back to the panel default. `Some(v)` is an
+        /// explicit choice from the caller and wins over both.
+        auto_prompt_enabled: Option<bool>,
         profile_id: Option<String>,
     },
     FromExternalSource(ExternalSourcePrompt),

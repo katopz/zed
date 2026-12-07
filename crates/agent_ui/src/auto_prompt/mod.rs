@@ -939,7 +939,7 @@ pub(crate) fn dispatch_action_with_attempts(
                 crate::AgentInitialContent::ContentBlock {
                     blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(full_prompt))],
                     auto_submit: true,
-                    auto_prompt_enabled: true,
+                    auto_prompt_enabled: Some(true),
                     profile_id: action.profile_id.clone(),
                 }
             };

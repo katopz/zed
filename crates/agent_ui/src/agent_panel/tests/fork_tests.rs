@@ -800,3 +800,109 @@ async fn test_stream_cap_defers_background_continuation_until_slot_frees(cx: &mu
         );
     });
 }
+
+/// Issue 106: the auto-prompt toggle is a per-thread choice. Toggling OFF on
+/// a thread records the choice against that session (not just the live view
+/// entity), and the record survives navigating away — including when the
+/// idle view is evicted under the retention cap, which is the path that used
+/// to reset the toggle to ON: a recreated view resolves the thread's own
+/// last choice from this map instead of defaulting to ON
+/// (`resolve_auto_prompt_fallback`).
+#[gpui::test]
+async fn test_toggle_off_is_recorded_per_thread_and_survives_navigation(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    let connection = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id("loadable-stub".into())
+        .with_telemetry_id("loadable-stub".into());
+
+    let (session_a, _thread_id_a) =
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    cx.update(|_, _cx| {
+        connection.end_turn(session_a.clone(), acp::StopReason::EndTurn);
+    });
+    cx.run_until_parked();
+
+    // The toggle handler resolves the panel through the workspace.
+    let active_view = panel.update(&mut cx, |panel, _cx| {
+        panel
+            .active_conversation_view()
+            .expect("active view")
+            .clone()
+    });
+    let workspace = active_view.read_with(&cx, |view, _| {
+        view.workspace().upgrade().expect("workspace")
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.add_panel(panel.clone(), window, cx);
+    });
+    let toggle_on = active_view.read_with(&cx, |view, cx| {
+        view.root_thread_view()
+            .expect("thread view")
+            .read(cx)
+            .fork
+            .auto_prompt_enabled
+    });
+    assert!(
+        toggle_on,
+        "sanity: a fresh thread starts with the toggle on"
+    );
+
+    // Toggle OFF on thread A (currently active).
+    workspace.update_in(&mut cx, |_workspace, window, cx| {
+        window.dispatch_action(crate::auto_prompt::ToggleAutoPrompt.boxed_clone(), cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, cx| {
+        let view = panel.active_conversation_view().expect("active view");
+        let tv = view.read(cx).root_thread_view().expect("thread view");
+        assert!(
+            !tv.read(cx).fork.auto_prompt_enabled,
+            "the toggle must turn the active thread's auto-prompt off"
+        );
+        assert_eq!(
+            panel.per_thread_auto_prompt(&session_a),
+            Some(false),
+            "the choice must be recorded for this session, not just the view"
+        );
+    });
+
+    // Navigate away and evict the idle view: the recorded choice must
+    // outlive the view entity — it is what the recreated view resolves.
+    cx.update(|_, cx| {
+        AgentSettings::override_global(
+            AgentSettings {
+                max_idle_retained_threads: 0,
+                ..AgentSettings::get_global(cx).clone()
+            },
+            cx,
+        );
+    });
+    let (_session_b, _thread_id_b) =
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    cx.run_until_parked();
+    panel.update(&mut cx, |panel, cx| panel.cleanup_retained_threads(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.conversation_views().len()),
+        1,
+        "the setup: A's view must actually be evicted for recreation to resolve the record"
+    );
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.per_thread_auto_prompt(&session_a)),
+        Some(false),
+        "the per-thread choice must survive the view's eviction"
+    );
+}
+
+/// Issue 106: the resolution order for a recreated view — the thread's own
+/// last choice wins over the panel default; with neither, a view starts on.
+#[test]
+fn resolve_auto_prompt_fallback_prefers_the_thread_choice() {
+    use crate::conversation_view::resolve_auto_prompt_fallback;
+    assert!(!resolve_auto_prompt_fallback(Some(false), Some(true)));
+    assert!(resolve_auto_prompt_fallback(Some(true), Some(false)));
+    assert!(!resolve_auto_prompt_fallback(None, Some(false)));
+    assert!(resolve_auto_prompt_fallback(None, Some(true)));
+    assert!(resolve_auto_prompt_fallback(None, None));
+}

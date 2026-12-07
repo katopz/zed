@@ -71,7 +71,7 @@ pub(super) fn init(cx: &mut App) {
                                 full_prompt,
                             ))],
                             auto_submit: true,
-                            auto_prompt_enabled: true,
+                            auto_prompt_enabled: Some(true),
                             profile_id: action.profile_id.clone(),
                         }
                     };
@@ -116,6 +116,7 @@ pub(super) fn init(cx: &mut App) {
                     panel.update(cx, |panel, cx| {
                         if let Some(tv) = panel.active_thread_view(cx) {
                             let new_enabled = !tv.read(cx).fork.auto_prompt_enabled;
+                            let session_id = tv.read(cx).session_id.clone();
                             tv.update(cx, |tv, cx| {
                                 tv.fork.auto_prompt_enabled = new_enabled;
                                 log::info!(
@@ -129,6 +130,14 @@ pub(super) fn init(cx: &mut App) {
                                 cx.notify();
                             });
                             panel.fork.auto_prompt_enabled = new_enabled;
+                            // Issue 106: the choice is per thread, so the
+                            // toggle survives switching away and the view being
+                            // recreated — the panel-level bool is only the
+                            // default for brand-new threads.
+                            panel
+                                .fork
+                                .per_thread_auto_prompt
+                                .insert(session_id, new_enabled);
                         }
                     });
                 }
@@ -207,6 +216,14 @@ pub(super) fn auto_prompt_menu_entries(
 /// upstream struct and constructor carry a single seam line.
 pub(super) struct ForkAgentPanelState {
     pub(super) auto_prompt_enabled: bool,
+    /// Issue 106: the auto-prompt toggle keyed by session id. The toggle is a
+    /// per-thread choice, but the only state that used to hold it was the
+    /// live `ThreadView` entity plus this panel-level default — so reopening
+    /// a thread whose view had been recreated silently reset the toggle to
+    /// ON. The map survives view recreation for the panel's lifetime; an
+    /// explicit `AgentInitialContent` value still wins over it, and a
+    /// session with no record follows the panel default.
+    pub(super) per_thread_auto_prompt: HashMap<acp_v2::SessionId, bool>,
     /// Background timer that drains peer-agent-state notifications from
     /// `auto_prompt::peer_states` and injects them into the active agent
     /// thread as `AgentBoardNotification` entries. Held to keep the task alive.
@@ -223,6 +240,7 @@ impl Default for ForkAgentPanelState {
     fn default() -> Self {
         Self {
             auto_prompt_enabled: true,
+            per_thread_auto_prompt: HashMap::default(),
             _notification_drain_task: None,
             thread_broadcast_tails: HashMap::default(),
         }
@@ -525,6 +543,17 @@ impl AgentPanel {
 
     pub fn set_auto_prompt_enabled(&mut self, enabled: bool) {
         self.fork.auto_prompt_enabled = enabled;
+    }
+
+    /// The panel-level toggle: the default for brand-new threads only
+    /// (issue 106) — a thread's own last choice outranks it.
+    pub fn auto_prompt_enabled(&self) -> bool {
+        self.fork.auto_prompt_enabled
+    }
+
+    /// This session's own last toggle choice, when it made one (issue 106).
+    pub fn per_thread_auto_prompt(&self, session_id: &acp_v2::SessionId) -> Option<bool> {
+        self.fork.per_thread_auto_prompt.get(session_id).copied()
     }
 
     /// Like [`external_thread`](Self::external_thread) but parks the new thread

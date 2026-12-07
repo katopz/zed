@@ -713,6 +713,16 @@ pub(crate) enum RootThreadUpdated {
 
 impl EventEmitter<RootThreadUpdated> for ConversationView {}
 
+/// Issue 106: the auto-prompt toggle for a (re)created thread view — the
+/// thread's own last choice outranks the panel default; with neither, a
+/// view starts on (the historical default for brand-new threads).
+pub(crate) fn resolve_auto_prompt_fallback(
+    per_thread: Option<bool>,
+    panel_default: Option<bool>,
+) -> bool {
+    per_thread.or(panel_default).unwrap_or(true)
+}
+
 fn permission_option_for_action(
     options: &PermissionOptions,
     kind: acp_v2::PermissionOptionKind,
@@ -1748,6 +1758,22 @@ impl ConversationView {
             });
 
         let weak = cx.weak_entity();
+        // Issue 106: the toggle this thread was last set to wins over the
+        // panel default; a session with no record follows the panel. Without
+        // a panel (or workspace), a recreated view starts on — the historical
+        // default.
+        let fallback_auto_prompt = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+            .map(|panel| {
+                let panel = panel.read(cx);
+                resolve_auto_prompt_fallback(
+                    panel.per_thread_auto_prompt(&thread.read(cx).session_id().clone()),
+                    Some(panel.auto_prompt_enabled()),
+                )
+            })
+            .unwrap_or_else(|| resolve_auto_prompt_fallback(None, None));
         cx.new(|cx| {
             ThreadView::new(
                 self.thread_id,
@@ -1771,6 +1797,7 @@ impl ConversationView {
                 self.code_span_resolver.clone(),
                 self.thread_store.clone(),
                 initial_content,
+                fallback_auto_prompt,
                 subscriptions,
                 window,
                 cx,
@@ -4857,7 +4884,7 @@ pub(crate) mod tests {
             AgentInitialContent::ContentBlock {
                 blocks: source.clone(),
                 auto_submit: true,
-                auto_prompt_enabled: false,
+                auto_prompt_enabled: Some(false),
                 profile_id: None,
             },
             cx,
