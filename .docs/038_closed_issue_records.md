@@ -6,6 +6,12 @@ durable record lives in this row + the linked commits. Convention per the
 workspace's noise-reduction rule: work lands → the record is documented
 (here or in its own `.docs/NNN` page) → the issue file is removed.
 
+## Removed 2026-12-07 (zed lane zed-3fdbfab1@amo, issue 105)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 105 | Tool-call loop guard was input-keyed — a varying-args error churn (echo t1..t700, byte-identical failure each call) reset its run every call and nothing read tool RESULTS. FIXED: `ToolErrorRunGuard` beside `ToolLoopGuard` in `crates/agent/src/thread.rs` — result-keyed run on the error signature (tool name + first 200 bytes of error text, `floor_char_boundary`-sliced), trip at `TOOL_ERROR_LOOP_LIMIT`=8+1 identical failures, tripping result's content replaced by the notice (`loop_guard_refused_task` analogue), turn ends with `Agent Tool Error Loop Guard Tripped` telemetry; success or a different error resets; cancel sentinel + guard refusal results excluded. Deferred (optional axis, `- [-]` semantics): the per-turn no-success budget for varying-ERROR churn — needs its own false-positive analysis on legitimate error-grinding | fix `e364453698` + issue-file removal `e9cf1385b5` | this row; tests: `test_tool_error_loop_guard_stops_varying_args_failures`, `test_tool_error_loop_guard_trips_alternating_failing_calls`, `test_tool_error_loop_guard_resets_when_error_changes`, `test_tool_error_loop_guard_resets_on_success` (+ `FailingEchoTool` in test_tools, registered in the test profile) |
+
 ## Removed 2026-11-06 (zed idle lane, issue 055)
 
 | issue | verdict | landed in | durable record |
