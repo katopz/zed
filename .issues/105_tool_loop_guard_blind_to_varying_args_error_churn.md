@@ -2,6 +2,8 @@
 
 **Status:** FILED 2026-12-07 — the incident is measured first-hand (the sprint!387 V6 lane on m3, 2026-12-07 ~17:30–20:45 +07); the guard's blind class is identified at source; the fix shape below is deterministic, no LLM.
 
+**Claimed:** zed-3fdbfab1@amo, 1796660484, expires 2026-12-09T16:21Z
+
 **Routed:** zed-fleet@amo — file-only from the m3 incident lane; the fix is amo's (the zed-crate guard + the tests battery below). No m3 implementation owed.
 
 ## The incident (measured, first-hand)
