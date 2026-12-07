@@ -503,10 +503,7 @@ fn streak_label(ticks: u32) -> String {
 /// from its send time. `None` when neither timestamp parses — the row is
 /// never retired on a maybe.
 fn envelope_age(envelope: &Envelope) -> Option<chrono::Duration> {
-    let activity = envelope
-        .deliver_at
-        .as_deref()
-        .unwrap_or(&envelope.sent_at);
+    let activity = envelope.deliver_at.as_deref().unwrap_or(&envelope.sent_at);
     let activity = chrono::DateTime::parse_from_rfc3339(activity).ok()?;
     Some(chrono::Utc::now().signed_duration_since(activity))
 }
@@ -902,7 +899,7 @@ impl AgentMailState {
                                 .chain(live_elsewhere.iter())
                                 .cloned()
                                 .collect();
-                            if let Some(reason) = budget_closed.as_deref() {
+                            if let Some(reason) = budget_closed {
                                 stall.observe(
                                     ticks,
                                     &pending,
@@ -1402,7 +1399,8 @@ async fn resolve_route_retire(
     for target in &resolved {
         log::info!(
             "agent-mail: [resolve] inbox {} names saved thread {}",
-            target.inbox, target.session_id
+            target.inbox,
+            target.session_id
         );
     }
     let resolved_names: HashSet<&String> = resolved.iter().map(|target| &target.inbox).collect();
@@ -1426,7 +1424,14 @@ async fn resolve_route_retire(
             );
         }
     }
-    route_orphan_targets(candidates, resolved, spawn_enabled, budget, unresolved, ticks)
+    route_orphan_targets(
+        candidates,
+        resolved,
+        spawn_enabled,
+        budget,
+        unresolved,
+        ticks,
+    )
 }
 
 /// Splits orphan inboxes into resumes (names that resolved to a saved
@@ -2634,19 +2639,43 @@ mod tests {
 
         // First tick: the membership is new, so the full (disambiguated) list
         // is the report and the templated one-liner stays gated behind it.
-        stall.observe(10, &names, 3, "the mail-thread cap is reached", &live, "amo", &mut diagnostics);
+        stall.observe(
+            10,
+            &names,
+            3,
+            "the mail-thread cap is reached",
+            &live,
+            "amo",
+            &mut diagnostics,
+        );
         assert_eq!(stall.first_tick, Some(10));
         assert_eq!(stall.logged_at_of(&diagnostics), Some(10));
 
         // Same membership later: the one-liner gate holds the line down.
-        stall.observe(30, &names, 3, "the mail-thread cap is reached", &live, "amo", &mut diagnostics);
+        stall.observe(
+            30,
+            &names,
+            3,
+            "the mail-thread cap is reached",
+            &live,
+            "amo",
+            &mut diagnostics,
+        );
         assert_eq!(stall.first_tick, Some(10), "the streak keeps running");
         assert_eq!(stall.logged_at_of(&diagnostics), Some(10));
 
         // A newly stalled lane joins: the full list is re-printed (it must
         // name the new member) and the gate is re-armed.
         let grown = [names.as_slice(), &["zed-fde254c1".to_string()]].concat();
-        stall.observe(60, &grown, 3, "the mail-thread cap is reached", &live, "amo", &mut diagnostics);
+        stall.observe(
+            60,
+            &grown,
+            3,
+            "the mail-thread cap is reached",
+            &live,
+            "amo",
+            &mut diagnostics,
+        );
         assert_eq!(stall.logged_at_of(&diagnostics), Some(60));
 
         // A healthy tick resets the streak.
@@ -2675,11 +2704,7 @@ mod tests {
         };
         // Sent 20 days ago, never scheduled: 20 days old.
         let sent = chrono::Utc::now() - chrono::Duration::days(20);
-        let age = envelope_age(&envelope(
-            &sent.to_rfc3339(),
-            None,
-        ))
-        .unwrap();
+        let age = envelope_age(&envelope(&sent.to_rfc3339(), None)).unwrap();
         assert!(age >= MAIL_RETIRE_MIN_AGE, "plain old mail is retireable");
 
         // Sent long ago but due tomorrow: not old — an armed wake is not
@@ -2690,7 +2715,10 @@ mod tests {
             Some(&due.to_rfc3339()),
         ))
         .unwrap();
-        assert!(age < chrono::Duration::days(2), "a future wake is not stale");
+        assert!(
+            age < chrono::Duration::days(2),
+            "a future wake is not stale"
+        );
 
         // An unparseable timestamp is a maybe: never retire on it.
         assert_eq!(envelope_age(&envelope("not-a-timestamp", None)), None);

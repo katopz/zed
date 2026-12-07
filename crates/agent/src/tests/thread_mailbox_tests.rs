@@ -2719,9 +2719,7 @@ async fn test_releasing_the_host_connection_stops_its_poller_and_withdraws_its_i
 /// and concurrent turns stay bounded by the cap (the issue 099 model-pool
 /// guard).
 #[gpui::test]
-async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(
-    cx: &mut TestAppContext,
-) {
+async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(cx: &mut TestAppContext) {
     let setup = setup_threads(1, cx).await;
     let (agent, fake) = (&setup.agent, &setup.fake);
     let (_home, sender) = enable_agent_mail(agent, cx);
@@ -2735,9 +2733,7 @@ async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(
         .await
         .unwrap();
     let departed = |prefix: &str| {
-        let session_id = acp_v2::SessionId::new(format!(
-            "{prefix}-0000-0000-0000-000000000000"
-        ));
+        let session_id = acp_v2::SessionId::new(format!("{prefix}-0000-0000-0000-000000000000"));
         let mail_name = agent_mail_bridge::native_thread_mail_name(&session_id);
         (session_id, mail_name)
     };
@@ -2745,13 +2741,18 @@ async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(
     let fresh = departed("66666666");
     for (session_id, _) in parked.iter().chain(std::iter::once(&fresh)) {
         database
-            .save_thread(session_id.clone(), make_saved_thread("Departed"), Default::default())
+            .save_thread(
+                session_id.clone(),
+                make_saved_thread("Departed"),
+                Default::default(),
+            )
             .await
             .unwrap();
     }
 
     // Park two resumed threads idle on armed wakes: each runs its wake's
-    // turn, ends it, and re-arms a follow-up wake an hour out.
+    // turn, and — while the turn is still open, so the reconcile sweep sees
+    // the live session — arms a follow-up wake an hour out.
     for (session_id, mail_name) in &parked {
         schedule_mail(
             &sender,
@@ -2776,9 +2777,13 @@ async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(
             1,
             "the parked lane's wake must run its turn"
         );
+        // The turn spans reconcile sweeps (a real turn runs minutes; a sweep
+        // is every ~5 s), so the live lane gets armed while it is busy.
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
         fake.send_last_text(&model, "Done.");
         fake.end_last(&model);
-        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
     }
 
@@ -2786,7 +2791,10 @@ async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(
     // threads alive, but neither may hold a cap slot.
     agent.read_with(cx, |agent, _| {
         let state = agent.agent_mail.as_ref().unwrap();
-        assert!(state.pinned_threads.is_empty(), "idle-armed threads must not count against the cap");
+        assert!(
+            state.pinned_threads.is_empty(),
+            "idle-armed threads must not count against the cap"
+        );
         for (session_id, _) in &parked {
             assert!(
                 state.waiting_pins.contains_key(session_id),

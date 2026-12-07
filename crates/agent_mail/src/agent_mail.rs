@@ -2108,17 +2108,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let room = mailroom(dir.path(), "m3");
         let to = Address::parse("golfktp").unwrap();
-        let pending = room.compose(&to, "zed-bb", "old task".into(), None).unwrap();
+        let pending = room
+            .compose(&to, "zed-bb", "old task".into(), None)
+            .unwrap();
         room.send(&pending).unwrap();
         let scheduled = room
             .compose(&to, "zed-bb", "old wake".into(), None)
             .unwrap();
-        room.send(
-            &Envelope {
-                deliver_at: Some((chrono::Utc::now() + Duration::from_secs(3600)).to_rfc3339()),
-                ..scheduled.clone()
-            },
-        )
+        room.send(&Envelope {
+            deliver_at: Some((chrono::Utc::now() + Duration::from_secs(3600)).to_rfc3339()),
+            ..scheduled.clone()
+        })
         .unwrap();
 
         let names = vec!["golfktp".to_string()];
