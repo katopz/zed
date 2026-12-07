@@ -8,6 +8,22 @@ patches that a fresh checkout or a `cargo checkout` reset silently loses —
 command**. Run it after every fresh clone or checkout reset, before any
 `cargo build`.
 
+## Quirk 4 — the script itself must stay ASCII-only (2026-12-07, job 2d295c4f)
+
+Windows PowerShell 5.1 (`powershell`, the rig job runner's `powershell -File`
+invocation) reads a BOM-less UTF-8 script as ANSI/cp1252; an em-dash's
+trailing byte (0x94) decodes to U+201D, and PowerShell accepts curly quotes
+as string delimiters — so every em-dash inside a double-quoted string
+truncates that string mid-token and cascades parser errors from that point
+down (first hit was line 38, two pages away from the em-dashes). The Dec-3
+verified build predates the em-dash prose. The script is now ASCII-only by
+construction with the law in its header comment; any future edit must keep
+it that way (or save with a UTF-8 BOM — not the default anywhere).
+Also 4090-lane: `agent-mail rig run 4090` executes via cmd.exe, not
+PowerShell — job commands need cmd dialect (`cd /d`, `&&`, no cmdlets),
+with PowerShell entered explicitly via `powershell -File/-Command`
+(jobs cec0f7e4/2d295c4f, 2026-12-07).
+
 ## The recipe (verified working 2026-11-12, job 01a1cfa6, 41m17s)
 
 1. **Toolchain by cwd, never `--manifest-path`**: rustup resolves the
