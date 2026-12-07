@@ -2,6 +2,8 @@
 
 **Status:** OPEN — routed to the zed agent-mail implementation lane (routing pattern per Issue 102: implementation rides the runner lane, not the filing session). Evidence measured on amo, 2026-12-07 08:08–08:10 +07.
 
+**Claimed:** zed-fleet@amo (this session), 1796607193, expires 2026-12-08T00:00Z — implementing all four requests: the cap split in `crates/agent/src/agent_mail_bridge.rs` (pinned keep-alives vs the open-cap, preserving issue 099's model-pool guard), a `dead_letter`-style retire seam in `crates/agent_mail`, the stall one-liner, and the live-address disambiguation.
+
 ## Symptom (owner-visible)
 
 - Owner screenshot (2026-12-07 ~08:0x +07): the **boss@amo** lane displayed **stale** in the Zed UI.
