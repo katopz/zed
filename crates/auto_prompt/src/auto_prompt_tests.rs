@@ -443,6 +443,114 @@ fn stop_keyword_outcome_defers_violation_on_overflow() {
 }
 
 #[test]
+fn stop_keyword_outcome_nothing_token_holds_the_stop() {
+    // Issue 103: §(3) opening with the literal NOTHING token (+ inline
+    // advisory parenthetical) is the machine-decidable nothing — the stop
+    // holds: one housekeeping pass, then the halt. No corrective re-prompt,
+    // no fork (no overflow + NOTHING → hold, accept the stop).
+    let session = "stop-nothing-token-hold-test";
+    chain::clear_session(session);
+    let message = "## Summary\n\n\
+        **(1) Original task:** drain the wake queue.\n\n\
+        **(2) Accomplished:**\n\
+        - Reconciled the scheduled wakes.\n\n\
+        **(3) What remains: NOTHING (advisory: re-run the bench when the rig quiets; re-arm wakes from the live inbox)**\n\n\
+        **(4) Active plan state:** none.\n\n\
+        <stop>";
+    let mut data = overflow_test_data(session, Some(message));
+    data.context_exceeds_limit = false;
+    match stop_keyword_outcome(&data) {
+        Some(AutoPromptOutcome::Continue(action)) => {
+            assert!(
+                action.next_prompt.contains("housekeeping"),
+                "token stop must hold (housekeeping then halt): {}",
+                action.next_prompt
+            );
+            assert!(
+                !action.next_prompt.contains("stop was rejected"),
+                "a token stop must not be rejected: {}",
+                action.next_prompt
+            );
+            assert!(!action.force_new_thread, "a hold never forks");
+        }
+        other => panic!("expected Continue(housekeeping hold), got {other:?}"),
+    }
+    match stop_keyword_outcome(&data) {
+        Some(AutoPromptOutcome::Stopped { .. }) => {}
+        other => panic!("expected Stopped after the housekeeping pass, got {other:?}"),
+    }
+    chain::clear_session(session);
+}
+
+#[test]
+fn stop_keyword_outcome_advisory_bullets_without_token_re_prompt() {
+    // "Silence is not nothing" (issue 103): a lowercase nothing claim with
+    // advisory-labeled bullets is not the token — the bullets are the work
+    // signal and the stop is rejected with the corrective re-prompt, in
+    // place (never a fork).
+    let session = "stop-advisory-without-token-test";
+    let message = "## Summary\n\n\
+        **(3) What remains:** nothing actionable for this lane:\n\
+        - advisory: re-run the bench when the rig quiets\n\
+        - advisory: re-arm the wake from the live inbox\n\n\
+        <stop>";
+    let mut data = overflow_test_data(session, Some(message));
+    data.context_exceeds_limit = false;
+    match stop_keyword_outcome(&data) {
+        Some(AutoPromptOutcome::Continue(action)) => {
+            assert!(
+                action.next_prompt.contains("stop was rejected"),
+                "advisory bullets without the token must re-prompt: {}",
+                action.next_prompt
+            );
+            assert!(
+                !action.force_new_thread,
+                "the rejection re-prompts the SAME thread, never spawns"
+            );
+        }
+        other => panic!("expected Continue(corrective), got {other:?}"),
+    }
+}
+
+#[test]
+fn stop_keyword_outcome_nothing_token_with_open_bullets_re_prompts() {
+    // "Anything else in §(3) = work": the token plus an unmarked bullet is a
+    // contradiction — the bullet wins and the stop is rejected.
+    let session = "stop-token-with-work-test";
+    let message = "## Summary\n\n\
+        **(3) What remains: NOTHING (advisory: re-run the bench when the rig quiets)**\n\
+        - Rework the serializer format\n\n\
+        <stop>";
+    let mut data = overflow_test_data(session, Some(message));
+    data.context_exceeds_limit = false;
+    match stop_keyword_outcome(&data) {
+        Some(AutoPromptOutcome::Continue(action)) => {
+            assert!(
+                action.next_prompt.contains("stop was rejected")
+                    && action.next_prompt.contains("Rework the serializer"),
+                "token plus open work must quote the offender: {}",
+                action.next_prompt
+            );
+        }
+        other => panic!("expected Continue(corrective), got {other:?}"),
+    }
+}
+
+#[test]
+fn stop_keyword_outcome_defers_nothing_token_on_overflow() {
+    // Overflow + NOTHING: the keyword is deferred entirely — the Phase 1/2
+    // fork machine owns the round and reads the same token through the
+    // shared parser (§(3) NOTHING falls through to the idle loop there).
+    let session = "stop-token-overflow-test";
+    let message = "## Summary\n\n\
+        **(3) What remains: NOTHING (advisory: none)**\n\n\
+        <stop>";
+    let data = overflow_test_data(session, Some(message));
+    assert!(data.context_exceeds_limit);
+    assert!(stop_keyword_outcome(&data).is_none());
+}
+
+#[test]
 fn stop_keyword_outcome_repeated_violation_is_honored() {
     // One corrective round per distinct section: the identical violating
     // stop re-emitted after its correction halts the chain instead of

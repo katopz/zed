@@ -320,8 +320,7 @@ pub(crate) fn stop_keyword_violation_section(text: &str) -> Option<String> {
             return true;
         }
         if let Some(item) = numbered_item_text(line) {
-            let item_lower = item.to_lowercase();
-            if NOTHING_LEFT_CUES.iter().any(|cue| item_lower.contains(cue)) {
+            if is_nothing_statement(item) {
                 return false;
             }
         }
@@ -360,8 +359,154 @@ pub(crate) fn stop_keyword_violation_prompt(section: &str) -> String {
          Execute the highest-priority item now (claim/file a plan first when it is a \
          fresh engagement); do not summarize or re-emit `{STOP_KEYWORD}` for this list. \
          `{STOP_KEYWORD}` is valid only when every remaining item is blocked, \
-         owner-gated, or waiting on the user — stated explicitly in the section."
+         owner-gated, or waiting on the user — stated explicitly in the section — \
+         or when nothing is owed and the section opens with the literal `NOTHING` \
+         token: `(3) What remains: NOTHING (advisory: …)`."
     )
+}
+
+/// The canonical nothing-token for the Summary contract (issue 103): the
+/// what-remains section opens with the literal token `NOTHING` when the lane
+/// owes nothing — advisory residue follows inline as a parenthetical and is
+/// never parsed as work:
+/// `(3) What remains: NOTHING (advisory: re-run the bench when the rig quiets)`.
+/// Machine-decidable by design: the token's presence is the nothing signal,
+/// its absence is not. Lowercase prose cues keep only a secondary role, and
+/// "silence is not nothing" — a bullet without a deferral marker under
+/// either declaration still rejects the stop.
+pub(crate) const NOTHING_TOKEN: &str = "NOTHING";
+
+/// Label vocabulary that anchors the token position: the token is only
+/// recognized right after a colon whose label side names the what-remains
+/// section, so a mid-prose colon ("Note: NOTHING to report") never
+/// re-anchors the declaration.
+const SECTION_LABEL_TRIGGERS: &[&str] = &[
+    "what remains",
+    "what is left",
+    "what's left",
+    "remaining",
+    "still need",
+    "next step",
+    "todo",
+    "action items",
+    "left to do",
+    "pending",
+];
+
+/// Word-boundary token match at a fixed position: `NOTHINGNESS` and
+/// `NOTHING-BUT-WORK` never read as the token, so the declaration stays
+/// unambiguous.
+fn starts_with_nothing_token(content: &str) -> bool {
+    let Some(rest) = content.strip_prefix(NOTHING_TOKEN) else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|next| !next.is_alphanumeric() && next != '-')
+}
+
+/// True when the line declares the token right after a recognized section
+/// label: `**(3) What remains:** NOTHING (advisory: …)` / `Remaining: NOTHING`.
+fn token_after_label(line: &str) -> bool {
+    let Some(colon) = line.find(':') else {
+        return false;
+    };
+    // ':' is 1-byte ASCII, so `colon` is a char boundary in `line`.
+    let label = numbered_item_text(&line[..colon]).unwrap_or(&line[..colon]);
+    let label = label.trim().trim_matches('*').trim();
+    let lower = label.to_lowercase();
+    if !SECTION_LABEL_TRIGGERS
+        .iter()
+        .any(|trigger| lower.contains(trigger))
+    {
+        return false;
+    }
+    let content = line[colon + 1..]
+        .trim_start()
+        .trim_start_matches('*')
+        .trim_start();
+    starts_with_nothing_token(content)
+}
+
+/// True when the line itself opens with the token — the shape after a pure
+/// section label (`## What Remains` then `NOTHING (advisory: …)`).
+fn token_at_line_start(line: &str) -> bool {
+    let without_heading = line.trim().trim_start_matches('#').trim_start();
+    let without_number = numbered_item_text(without_heading).unwrap_or(without_heading);
+    let content = without_number.trim_start_matches('*').trim_start();
+    starts_with_nothing_token(content)
+}
+
+/// True when the what-remains section opens with the literal `NOTHING` token
+/// (issue 103). The token sits at the section's first content position:
+/// after the label colon on the trigger line, or alone on the line after a
+/// pure label (`**(3) What remains:**` / `## What Remains`). Advisory
+/// residue may follow inline — it is never parsed as work.
+pub(crate) fn remaining_section_declares_nothing(section: &str) -> bool {
+    let mut lines = section
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if token_after_label(first) {
+        return true;
+    }
+    let first_is_pure_label =
+        first.starts_with('#') || first.ends_with(':') || first.ends_with("**");
+    if first_is_pure_label {
+        return lines.next().is_some_and(token_at_line_start);
+    }
+    token_at_line_start(first)
+}
+
+/// A list item whose text is itself a nothing declaration (a prose cue or
+/// the literal token) never counts as work.
+fn is_nothing_statement(text: &str) -> bool {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    NOTHING_LEFT_CUES.iter().any(|cue| lower.contains(cue)) || starts_with_nothing_token(trimmed)
+}
+
+/// Real work inside a section that declared nothing: an actionable unchecked
+/// checkbox, or a bullet / numbered item without a deferral marker. Scanning
+/// starts past the section's label line and stops at the next bold label or
+/// heading, so bookkeeping paragraphs (plan state) never override the
+/// declaration — the same boundary `continues_remaining_region` draws.
+fn section_work_override(section: &str) -> bool {
+    let mut lines = section.lines().map(str::trim).filter(|l| !l.is_empty());
+    if lines.next().is_none() {
+        return false;
+    }
+    for line in lines {
+        if line.starts_with("**") || line.starts_with('#') {
+            break;
+        }
+        if is_actionable_checkbox(line) {
+            return true;
+        }
+        let numbered = numbered_item_text(line);
+        if !line.starts_with("- ") && !line.starts_with("* ") && numbered.is_none() {
+            continue;
+        }
+        let item_text = numbered.unwrap_or_else(|| {
+            line.strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .unwrap_or(line)
+        });
+        if is_nothing_statement(item_text) {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        if !DEFERRED_ITEM_MARKERS
+            .iter()
+            .any(|marker| contains_marker(&lower, marker))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Nothing-left cues: phrases a summary uses to declare that no work remains.
@@ -406,22 +551,17 @@ pub(crate) fn numbered_item_text(line: &str) -> Option<&str> {
 /// itself a nothing-left statement means tasks still remain (mixed sections
 /// like "Nothing critical, but T2 still needs verification" keep working).
 pub(crate) fn section_indicates_no_remaining_work(section: &str) -> bool {
-    let lower = section.to_lowercase();
-    if !NOTHING_LEFT_CUES.iter().any(|cue| lower.contains(cue)) {
-        return false;
+    if !remaining_section_declares_nothing(section) {
+        let lower = section.to_lowercase();
+        if !NOTHING_LEFT_CUES.iter().any(|cue| lower.contains(cue)) {
+            return false;
+        }
     }
-    !section.lines().any(|line| {
-        if is_actionable_checkbox(line) {
-            return true;
-        }
-        match numbered_item_text(line) {
-            Some(text) => {
-                let text_lower = text.to_lowercase();
-                !NOTHING_LEFT_CUES.iter().any(|cue| text_lower.contains(cue))
-            }
-            None => false,
-        }
-    })
+    // Real work overrides either declaration (issue 103, "silence is not
+    // nothing"): mixed sections like "Nothing actionable, but T2 still needs
+    // verification" keep working, and advisory-labeled bullets are no
+    // exception — without the token they are the work signal.
+    !section_work_override(section)
 }
 
 /// Markers that make a remaining-work bullet non-executable now: armed
@@ -1985,6 +2125,89 @@ mod tests {
         let result =
             extract_summary_next_steps(summary).expect("numbered negation must be detected");
         assert_eq!(result, SummaryContinuation::NothingLeft);
+    }
+
+    #[test]
+    fn nothing_token_after_the_section_label_declares_nothing() {
+        // Issue 103: the canonical form — the literal token right after the
+        // label colon, advisory residue inline as a parenthetical.
+        let inline = "**(3) What remains: NOTHING (advisory: re-run the bench when the rig quiets)";
+        assert!(remaining_section_declares_nothing(inline));
+        assert!(section_indicates_no_remaining_work(inline));
+        // Token alone on the line after a pure bold label.
+        let wrapped = "**(3) What remains:**\nNOTHING (advisory: re-run the bench)";
+        assert!(remaining_section_declares_nothing(wrapped));
+        assert!(section_indicates_no_remaining_work(wrapped));
+        // Heading form.
+        let heading = "## What Remains\n\nNOTHING (advisory: none)";
+        assert!(remaining_section_declares_nothing(heading));
+        assert!(section_indicates_no_remaining_work(heading));
+    }
+
+    #[test]
+    fn nothing_token_requires_the_fixed_position_and_word_boundary() {
+        // Lowercase prose stays prose — only the literal token is canonical.
+        assert!(!remaining_section_declares_nothing(
+            "**(3) What remains:** nothing owed by this lane"
+        ));
+        // Mid-sentence and embedded forms are not the token.
+        assert!(!remaining_section_declares_nothing(
+            "**(3) What remains:** two items — NOTHING blocked"
+        ));
+        assert!(!remaining_section_declares_nothing(
+            "## What Remains\n\n- [ ] NOTHINGNESS cleanup"
+        ));
+        // A mid-prose colon never re-anchors the token position.
+        assert!(!remaining_section_declares_nothing(
+            "Note: NOTHING to report — the port is still open"
+        ));
+    }
+
+    #[test]
+    fn nothing_claim_is_overridden_by_open_bullets() {
+        // "Anything else in §(3) = work": an unmarked bullet under the token
+        // rejects the nothing declaration.
+        let section = "**(3) What remains: NOTHING (advisory: the wake re-arm)**\n\
+                       - Rework the serializer format";
+        assert!(remaining_section_declares_nothing(section));
+        assert!(!section_indicates_no_remaining_work(section));
+    }
+
+    #[test]
+    fn nothing_claim_tolerates_deferred_bullets_and_advisory_prose() {
+        let section = "**(3) What remains:**\n\
+                       NOTHING (advisory: re-run the bench when the rig quiets)\n\
+                       - 32K cooled-window cell (7-min cooldown protocol)\n\
+                       - Phase 3 owner-gated, needs you to scope it";
+        assert!(remaining_section_declares_nothing(section));
+        assert!(section_indicates_no_remaining_work(section));
+    }
+
+    #[test]
+    fn advisory_labeled_bullets_are_no_longer_rescued_by_a_prose_cue() {
+        // "Silence is not nothing" (issue 103): a lowercase nothing cue with
+        // advisory-labeled bullets is NOT a nothing declaration — the bullets
+        // are the work signal and keep the violation alive.
+        let section = "**(3) What remains:** nothing actionable for this lane:\n\
+                       - advisory: re-run the bench when the rig quiets\n\
+                       - advisory: re-arm the wake from the live inbox";
+        assert!(!remaining_section_declares_nothing(section));
+        assert!(!section_indicates_no_remaining_work(section));
+    }
+
+    #[test]
+    fn nothing_token_summary_extracts_the_idle_loop_fall_through() {
+        // Overflow + NOTHING falls through to the idle loop: the fork
+        // machine's reader classifies the token summary as NothingLeft.
+        let summary = "## Summary\n\n\
+                       **(1) Original task:** drain the wake queue.\n\n\
+                       **(2) Accomplished:**\n- Reconciled the wakes.\n\n\
+                       **(3) What remains: NOTHING (advisory: re-run the bench later)**\n\n\
+                       **(4) Active plan state:** none.";
+        assert_eq!(
+            extract_summary_next_steps(summary),
+            Some(SummaryContinuation::NothingLeft)
+        );
     }
 
     #[test]
