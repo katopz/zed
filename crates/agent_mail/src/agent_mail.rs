@@ -966,6 +966,45 @@ impl Mailroom {
         }
     }
 
+    /// Issue 104: retires a stale inbox — every waking row moves from `new/`
+    /// and `later/` into the inbox's `dead/`, which sits outside every scan
+    /// (pending, scheduled, discover), so the inbox stops appearing in due
+    /// scans and stops consuming delivery attention. Rows stay on disk for
+    /// forensics (never deleted); each later/ row keeps its
+    /// `<due-ms>_<id>.json` name so the original due time stays readable.
+    /// Moves are the lock-free idiom this spool already uses (`claim`,
+    /// `dead_letter`): a row a concurrent claimer wins reads as done —
+    /// retirement is idempotent. Caller gates the verdict: live inboxes,
+    /// system inboxes, the shared `@` fallbacks, and names whose saved
+    /// thread still resolves must never reach here.
+    /// Returns how many rows moved.
+    pub fn retire_inbox(&self, name: &str) -> Result<usize> {
+        validate_name(name)?;
+        let inbox_dir = self.inbox(name);
+        let dead = inbox_dir.join("dead");
+        fs::create_dir_all(&dead).with_context(|| format!("creating {}", dead.display()))?;
+        let mut moved = 0;
+        for row in ["new", "later"] {
+            let Ok(entries) = fs::read_dir(inbox_dir.join(row)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                match fs::rename(entry.path(), dead.join(&file_name)) {
+                    Ok(()) => moved += 1,
+                    // A concurrent claimer/promotion won the row; it is
+                    // delivered or re-filed, not lost.
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => eprintln!(
+                        "agent-mail: retiring {} failed, skipping it: {error}",
+                        entry.path().display()
+                    ),
+                }
+            }
+        }
+        Ok(moved)
+    }
+
     /// Moves each message `new/` → `cur/`; the rename is the lock, so concurrent
     /// claimers (two hooks, a hook and `recv`) never both receive one message.
     /// Per-row tolerance (issue 094 row A): a row that fails to parse after its
@@ -2058,6 +2097,55 @@ mod tests {
             1,
             "the just-claimed mail is the backing record of what the reader was shown"
         );
+    }
+
+    /// Issue 104: retiring a stale inbox moves its waking rows (`new/` and
+    /// `later/`) into the inbox's `dead/` — outside every scan — so the inbox
+    /// stops appearing in pending/scheduled/discover while every row stays
+    /// on disk for forensics. Idempotent; moves only, never deletes.
+    #[test]
+    fn retire_inbox_archives_rows_out_of_every_scan_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let to = Address::parse("golfktp").unwrap();
+        let pending = room.compose(&to, "zed-bb", "old task".into(), None).unwrap();
+        room.send(&pending).unwrap();
+        let scheduled = room
+            .compose(&to, "zed-bb", "old wake".into(), None)
+            .unwrap();
+        room.send(
+            &Envelope {
+                deliver_at: Some((chrono::Utc::now() + Duration::from_secs(3600)).to_rfc3339()),
+                ..scheduled.clone()
+            },
+        )
+        .unwrap();
+
+        let names = vec!["golfktp".to_string()];
+        assert_eq!(room.retire_inbox("golfktp").unwrap(), 2);
+        assert!(
+            room.peek(&names).is_empty() && room.scheduled(&names).is_empty(),
+            "retired rows sit outside every scan"
+        );
+        assert!(!room.pending_names().contains(&"golfktp".to_string()));
+        assert!(!room.scheduled_inboxes().contains(&"golfktp".to_string()));
+
+        // Everything is still on disk, both kinds, recoverable by hand.
+        let dead = dir.path().join("inbox").join("golfktp").join("dead");
+        let retired: Vec<String> = fs::read_dir(&dead)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(retired.len(), 2, "both rows archived: {retired:?}");
+        assert!(retired.iter().any(|name| name.contains(&pending.id)));
+        assert!(
+            retired.iter().any(|name| name.contains(&scheduled.id)),
+            "the later/ row keeps its <due-ms>_<id> name for forensics"
+        );
+
+        // Idempotent: retiring again moves nothing and fails nothing.
+        assert_eq!(room.retire_inbox("golfktp").unwrap(), 0);
     }
 
     #[test]

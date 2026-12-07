@@ -39,6 +39,14 @@ const SCHEDULED_RECONCILE_TICKS: u32 = 10;
 /// unrouted after this is stuck at one of the logged hops (issue 090).
 pub const WAKE_OVERDUE_GRACE: Duration = Duration::from_secs(60);
 
+/// Issue 104: waking mail whose newest row has been sitting undelivered this
+/// long, in an inbox no saved thread answers to and no live session claims,
+/// is dead — the poller retires it out of the due scan (moved to `dead/`,
+/// never deleted). Well past `WAIT_MAX` (7 days), so nothing that could
+/// still be waited on or woken is thrown away, and far past any live lane's
+/// attention horizon.
+const MAIL_RETIRE_MIN_AGE: chrono::Duration = chrono::Duration::days(14);
+
 thread_local! {
     /// Per agent, whether its connection's owner released; a thread-local
     /// because `AgentConnection::shutdown` has no `cx` to reach a global with.
@@ -339,6 +347,11 @@ struct TickPlan {
     inbox_names: Vec<String>,
     /// Slots left under `mail_spawn_thread_cap` when a host project exists.
     mail_budget: Option<usize>,
+    /// The cap itself, for the stall summary (issue 104).
+    cap: usize,
+    /// This machine's rig name, for live-address disambiguation in the
+    /// stall summary (issue 104).
+    self_rig: String,
     spawn_enabled: bool,
     /// Inboxes another poller in this process has a live session on.
     live_elsewhere: HashSet<String>,
@@ -375,6 +388,127 @@ impl WakeDiagnostics {
         self.logged_at.insert(hop, ticks);
         log::log!(level, "{}", message());
     }
+
+    /// Records a hop as just logged without logging: a caller that printed
+    /// the message itself (the stall full-list on membership change) still
+    /// wants the interval gate to suppress the templated follow-up.
+    fn mark(&mut self, hop: &'static str, ticks: u32) {
+        self.logged_at.insert(hop, ticks);
+    }
+}
+
+/// Issue 104: budget-stall reporting state. The full stalled-inbox list is
+/// logged when the stall first appears and whenever its membership changes
+/// (a newly stalled lane must be named); between those, one line per
+/// `WAKE_DIAGNOSTIC_INTERVAL_TICKS` carries the streak and the cap instead
+/// of re-printing every name every ~20 s.
+#[derive(Default)]
+struct StallSummary {
+    /// First tick of the current stall; `None` while delivery is healthy.
+    first_tick: Option<u32>,
+    /// The stalled-inbox set as the last full report printed it.
+    logged_names: Vec<String>,
+}
+
+impl StallSummary {
+    fn reset(&mut self) {
+        self.first_tick = None;
+        self.logged_names.clear();
+    }
+
+    fn observe(
+        &mut self,
+        ticks: u32,
+        names: &[String],
+        cap: usize,
+        reason: &str,
+        live_names: &HashSet<String>,
+        self_rig: &str,
+        diagnostics: &mut WakeDiagnostics,
+    ) {
+        let first = *self.first_tick.get_or_insert(ticks);
+        let mut names: Vec<String> = names.to_vec();
+        names.sort();
+        let changed = self.logged_names != names;
+        let streak = streak_label(ticks.saturating_sub(first));
+        // A stalled `zed-*` name whose suffix names a live inbox is a dead
+        // spelling of a live lane (`zed-boss` vs `boss@amo`); print the live
+        // address beside it so mail to the dead spelling is not chased.
+        let mut collisions = 0usize;
+        let disambiguated: Vec<String> = names
+            .iter()
+            .map(|name| match live_lane_address(name, live_names, self_rig) {
+                Some(address) => {
+                    collisions += 1;
+                    format!("{name} (live: {address})")
+                }
+                None => name.clone(),
+            })
+            .collect();
+        if changed {
+            let collisions_note = if collisions > 0 {
+                format!(", {collisions} name(s) colliding with a live lane")
+            } else {
+                String::new()
+            };
+            log::warn!(
+                "agent-mail: [stall] {} due inbox(es) cannot be delivered: {reason} — cap {cap}, \
+                 streak {streak}{collisions_note}: {disambiguated:?}",
+                names.len(),
+            );
+            diagnostics.mark("budget", ticks);
+        } else {
+            let collisions_note = if collisions > 0 {
+                format!(", {collisions} name(s) colliding with a live lane (see the first report)")
+            } else {
+                String::new()
+            };
+            diagnostics.log("budget", ticks, log::Level::Warn, || {
+                format!(
+                    "agent-mail: [stall] {} inboxes · streak {streak} · cap {cap} — {reason} · \
+                     full inbox list in the first report{collisions_note}",
+                    names.len()
+                )
+            });
+        }
+        self.logged_names = names;
+    }
+}
+
+/// `zed-<name>` stalled while `<name>` is a live inbox here or elsewhere:
+/// the stalled spelling is a dead variant of a live lane. Returns the live
+/// address (`<base>@<rig>`) for the stall report.
+fn live_lane_address(name: &str, live_names: &HashSet<String>, self_rig: &str) -> Option<String> {
+    let base = name.strip_prefix("zed-")?;
+    if base.is_empty() || !live_names.contains(base) {
+        return None;
+    }
+    Some(format!("{base}@{self_rig}"))
+}
+
+/// Poll-tick count → `"<1 min"` / `"N min"` (one tick is MAIL_POLL_INTERVAL).
+fn streak_label(ticks: u32) -> String {
+    let secs = (ticks as u128 * MAIL_POLL_INTERVAL.as_millis()) / 1000;
+    let mins = u64::try_from(secs / 60).unwrap_or(u64::MAX);
+    if mins == 0 {
+        "<1 min".to_string()
+    } else {
+        format!("{mins} min")
+    }
+}
+
+/// How long an envelope has been sitting on this rig, for the retirement
+/// age check (issue 104): scheduled mail ages from its due time (a wake
+/// parked in `later/` for next month is not stale, it is armed), plain mail
+/// from its send time. `None` when neither timestamp parses — the row is
+/// never retired on a maybe.
+fn envelope_age(envelope: &Envelope) -> Option<chrono::Duration> {
+    let activity = envelope
+        .deliver_at
+        .as_deref()
+        .unwrap_or(&envelope.sent_at);
+    let activity = chrono::DateTime::parse_from_rfc3339(activity).ok()?;
+    Some(chrono::Utc::now().signed_duration_since(activity))
 }
 
 /// One inbox's rows in the scheduled spool, as the arm leg and the sidebar
@@ -478,6 +612,7 @@ impl AgentMailState {
                 let mut ticks: u32 = 0;
                 let mut unresolved: HashMap<String, UnresolvedProbe> = HashMap::default();
                 let mut diagnostics = WakeDiagnostics::default();
+                let mut stall = StallSummary::default();
                 loop {
                     cx.background_executor().timer(MAIL_POLL_INTERVAL).await;
                     ticks = ticks.wrapping_add(1);
@@ -548,10 +683,20 @@ impl AgentMailState {
                         // `mail_spawn_thread_cap` for the agent's lifetime,
                         // and past the cap every later due wake sat unclaimed
                         // until the user opened the thread by hand.
+                        // Issue 104: the cap counts threads with a turn in
+                        // flight only (`status != Idle`). A thread parked idle
+                        // on an armed wake used to hold its slot too — with
+                        // dozens of stale lanes re-arming wakes, the cap
+                        // saturated with threads running no turns and every
+                        // due delivery stalled behind them (the box-wide
+                        // "lanes appear stale" report). The keep-alive for
+                        // those parked threads lives in `waiting_pins`
+                        // (issue 075), so nothing is released that a wake
+                        // still needs; concurrent turns stay bounded by the
+                        // cap, which is the model-pool guard issue 099 added.
                         state.pinned_threads.retain(|session_id, pin| {
                             agent.sessions.contains_key(session_id)
-                                && (pin.read(cx).status() != ThreadStatus::Idle
-                                    || pin.read(cx).is_waiting_for_mail())
+                                && pin.read(cx).status() != ThreadStatus::Idle
                         });
                         state.waiting_pins.retain(|session_id, pin| {
                             // The pin outlives the flag: any mail claimed for the
@@ -618,6 +763,8 @@ impl AgentMailState {
                                     .is_some_and(|project| project.upgrade().is_some());
                             let fork_settings = AgentSettings::get_global(cx).fork.clone();
                             let spawn_enabled = fork_settings.agent_mail_spawn_threads;
+                            let cap = fork_settings.mail_spawn_thread_cap;
+                            let self_rig = state.self_rig.clone();
                             let budget_closed = if shutting_down {
                                 Some("the connection's owner released")
                             } else if !has_host {
@@ -642,6 +789,8 @@ impl AgentMailState {
                                 live_entries,
                                 inbox_names,
                                 mail_budget,
+                                cap,
+                                self_rig,
                                 spawn_enabled,
                                 live_elsewhere,
                                 budget_closed,
@@ -655,6 +804,8 @@ impl AgentMailState {
                         live_entries,
                         inbox_names,
                         mail_budget,
+                        cap,
+                        self_rig,
                         spawn_enabled,
                         live_elsewhere,
                         budget_closed,
@@ -692,6 +843,7 @@ impl AgentMailState {
                     let pending = {
                         let mailroom = mailroom.clone();
                         let live_names = inbox_names.clone();
+                        let live_elsewhere = live_elsewhere.clone();
                         cx.background_spawn(async move {
                             discover_orphan_targets(&mailroom, &live_names, &live_elsewhere)
                         })
@@ -712,60 +864,65 @@ impl AgentMailState {
                             },
                         );
                     }
+                    let candidates = pending
+                        .iter()
+                        .filter(|name| {
+                            unresolved
+                                .get(*name)
+                                .is_none_or(|probe| probe.is_due(ticks))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
                     let (resume_targets, spawn_targets) = if let Some(budget) = mail_budget {
-                        let candidates = pending
-                            .iter()
-                            .filter(|name| {
-                                unresolved
-                                    .get(*name)
-                                    .is_none_or(|probe| probe.is_due(ticks))
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        if candidates.is_empty() {
-                            (Vec::new(), Vec::new())
-                        } else {
-                            match lookup_saved_threads(cx, candidates.clone()).await {
-                                Ok(resolved) => {
-                                    // Hop `resolve`: each candidate either names a
-                                    // saved thread (resume), may spawn, or is logged
-                                    // by `route_orphan_targets` as unresolvable.
-                                    for target in &resolved {
-                                        log::info!(
-                                            "agent-mail: [resolve] inbox {} names saved thread {}",
-                                            target.inbox, target.session_id
-                                        );
-                                    }
-                                    route_orphan_targets(
-                                        candidates,
-                                        resolved,
-                                        spawn_enabled,
-                                        budget,
-                                        &mut unresolved,
-                                        ticks,
-                                    )
-                                }
-                                Err(error) => {
-                                    log::error!(
-                                        "agent-mail: [resolve] looking up saved threads failed: {error:#}"
-                                    );
-                                    (Vec::new(), Vec::new())
-                                }
-                            }
-                        }
+                        // Delivery is possible again — the stall (if any) is over.
+                        stall.reset();
+                        resolve_route_retire(
+                            cx,
+                            &mailroom,
+                            candidates,
+                            spawn_enabled,
+                            budget,
+                            &mut unresolved,
+                            ticks,
+                        )
+                        .await
                     } else {
-                        // Hop `budget`: the gate was closed, so nothing below runs.
-                        // Named here because this is where a due wake used to
-                        // die without a trace (issue 090).
-                        if !pending.is_empty()
-                            && let Some(reason) = budget_closed
-                        {
-                            diagnostics.log("budget", ticks, log::Level::Warn, || {
-                                format!(
-                                    "agent-mail: [stall] {} due inbox(es) ({pending:?}) cannot be delivered: {reason}",
-                                    pending.len()
-                                )
-                            });
+                        // Hop `budget`: the gate was closed, so delivery cannot
+                        // run. Named here because this is where a due wake used
+                        // to die without a trace (issue 090). Resolution and
+                        // retirement still run below (budget 0) — they cost no
+                        // turn — so the summary names the stalled lanes and
+                        // stale inboxes drain even while every slot is held
+                        // (issue 104).
+                        if pending.is_empty() {
+                            stall.reset();
+                        } else {
+                            let live: HashSet<String> = inbox_names
+                                .iter()
+                                .chain(live_elsewhere.iter())
+                                .cloned()
+                                .collect();
+                            if let Some(reason) = budget_closed.as_deref() {
+                                stall.observe(
+                                    ticks,
+                                    &pending,
+                                    cap,
+                                    reason,
+                                    &live,
+                                    &self_rig,
+                                    &mut diagnostics,
+                                );
+                            }
+                            resolve_route_retire(
+                                cx,
+                                &mailroom,
+                                candidates,
+                                spawn_enabled,
+                                0,
+                                &mut unresolved,
+                                ticks,
+                            )
+                            .await;
                         }
                         (Vec::new(), Vec::new())
                     };
@@ -1216,6 +1373,60 @@ impl UnresolvedProbe {
             next_tick: tick.wrapping_add(gap),
         }
     }
+}
+
+/// The resolve hop (issue 082) plus the retire hop (issue 104): each due
+/// orphan candidate either names a saved thread (resume), may spawn, or
+/// backs off as unresolvable — and waking mail whose newest row has sat
+/// past the retirement age with no saved thread answering is archived out
+/// of the due scan. Runs whatever the budget says: a closed cap must not
+/// stop stale inboxes from draining, only turns from starting.
+async fn resolve_route_retire(
+    cx: &mut AsyncApp,
+    mailroom: &Mailroom,
+    candidates: Vec<String>,
+    spawn_enabled: bool,
+    budget: usize,
+    unresolved: &mut HashMap<String, UnresolvedProbe>,
+    ticks: u32,
+) -> (Vec<SavedThreadTarget>, Vec<String>) {
+    if candidates.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(resolved) = lookup_saved_threads(cx, candidates.clone()).await else {
+        // The thread database is unreadable: nothing is resolvable, so
+        // nothing is retireable either — retry next tick.
+        log::error!("agent-mail: [resolve] looking up saved threads failed");
+        return (Vec::new(), Vec::new());
+    };
+    for target in &resolved {
+        log::info!(
+            "agent-mail: [resolve] inbox {} names saved thread {}",
+            target.inbox, target.session_id
+        );
+    }
+    let resolved_names: HashSet<&String> = resolved.iter().map(|target| &target.inbox).collect();
+    for name in candidates
+        .iter()
+        .filter(|name| !resolved_names.contains(*name))
+    {
+        let mail = mailroom.peek(std::slice::from_ref(name));
+        if !mail.is_empty()
+            && mail.iter().all(|envelope| {
+                envelope_age(envelope).is_some_and(|age| age >= MAIL_RETIRE_MIN_AGE)
+            })
+            && let Ok(rows) = mailroom.retire_inbox(name)
+            && rows > 0
+        {
+            unresolved.remove(name);
+            log::warn!(
+                "agent-mail: [retire] inbox {name} held {rows} waking row(s) with no saved \
+                 thread, newest older than {} days — moved to dead/ (archived, never deleted)",
+                MAIL_RETIRE_MIN_AGE.num_days(),
+            );
+        }
+    }
+    route_orphan_targets(candidates, resolved, spawn_enabled, budget, unresolved, ticks)
 }
 
 /// Splits orphan inboxes into resumes (names that resolved to a saved
@@ -2386,6 +2597,103 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["zed-new00000", "zed-mid00000"]
         );
+    }
+
+    #[test]
+    fn live_lane_address_names_the_live_spelling_of_a_dead_variant() {
+        // Issue 104: `zed-boss` stalled while `boss` is a live lane — the
+        // stall report must print the live address beside the dead spelling.
+        let live: HashSet<String> = ["boss".to_string(), "orchestrator".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            live_lane_address("zed-boss", &live, "amo"),
+            Some("boss@amo".to_string())
+        );
+        // A real session-derived `zed-<id8>` name has no live twin.
+        assert_eq!(live_lane_address("zed-06084082", &live, "amo"), None);
+        // A live name stalled itself is not a variant of anything.
+        assert_eq!(live_lane_address("boss", &live, "amo"), None);
+        assert_eq!(live_lane_address("zed-", &live, "amo"), None);
+    }
+
+    #[test]
+    fn streak_labels_render_minutes_under_the_poll_interval() {
+        assert_eq!(streak_label(0), "<1 min");
+        assert_eq!(streak_label(119), "<1 min");
+        assert_eq!(streak_label(120), "1 min");
+        assert_eq!(streak_label(1440), "12 min");
+    }
+
+    #[test]
+    fn stall_summary_prints_the_full_list_once_then_one_liners() {
+        let mut diagnostics = WakeDiagnostics::default();
+        let mut stall = StallSummary::default();
+        let live: HashSet<String> = ["boss".to_string()].into_iter().collect();
+        let names = ["zed-boss".to_string(), "zed-06084082".to_string()];
+
+        // First tick: the membership is new, so the full (disambiguated) list
+        // is the report and the templated one-liner stays gated behind it.
+        stall.observe(10, &names, 3, "the mail-thread cap is reached", &live, "amo", &mut diagnostics);
+        assert_eq!(stall.first_tick, Some(10));
+        assert_eq!(stall.logged_at_of(&diagnostics), Some(10));
+
+        // Same membership later: the one-liner gate holds the line down.
+        stall.observe(30, &names, 3, "the mail-thread cap is reached", &live, "amo", &mut diagnostics);
+        assert_eq!(stall.first_tick, Some(10), "the streak keeps running");
+        assert_eq!(stall.logged_at_of(&diagnostics), Some(10));
+
+        // A newly stalled lane joins: the full list is re-printed (it must
+        // name the new member) and the gate is re-armed.
+        let grown = [names.as_slice(), &["zed-fde254c1".to_string()]].concat();
+        stall.observe(60, &grown, 3, "the mail-thread cap is reached", &live, "amo", &mut diagnostics);
+        assert_eq!(stall.logged_at_of(&diagnostics), Some(60));
+
+        // A healthy tick resets the streak.
+        stall.reset();
+        assert_eq!(stall.first_tick, None);
+        assert!(stall.logged_names.is_empty());
+    }
+
+    impl StallSummary {
+        fn logged_at_of(&self, diagnostics: &WakeDiagnostics) -> Option<u32> {
+            diagnostics.logged_at.get("budget").copied()
+        }
+    }
+
+    #[test]
+    fn envelope_age_counts_scheduled_mail_from_its_due_time() {
+        let envelope = |sent_at: &str, deliver_at: Option<&str>| Envelope {
+            id: "id".into(),
+            from: "a@amo".into(),
+            to: "b@amo".into(),
+            sent_at: sent_at.into(),
+            reply_to: None,
+            deliver_at: deliver_at.map(str::to_string),
+            mode: MailMode::Queued,
+            body: "body".into(),
+        };
+        // Sent 20 days ago, never scheduled: 20 days old.
+        let sent = chrono::Utc::now() - chrono::Duration::days(20);
+        let age = envelope_age(&envelope(
+            &sent.to_rfc3339(),
+            None,
+        ))
+        .unwrap();
+        assert!(age >= MAIL_RETIRE_MIN_AGE, "plain old mail is retireable");
+
+        // Sent long ago but due tomorrow: not old — an armed wake is not
+        // stale, however long ago it was composed.
+        let due = chrono::Utc::now() + chrono::Duration::days(1);
+        let age = envelope_age(&envelope(
+            &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339(),
+            Some(&due.to_rfc3339()),
+        ))
+        .unwrap();
+        assert!(age < chrono::Duration::days(2), "a future wake is not stale");
+
+        // An unparseable timestamp is a maybe: never retire on it.
+        assert_eq!(envelope_age(&envelope("not-a-timestamp", None)), None);
     }
 
     #[test]

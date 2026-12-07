@@ -2708,3 +2708,115 @@ async fn test_releasing_the_host_connection_stops_its_poller_and_withdraws_its_i
     );
     assert_eq!(fake.pending_completions_for(&model).len(), 0);
 }
+
+/// Issue 104: the mail-thread cap bounds threads with a turn in flight, not
+/// the parked population. A resumed thread that went idle on an armed wake
+/// used to keep its cap slot (`is_waiting_for_mail` in the pin retain), so a
+/// box whose stale lanes all re-armed wakes saturated the cap with threads
+/// running no turns — every due delivery stalled behind them and each lane
+/// read as stale. The cap map now keeps only non-idle threads; parked ones
+/// stay alive through `waiting_pins` (issue 075) without consuming slots,
+/// and concurrent turns stay bounded by the cap (the issue 099 model-pool
+/// guard).
+#[gpui::test]
+async fn test_idle_armed_threads_do_not_consume_the_mail_thread_cap(
+    cx: &mut TestAppContext,
+) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let (_home, sender) = enable_agent_mail(agent, cx);
+    cx.update(|cx| {
+        let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+        settings.fork.mail_spawn_thread_cap = 2;
+        agent_settings::AgentSettings::override_global(settings, cx);
+    });
+    let database = cx
+        .update(|cx| crate::db::ThreadsDatabase::connect(cx))
+        .await
+        .unwrap();
+    let departed = |prefix: &str| {
+        let session_id = acp_v2::SessionId::new(format!(
+            "{prefix}-0000-0000-0000-000000000000"
+        ));
+        let mail_name = agent_mail_bridge::native_thread_mail_name(&session_id);
+        (session_id, mail_name)
+    };
+    let parked = [departed("44444444"), departed("55555555")];
+    let fresh = departed("66666666");
+    for (session_id, _) in parked.iter().chain(std::iter::once(&fresh)) {
+        database
+            .save_thread(session_id.clone(), make_saved_thread("Departed"), Default::default())
+            .await
+            .unwrap();
+    }
+
+    // Park two resumed threads idle on armed wakes: each runs its wake's
+    // turn, ends it, and re-arms a follow-up wake an hour out.
+    for (session_id, mail_name) in &parked {
+        schedule_mail(
+            &sender,
+            session_id,
+            "the follow-up wake",
+            chrono::Duration::hours(1),
+            ::agent_mail::MailMode::Queued,
+        );
+        mail_to_name(&sender, mail_name, "continue where you left off");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let model = agent.read_with(cx, |agent, cx| {
+            agent.sessions[session_id]
+                .thread
+                .read(cx)
+                .model()
+                .unwrap()
+                .clone()
+        });
+        assert_eq!(
+            fake.pending_completions_for(&model).len(),
+            1,
+            "the parked lane's wake must run its turn"
+        );
+        fake.send_last_text(&model, "Done.");
+        fake.end_last(&model);
+        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+    }
+
+    // Both parked lanes are idle and armed: their waiting pins hold the
+    // threads alive, but neither may hold a cap slot.
+    agent.read_with(cx, |agent, _| {
+        let state = agent.agent_mail.as_ref().unwrap();
+        assert!(state.pinned_threads.is_empty(), "idle-armed threads must not count against the cap");
+        for (session_id, _) in &parked {
+            assert!(
+                state.waiting_pins.contains_key(session_id),
+                "a parked lane's keep-alive must survive"
+            );
+        }
+    });
+
+    // A fresh due wake for a third thread must still deliver.
+    mail_to_name(&sender, &fresh.1, "a new engagement");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    agent.read_with(cx, |agent, _| {
+        assert!(
+            agent.sessions.contains_key(&fresh.0),
+            "a due wake must resume even with every parked lane armed: the cap \
+             counts turns in flight, not parked threads"
+        );
+    });
+    let model = agent.read_with(cx, |agent, cx| {
+        agent.sessions[&fresh.0]
+            .thread
+            .read(cx)
+            .model()
+            .unwrap()
+            .clone()
+    });
+    assert_eq!(
+        fake.pending_completions_for(&model).len(),
+        1,
+        "the fresh wake must start the resumed thread's turn"
+    );
+}
