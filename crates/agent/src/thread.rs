@@ -1317,7 +1317,9 @@ pub struct Thread {
     running_turn: Option<RunningTurn>,
     /// When set, the current turn ends at the next message boundary instead of
     /// running to completion. The UI sets this to deliver a "steering" queued
-    /// message mid-task; by default queued messages wait for the turn to finish.
+    /// message mid-task; the mail bridge sets it for any waking mail posted to
+    /// a busy thread (issue 105 — queued-on-busy is steering-when-busy), so a
+    /// sent message lands at the next boundary instead of after the whole turn.
     end_turn_at_next_boundary: bool,
     pending_message: Option<AgentMessage>,
     pub(crate) tools: BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,

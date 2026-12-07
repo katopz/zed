@@ -59,8 +59,10 @@ pub struct ThreadMessageRequest {
     /// Schedule agent-mail for later (`30m`, `8h`, `23:45`, RFC 3339).
     pub deliver_at: Option<String>,
     /// How a mid-turn target should treat this message (issue 046): urgent
-    /// preempts its running turn, steering ends it at the next message
-    /// boundary, queued (the default) waits for the turn to end.
+    /// preempts its running turn; steering and queued (the default) end it at
+    /// the next message boundary and deliver then (issue 105 — a busy park
+    /// until the natural end was a multi-hour swallow under fleet turn
+    /// lengths); fyi parks without waking anyone.
     pub mode: ::agent_mail::MailMode,
 }
 
@@ -393,12 +395,6 @@ impl NativeAgent {
             None if !busy => PostedMessage::Queued {
                 position: self.mailboxes.get(&target).map_or(0, Vec::len),
             },
-            None if request.mode == ::agent_mail::MailMode::Steering => {
-                target_thread.update(cx, |thread, _| thread.set_end_turn_at_next_boundary(true));
-                PostedMessage::Queued {
-                    position: self.mailboxes.get(&target).map_or(0, Vec::len),
-                }
-            }
             None if request.mode == ::agent_mail::MailMode::Urgent => {
                 let agent = cx.entity();
                 let completion = crate::agent_mail_bridge::preempt_and_deliver(
@@ -412,9 +408,24 @@ impl NativeAgent {
                     completion,
                 }
             }
-            None => PostedMessage::Queued {
-                position: self.mailboxes.get(&target).map_or(0, Vec::len),
-            },
+            None => {
+                // Issue 105: a busy recipient used to park non-urgent mail
+                // until the turn's natural end — under fleet turns that run
+                // tens of minutes to hours, the sender's honest observation
+                // is "never received" (the dead-inbox-swallow class). Every
+                // waking mode now ends the turn at the next message boundary
+                // (the steering contract) and the drain delivers on the
+                // following non-cancelled `Stopped`. `fyi` keeps its
+                // park-without-waking contract: it must not end anyone's
+                // turn.
+                if request.mode != ::agent_mail::MailMode::Fyi {
+                    target_thread
+                        .update(cx, |thread, _| thread.set_end_turn_at_next_boundary(true));
+                }
+                PostedMessage::Queued {
+                    position: self.mailboxes.get(&target).map_or(0, Vec::len),
+                }
+            }
         };
         Ok((target, title, posted))
     }

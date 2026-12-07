@@ -3109,8 +3109,9 @@ impl ThreadView {
 
     pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
         if let Some(native_thread) = self.as_native_thread(cx) {
-            // By default queued messages wait for the turn to fully complete.
-            // Only a "steering" front message ends the turn at the next boundary.
+            // A "steering" front message ends the turn at the next boundary;
+            // mail posted to a busy thread drives the same flag bridge-side
+            // (issue 105), so this sync only covers the user's own queue.
             let end_at_boundary = self.message_queue.front_wants_steer()
                 && self.message_queue.first().is_some_and(|entry| {
                     self.thread

@@ -115,6 +115,12 @@ async fn test_message_to_busy_thread_waits_for_turn_end(cx: &mut TestAppContext)
         posted,
         Ok(thread_mailbox::PostedMessage::Queued { position: 1 })
     ));
+    // Issue 105: queued-on-busy is steering-when-busy — the turn ends at the
+    // next boundary instead of running to its natural end.
+    agent.read_with(cx, |agent, cx| {
+        let session = agent.sessions.get(&recipient.session_id).unwrap();
+        assert!(session.thread.read(cx).end_turn_at_next_boundary());
+    });
 
     let listings = agent.read_with(cx, |agent, cx| {
         agent.list_threads(&sender.session_id, cx).unwrap()
@@ -383,6 +389,12 @@ async fn test_agent_mail_for_busy_thread_waits_for_turn_end(cx: &mut TestAppCont
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     assert_eq!(fake.pending_completions_for(&thread.model).len(), 1);
+    // Issue 105: queued-on-busy is steering-when-busy — the boundary flag is
+    // set, so the turn ends at the next message boundary.
+    agent.read_with(cx, |agent, cx| {
+        let session = agent.sessions.get(&thread.session_id).unwrap();
+        assert!(session.thread.read(cx).end_turn_at_next_boundary());
+    });
     assert_eq!(
         agent.read_with(cx, |agent, _| agent
             .mailboxes
@@ -534,6 +546,156 @@ async fn test_agent_mail_steering_mode_ends_busy_turn_at_boundary(cx: &mut TestA
     );
     let prompt = pending[0].messages.last().unwrap().string_contents();
     assert!(prompt.contains("steering: check the tests now"), "{prompt}");
+}
+
+/// Issue 105: queued mail to a busy thread is steering-when-busy — the busy
+/// arm sets the boundary flag, so the turn ends at the next message boundary
+/// and the mailbox delivers on the following `Stopped`, instead of parking
+/// behind a turn that under fleet load runs tens of minutes to hours (the
+/// sender's honest observation of that park was "never received").
+#[gpui::test]
+async fn test_agent_mail_queued_mode_ends_busy_turn_at_boundary(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (_home, sender) = enable_agent_mail(agent, cx);
+
+    let own_turn = setup.send(thread, "Own work", cx);
+    cx.run_until_parked();
+    mail_to(&sender, &thread.session_id, "queued: check the tests now");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    // Still mid-turn: the mail waits, but the boundary flag is set — the
+    // default mode no longer parks behind the whole turn.
+    assert_eq!(
+        agent.read_with(cx, |agent, _| agent
+            .mailboxes
+            .get(&thread.session_id)
+            .map_or(0, Vec::len)),
+        1
+    );
+    agent.read_with(cx, |agent, cx| {
+        let session = agent.sessions.get(&thread.session_id).unwrap();
+        assert!(session.thread.read(cx).end_turn_at_next_boundary());
+    });
+
+    // End the stream: the turn stops at the boundary...
+    fake.send_last_text(&thread.model, "Winding down");
+    fake.end_last(&thread.model);
+    assert_eq!(own_turn.await.unwrap(), acp_v2::StopReason::EndTurn);
+    cx.run_until_parked();
+
+    // ...and the mail delivers as the next turn.
+    let pending = fake.pending_completions_for(&thread.model);
+    assert_eq!(pending.len(), 1, "mail should start exactly one new turn");
+    let prompt = pending[0].messages.last().unwrap().string_contents();
+    assert!(prompt.contains("queued: check the tests now"), "{prompt}");
+}
+
+/// The fyi contract keeps its park-without-waking shape: a fyi posted to a
+/// busy thread must not end anyone's turn — no boundary flag, the row rides
+/// along at the next natural stop.
+#[gpui::test]
+async fn test_agent_mail_fyi_mode_on_busy_thread_does_not_end_the_turn(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (_home, sender) = enable_agent_mail(agent, cx);
+
+    let own_turn = setup.send(thread, "Own work", cx);
+    cx.run_until_parked();
+    mail_to_with_mode(
+        &sender,
+        &thread.session_id,
+        "fyi: the dataset moved",
+        ::agent_mail::MailMode::Fyi,
+    );
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        agent.read_with(cx, |agent, _| agent
+            .mailboxes
+            .get(&thread.session_id)
+            .map_or(0, Vec::len)),
+        1
+    );
+    agent.read_with(cx, |agent, cx| {
+        let session = agent.sessions.get(&thread.session_id).unwrap();
+        assert!(
+            !session.thread.read(cx).end_turn_at_next_boundary(),
+            "a fyi must not end a busy turn"
+        );
+    });
+
+    // The turn runs to its natural end and the fyi rides along at the stop.
+    fake.send_last_text(&thread.model, "Done");
+    fake.end_last(&thread.model);
+    assert_eq!(own_turn.await.unwrap(), acp_v2::StopReason::EndTurn);
+    cx.run_until_parked();
+    assert!(agent.read_with(cx, |agent, _| agent.mailboxes.is_empty()));
+}
+
+/// A user-cancelled turn must not auto-restart behind their back: the mail
+/// stays parked across a `Cancelled` stop and delivers on the next turn that
+/// ends naturally.
+#[gpui::test]
+async fn test_agent_mail_user_cancelled_turn_keeps_the_mail_parked(cx: &mut TestAppContext) {
+    let setup = setup_threads(1, cx).await;
+    let (agent, fake) = (&setup.agent, &setup.fake);
+    let thread = &setup.threads[0];
+    let (_home, sender) = enable_agent_mail(agent, cx);
+
+    let own_turn = setup.send(thread, "Own work", cx);
+    cx.run_until_parked();
+    mail_to(&sender, &thread.session_id, "status?");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        agent.read_with(cx, |agent, _| agent
+            .mailboxes
+            .get(&thread.session_id)
+            .map_or(0, Vec::len)),
+        1
+    );
+
+    // The user cancels the turn (not a boundary end): the drain must skip
+    // delivery and the mail must stay parked.
+    thread
+        .acp_thread
+        .update(cx, |acp_thread, cx| acp_thread.cancel(cx).detach());
+    assert_eq!(own_turn.await.unwrap(), acp_v2::StopReason::Cancelled);
+    cx.run_until_parked();
+    assert_eq!(
+        fake.pending_completions_for(&thread.model).len(),
+        1,
+        "no new turn may start behind the user's cancel"
+    );
+    assert_eq!(
+        agent.read_with(cx, |agent, _| agent
+            .mailboxes
+            .get(&thread.session_id)
+            .map_or(0, Vec::len)),
+        1,
+        "the mail stays parked across a cancelled turn"
+    );
+
+    // A later natural turn delivers it.
+    let next_turn = setup.send(thread, "Fresh work", cx);
+    cx.run_until_parked();
+    fake.send_last_text(&thread.model, "Done");
+    fake.end_last(&thread.model);
+    assert_eq!(next_turn.await.unwrap(), acp_v2::StopReason::EndTurn);
+    cx.run_until_parked();
+    let pending = fake.pending_completions_for(&thread.model);
+    assert_eq!(pending.len(), 2, "fresh turn + the parked mail's turn");
+    let prompt = pending
+        .last()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .string_contents();
+    assert!(prompt.contains("status?"), "{prompt}");
 }
 
 #[gpui::test]

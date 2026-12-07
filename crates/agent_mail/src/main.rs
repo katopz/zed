@@ -19,8 +19,9 @@ USAGE:
                        wakes the recipient, only then. Send to yourself for a timed wake-up
                        instead of a sleep loop.
                        --mode (default queued): urgent interrupts a mid-turn recipient's
-                       running turn and delivers now; steering ends its turn at the next
-                       message boundary and delivers then; queued waits for the turn to end.
+                       running turn and delivers now; steering and queued both end its turn
+                       at the next message boundary and deliver then (a busy park until the
+                       natural end read as a swallow — issue 105).
                        fyi never wakes an idle recipient: it is parked and read at its next
                        natural turn boundary — the right mode for broadcast FYIs. Cost note:
                        on a busy rig each ACTIVE agent still spends one boundary turn per

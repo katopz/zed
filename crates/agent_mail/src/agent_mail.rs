@@ -86,10 +86,12 @@ pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 /// How a recipient's poller should deliver mail that arrives mid-turn
-/// (agent-mail issue 046): `urgent` preempts the running turn, `steering` ends
-/// it at the next message boundary, `queued` waits for the turn to finish.
-/// `fyi` additionally never wakes an idle recipient: it is parked and read at
-/// the recipient's next natural turn end, so broadcasts stay cheap.
+/// (agent-mail issue 046): `urgent` preempts the running turn; `steering` and
+/// `queued` (the default) end it at the next message boundary and deliver
+/// then (issue 105 — a busy park until the natural end read as a swallow
+/// under fleet turn lengths). `fyi` additionally never wakes anyone: it is
+/// parked and read at the recipient's next natural turn end, so broadcasts
+/// stay cheap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailMode {

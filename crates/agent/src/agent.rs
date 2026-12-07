@@ -597,7 +597,8 @@ pub struct NativeAgent {
     models: LanguageModels,
     /// Handler installed by the UI for `create_thread` / `list_agents_and_models` tools.
     sibling_thread_host: Option<Rc<dyn SiblingThreadHost>>,
-    /// `send_message` mail waiting for its target thread's turn to end.
+    /// `send_message` mail waiting to land at its target thread's next message
+    /// boundary (or turn end).
     mailboxes: HashMap<acp_v2::SessionId, Vec<thread_mailbox::MailboxMessage>>,
     /// Cross-machine mail (plan 043); `None` when agent-mail isn't set up here.
     agent_mail: Option<agent_mail_bridge::AgentMailState>,

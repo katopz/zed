@@ -13,8 +13,7 @@ use crate::{AgentTool, ThreadEnvironment, ThreadListing, ToolCallEventStream, To
 ///
 /// Includes your own thread (`kind: "self"`), subagents spawned with `spawn_agent`, and
 /// top-level threads (created by the user or via `create_thread`). `status` tells you
-/// whether a message would start a turn now (`idle`) or wait for the current turn to end
-/// (`generating`).
+/// whether a message would start a turn now (`idle`) or end the running one at the next message boundary so the message lands sooner (`generating`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ListThreadsToolInput {}

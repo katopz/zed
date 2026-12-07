@@ -2043,9 +2043,10 @@ impl NativeAgent {
     }
 
     /// Queues claimed mail like a `send_message` from a local thread, so an
-    /// idle thread starts a turn and a busy one gets it when its turn ends —
-    /// unless the envelope's mode asks otherwise (issue 046): `steering` ends
-    /// the running turn at the next message boundary, `urgent` preempts it,
+    /// idle thread starts a turn and a busy one lands it at the next message
+    /// boundary — unless the envelope's mode asks otherwise (issue 046):
+    /// `steering` and `queued` end the running turn at the next boundary
+    /// (issue 105 made queued steering-when-busy), `urgent` preempts it,
     /// `fyi` never wakes anyone: it parks and is read at the next natural
     /// turn end, so a broadcast costs busy threads a queued slice and idle
     /// threads nothing.
@@ -2159,10 +2160,16 @@ impl NativeAgent {
             );
             let _completion = preempt_and_deliver(target, session_id.clone(), cx.entity(), cx);
         } else {
+            // Issue 105: queued-on-busy is steering-when-busy — a busy park
+            // until the natural end read as a swallow under fleet turn
+            // lengths, so the boundary flag ends the turn at the next
+            // message boundary and the drain delivers on the following
+            // `Stopped`. (fyi-only batches returned above and never wake.)
             log::info!(
-                "agent-mail: [deliver] {message_count} envelope(s) queued for busy session {session_id} \
-                 until its turn ends"
+                "agent-mail: [deliver] {message_count} envelope(s) for busy session {session_id}: \
+                 queued ends its turn at the next boundary"
             );
+            target.update(cx, |thread, _| thread.set_end_turn_at_next_boundary(true));
         }
         None
     }

@@ -45,10 +45,10 @@ pub struct SendMessageToolInput {
     /// (`23:45`), or an RFC 3339 timestamp. Only for `name@rig` targets.
     #[serde(default)]
     pub deliver_at: Option<String>,
-    /// How a mid-turn target treats this message (default `queued`): `steering`
-    /// ends the target's current turn at the next message boundary so this lands
-    /// sooner; `urgent` interrupts that turn now (preempts, like the user typing)
-    /// and delivers immediately; `queued` waits for the turn to end; `fyi`
+    /// How a mid-turn target treats this message (default `queued`): `urgent`
+    /// interrupts that turn now (preempts, like the user typing) and delivers
+    /// immediately; `steering` and `queued` both end the target's current turn
+    /// at the next message boundary so this lands sooner (issue 105); `fyi`
     /// never wakes an idle target — it reads the message at its next natural
     /// turn boundary. Broadcasts to `all@rig` must use fyi (or urgent/steering
     /// for genuinely critical incidents); a queued all@ blast is refused. fyi
