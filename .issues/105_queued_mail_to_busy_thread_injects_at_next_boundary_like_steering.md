@@ -2,6 +2,8 @@
 
 **Status:** OPEN 2026-12-07 — filed from a measured delivery trace on m3 (session `zed-cb50914d@m3`, the sender-side lane). Owner verdict on the trace: end-of-turn is too slow to be useful as the default; queued-on-busy must inject at the next message boundary. **Routed:** amo (owner call 2026-12-07 — claim with a `**Claimed:**` lease line before implementing). Docs-only issue, no implementation landed with it.
 
+**Claimed:** zed-fleet@amo (this session), 1796617000, expires 2026-12-08T00:00Z — implementing the one-arm behavior change + the three doc surfaces + the guard tests per the shape below.
+
 **Repos:** zed (this) — `crates/agent/src/thread_mailbox.rs` + the mode docs that describe it.
 
 ## The defect (measured trace, 2026-12-07 14:41-14:57 +07)
