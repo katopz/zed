@@ -29,7 +29,8 @@ USAGE:
                        The receipt names the `*@rig` agent that actually took the mail.
   agent-mail recv [--as NAME]...   claim and print your mail (also the rig-wide `*` box)
   agent-mail peek [--as NAME]...   print pending mail without claiming it
-  agent-mail scheduled [--as NAME]...  print your scheduled (not yet due) mail
+  agent-mail scheduled [--as NAME]... [--cancel ID]  print your scheduled (not yet due)
+                                      mail; --cancel removes one (full id or its last 8+ chars)
   agent-mail whoami                your address (Claude session name, or $AGENT_MAIL_NAME)
   agent-mail rigs                  list rigs and time an SSH round trip to each
   agent-mail init <rig>            name this rig in ~/.agent-mail/rigs.json
@@ -153,9 +154,13 @@ fn run(args: Vec<String>) -> Result<i32> {
         Some(command @ ("recv" | "peek" | "scheduled")) => {
             let mut names = vec![agent_mail::ANY_NAME.to_string()];
             let mut explicit = Vec::new();
+            let mut cancel = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--as" => explicit.push(args.next().context("--as needs a name")?),
+                    "--cancel" if command == "scheduled" => {
+                        cancel = Some(args.next().context("--cancel needs a mail id")?)
+                    }
                     other => bail!("unexpected argument {other:?}\n\n{USAGE}"),
                 }
             }
@@ -182,6 +187,27 @@ fn run(args: Vec<String>) -> Result<i32> {
                     .find(|name| name.as_str() != agent_mail::ANY_NAME)
                     .cloned()
             });
+            if let Some(id) = cancel {
+                // The shared `_any` inbox is nobody's own; its wakes are not
+                // one agent's to cancel.
+                let own = names
+                    .iter()
+                    .filter(|name| name.as_str() != agent_mail::ANY_NAME)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let cancelled = room.cancel_scheduled(&own, &id)?;
+                if cancelled.is_empty() {
+                    bail!("no scheduled mail matching {id:?} in {}", own.join(", "));
+                }
+                for envelope in cancelled {
+                    println!(
+                        "cancelled {} (due {})",
+                        envelope.id,
+                        envelope.deliver_at.as_deref().unwrap_or("?")
+                    );
+                }
+                return Ok(0);
+            }
             let mut mail = match command {
                 "recv" => room.claim(&names)?,
                 "scheduled" => room.scheduled(&names),

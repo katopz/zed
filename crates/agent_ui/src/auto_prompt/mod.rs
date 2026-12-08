@@ -931,6 +931,10 @@ pub(crate) fn dispatch_action_with_attempts(
                     full_prompt.push_str("\n\n---\n\n");
                     full_prompt.push_str(start_context);
                 }
+                if let Some(mail) = handoff_mail_section(&from_session_id, cx) {
+                    full_prompt.push_str("\n\n---\n\n");
+                    full_prompt.push_str(&mail);
+                }
                 log::info!(
                     "[auto_prompt] dispatch_action: new thread via ContentBlock ({} chars, draft={})",
                     full_prompt.len(),
@@ -991,6 +995,28 @@ pub(crate) fn dispatch_action_with_attempts(
 
     log::info!("[auto_prompt] dispatch_action: new thread creation deferred");
     false
+}
+
+/// Issue 102: the dying thread's unread mail, claimed into the handoff so
+/// the successor gets it as registered state rather than as fresh wakes once
+/// the old inbox forwards there, plus the wakes it still has armed. Off under
+/// tests: they must never touch the real `~/.agent-mail`.
+fn handoff_mail_section(from_session_id: &acp::SessionId, cx: &App) -> Option<String> {
+    if cfg!(any(test, feature = "test-support")) {
+        return None;
+    }
+    let inbox = cx
+        .try_global::<agent::MailInboxes>()
+        .and_then(|inboxes| inboxes.live_inbox(from_session_id))
+        .map(str::to_string)
+        .unwrap_or_else(|| agent::native_thread_mail_name(from_session_id));
+    agent_mail::Mailroom::from_env()
+        .and_then(|mailroom| mailroom.handoff_mail_section(&inbox))
+        .inspect_err(|error| {
+            log::warn!("[auto_prompt] handoff: could not read inbox {inbox}: {error:#}")
+        })
+        .ok()
+        .flatten()
 }
 
 /// Sessions whose continuation chain the user stopped, with when. A fork

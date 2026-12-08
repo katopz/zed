@@ -8,6 +8,7 @@
 
 pub mod boss;
 pub mod branch_upkeep;
+mod handoff;
 pub mod jobs;
 pub mod mirror;
 pub mod relaunch;
