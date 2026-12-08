@@ -6,6 +6,12 @@ durable record lives in this row + the linked commits. Convention per the
 workspace's noise-reduction rule: work lands → the record is documented
 (here or in its own `.docs/NNN` page) → the issue file is removed.
 
+## Removed 2026-12-08 (zed lane on amo, issue 102 — owner-directed, taken over from the boss@amo claim)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 102 | overflow handoff must read the dying thread's mail, register it in the successor, and stop the old listener — step 3 (listener teardown) was already live via the continuation inbox forward `7113670a9e` (pending + armed rows move, later deliveries resolve to the successor). LANDED: `Mailroom::handoff_mail_section` (new `crates/agent_mail/src/handoff.rs`) claims the old inbox's unread mail and renders it + still-armed wakes; auto_prompt's overflow handoff appends it to the successor's opening prompt, each mail marked `REGISTERED in this handoff` (claimed, so it never re-wakes the successor as fresh input). Job end-mails carry their log tail in the body (2000-byte cap), covering the exit-code-pipe caveat. `agent-mail scheduled --cancel <id>` cancels one of your own stacked wakes (own inboxes only, never `_any`). Not done: re-running the summarizer with the mail attached (the mail rides verbatim beside the summary instead) | `cbe861d5bf` | this row; tests in `handoff.rs`: claim+list (registered mail not re-delivered, wakes stay armed), char-boundary cut, cancel scoped to own inbox |
+
 ## Removed 2026-12-08 (zed lane zed-ac@amo, issue 107)
 
 | issue | verdict | landed in | durable record |
