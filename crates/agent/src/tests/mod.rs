@@ -1574,6 +1574,59 @@ async fn test_tool_loop_guard_allows_non_consecutive_repeats(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn test_a_tool_call_storm_in_one_response_is_capped_and_ends_the_turn(
+    cx: &mut TestAppContext,
+) {
+    // Issue 107: one degenerate response emitted 100+ parallel tool calls
+    // and nothing bounded it. Calls past the per-response limit are refused
+    // with one identical error, so the storm also trips the error-run guard,
+    // which ends the turn instead of asking the model for more.
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    thread.update(cx, |thread, _cx| thread.add_tool(EchoTool));
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(ClientUserMessageId::new(), ["Run many echoes"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // The incident's size; the limit leaves enough refusals to trip the guard.
+    let storm = 100;
+    for call in 0..storm {
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: format!("storm_{call}").into(),
+                name: EchoTool::NAME.into(),
+                raw_input: json!({ "text": format!("{call}") }).to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(
+                    json!({ "text": format!("{call}") }),
+                ),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+    }
+    fake.end_last(&model);
+    cx.run_until_parked();
+
+    let remaining = events.by_ref().collect::<Vec<_>>().await;
+    assert_eq!(stop_events(remaining), vec![acp_v2::StopReason::EndTurn]);
+    assert!(
+        fake.pending_completions().is_empty(),
+        "the storm must end the turn, not request another response"
+    );
+    let markdown = thread.read_with(cx, |thread, _| thread.to_markdown());
+    assert!(markdown.contains("Tool call batch limit"), "{markdown}");
+    assert!(markdown.contains("Tool error loop guard"), "{markdown}");
+}
+
+#[gpui::test]
 async fn test_tool_error_loop_guard_stops_varying_args_failures(cx: &mut TestAppContext) {
     let ThreadTest {
         model,

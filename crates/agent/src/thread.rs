@@ -87,6 +87,11 @@ const TOOL_LOOP_CALL_LIMIT: usize = 3;
 /// (the model may be probing); it is the identical *failure* that is the
 /// loop signal.
 pub(crate) const TOOL_ERROR_LOOP_LIMIT: usize = 8;
+/// Issue 107: how many tool calls one model response may dispatch. A
+/// degenerate response emitted 100+ parallel calls with whitespace-only
+/// arguments; the calls past this limit are refused with an identical error,
+/// so a storm also trips [`ToolErrorRunGuard`] and ends the turn.
+pub(crate) const TOOL_CALLS_PER_RESPONSE_LIMIT: usize = 32;
 /// Issue 078: how many consecutive identical non-empty text chunks a turn
 /// may stream before the generation is declared degenerate. Far above any
 /// legitimate repetition (a table, a repeated heading), far below the
@@ -3059,6 +3064,9 @@ impl Thread {
                     .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
                 let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model);
                 this.refresh_turn_tools(cx);
+                if let Some(turn) = this.running_turn.as_mut() {
+                    turn.response_tool_use_ids.clear();
+                }
                 let request = this.build_completion_request(intent, cx)?;
                 let request = strip_unsupported_images(&model, request);
                 this.current_request_token_usage = TokenUsage::default();
@@ -3934,6 +3942,33 @@ impl Thread {
         }
 
         self.send_or_update_tool_use(&tool_use, title, kind, owning_message_ix, event_stream);
+
+        if let Some(turn) = self.running_turn.as_mut() {
+            if turn.refused_tool_use_ids.contains(&tool_use.id) {
+                return None;
+            }
+            turn.response_tool_use_ids.insert(tool_use.id.clone());
+            if turn.response_tool_use_ids.len() > TOOL_CALLS_PER_RESPONSE_LIMIT {
+                turn.refused_tool_use_ids.insert(tool_use.id.clone());
+                log::warn!(
+                    "Refusing tool call {} ({}): over {TOOL_CALLS_PER_RESPONSE_LIMIT} calls in one response",
+                    tool_use.id,
+                    tool_use.name
+                );
+                return Some(Self::loop_guard_refused_task(
+                    owning_message_ix,
+                    &tool_use,
+                    format!(
+                        "Tool call batch limit: one response may issue at most \
+                         {TOOL_CALLS_PER_RESPONSE_LIMIT} tool calls; this call was not run. Issue \
+                         fewer calls per response."
+                    ),
+                ));
+            }
+        }
+        if tool_use.is_input_complete {
+            log_degenerate_tool_input(&tool_use);
+        }
 
         let Some(tool) = tool else {
             let content = format!("No tool named {} exists", tool_use.name);
@@ -5326,6 +5361,12 @@ struct RunningTurn {
     /// turn, even when the calls' arguments vary.
     tool_error_run_guard: ToolErrorRunGuard,
     text_loop_guard: TextLoopGuard,
+    /// Tool-use ids seen in the current model response, for
+    /// [`TOOL_CALLS_PER_RESPONSE_LIMIT`]; cleared before each request.
+    response_tool_use_ids: HashSet<LanguageModelToolUseId>,
+    /// Ids refused by the per-response limit, so streaming re-deliveries of
+    /// a refused call neither run it nor produce a second result.
+    refused_tool_use_ids: HashSet<LanguageModelToolUseId>,
 }
 
 /// Per-turn guard against a degenerate generation streaming the same text
@@ -5442,6 +5483,32 @@ impl ToolLoopGuard {
         tool_name.hash(&mut hasher);
         raw_input.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+/// Issue 107: logs a complete tool call whose arguments look degenerate
+/// (whitespace-only strings, explicit nulls) so a model-side degeneration can
+/// be told apart from a serialization desync from the log alone.
+fn log_degenerate_tool_input(tool_use: &LanguageModelToolUse) {
+    let Ok(serde_json::Value::Object(fields)) = tool_use.input.clone().into_json() else {
+        return;
+    };
+    let degenerate = fields
+        .iter()
+        .filter(|(_, value)| match value {
+            serde_json::Value::Null => true,
+            serde_json::Value::String(text) => !text.is_empty() && text.trim().is_empty(),
+            _ => false,
+        })
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    if !degenerate.is_empty() {
+        log::warn!(
+            "Degenerate tool call arguments: {} ({}) has null or whitespace-only {:?}",
+            tool_use.name,
+            tool_use.id,
+            degenerate
+        );
     }
 }
 
@@ -5563,6 +5630,8 @@ impl RunningTurn {
             tool_loop_guard: ToolLoopGuard::default(),
             tool_error_run_guard: ToolErrorRunGuard::default(),
             text_loop_guard: TextLoopGuard::default(),
+            response_tool_use_ids: HashSet::default(),
+            refused_tool_use_ids: HashSet::default(),
         }
     }
 
