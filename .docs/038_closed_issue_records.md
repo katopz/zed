@@ -6,6 +6,12 @@ durable record lives in this row + the linked commits. Convention per the
 workspace's noise-reduction rule: work lands → the record is documented
 (here or in its own `.docs/NNN` page) → the issue file is removed.
 
+## Removed 2026-12-08 (zed lane zed-ac@amo, issue 107)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 107 | "auto_prompt never fires on a canceled tool-call storm" — triage: in the native agent a user cancel ends the turn and an unfinished tool use ends it too (probe-verified: no further completion), so `Tool canceled by user` results cannot keep a native turn alive; the real gap was the unbounded batch (100+ calls in one response). FIXED: `TOOL_CALLS_PER_RESPONSE_LIMIT`=32 per model response (ids tracked per request, refused ids never re-dispatched on streaming re-delivery); the excess is refused with one identical `Tool call batch limit` error, so a storm also trips `ToolErrorRunGuard` and ends the turn; complete calls with null/whitespace-only arguments are logged (`Degenerate tool call arguments`) to tell model degeneration from serialization desync. Not done: a cancel-run guard (cancel sentinels never reach `process_tool_result` — they are inserted at flush) | fix `464ac1e071` (claim `fc29b35fef`) | this row; test `test_a_tool_call_storm_in_one_response_is_capped_and_ends_the_turn` (fails with the cap lifted) |
+
 ## Removed 2026-12-07 (zed lane zed-3fdbfab1@amo, issue 105)
 
 | issue | verdict | landed in | durable record |
