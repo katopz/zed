@@ -136,3 +136,9 @@ workspace's noise-reduction rule: work lands → the record is documented
 - **048's deferred follow-ups**: (a) fold parked fyi into the running turn's
   context (needs a mid-turn injection mechanism — steering-like); (b) the
   owner's AGENTS.md documents `--mode fyi` (owner-owned file).
+
+## Removed 2026-12-08 (zed fleet lane on amo — the sprint!346 T5 tune lane)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 108 | the three sprint!346 T5 asks LANDED — (1) decide-window POISON → `NoticeKind::Decision` → `MailMode::Urgent` (STARTED + the auto-cancel stay FYI per issue 076; Terminal keeps the configured mode; first-poison-only coalescing stands; the issue-105 owner verdict keeps urgent = preempt); (2) the blip arm → `POISON_BLIP_NAMES [syspolicyd, mds_stores, mds]` — lone, exact-name, same 60 s grace, promote-on-persist, and the lone law is per NAME (one syspolicyd + one mds_stores over one file storm stays watched; x2 of one name is contention); the end-mail TOLERATED line names the class + daemons seen; (3) fleet-web `Origin::fleet()` — a memo older than `FLEET_TTL` (15 s) is a MISS and re-probes under the single-flight lock (after 120 s idle the refresher parks and the memo aged hours; the first watcher got hours-old queue rows and flagged a vanished job 4×); the probe round is bounded by the rigs' own probe timeouts, the cost a cold start already pays | `cb059f2837` | this row; agent_mail lib 267/0 (6 new tests) + fleet_web 13/0 (fresh-served + stale-is-a-miss), clippy `-D warnings` clean, `cargo refine` dry-run 0 oracle-anchored; both binaries reinstalled (now resolving the CANONICAL zed repo — both prior installs came from temp job dirs) + fleet-web restarted 2026-12-08 17:21; rollout note: in-flight `rig exec` runners keep the old FYI/blip behavior until they finish, the Zed-embedded panel is reap-only so the poison path is fully covered by the CLI |
