@@ -4,6 +4,9 @@
 
 **Repos:** zed (this)
 
+**Claimed:** zed-ac@amo, expires 2026-12-08T12:00Z
+scope: fix shape 1+2 (cancel-run guard ending the turn).
+
 ## The incident (2026-12-08, m3, riir-react draw-lane session)
 
 1. The session resumed from a context-overflow handoff — auto_prompt FIRED for that one (the successor thread opened with the 5-part Summary and work resumed). Clean path proven.
