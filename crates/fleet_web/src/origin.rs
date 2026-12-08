@@ -160,9 +160,7 @@ impl Origin {
                     let config = rigs.rigs.get(&name);
                     let role = config.and_then(|rig| rig.role.clone());
                     let routes = config
-                        .map(|rig| {
-                            rig.ssh.iter().map(|route| route.label(&rigs)).collect()
-                        })
+                        .map(|rig| rig.ssh.iter().map(|route| route.label(&rigs)).collect())
                         .unwrap_or_default();
                     let (ok, error, probe) = match outcome {
                         Ok(probe) => (true, None, Some(probe)),

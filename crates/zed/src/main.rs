@@ -267,7 +267,10 @@ fn main() {
     // CLI's argument shape misrouted at the zed binary (the app-ghost-spawner
     // incident, issue 040 — each invocation opened a full idle editor window).
     // Fail loudly instead of silently swallowing the args as paths.
-    if matches!(args.paths_or_urls.first().map(String::as_str), Some("rig" | "exec")) {
+    if matches!(
+        args.paths_or_urls.first().map(String::as_str),
+        Some("rig" | "exec")
+    ) {
         eprintln!(
             "zed: refusing agent-mail args {:?} — `rig`/`exec` are agent-mail subcommands, not zed paths. Run them against the agent-mail binary (e.g. `agent-mail rig exec <id>`).",
             args.paths_or_urls

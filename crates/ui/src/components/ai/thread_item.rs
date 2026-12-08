@@ -505,17 +505,15 @@ impl RenderOnce for ThreadItem {
         );
         let waiting_detail = self.waiting_detail;
         let waiting_overdue = self.waiting_overdue;
-        let waiting_tooltip: Option<SharedString> =
-            match (waiting_overdue, waiting_detail.as_ref()) {
+        let waiting_tooltip: Option<SharedString> = match (waiting_overdue, waiting_detail.as_ref())
+        {
             (true, Some(detail)) => Some(
                 format!("Scheduled wake is overdue ({detail}) and has not been delivered").into(),
             ),
-            (true, None) => Some(
-                "Scheduled wake is overdue and has not been delivered".into(),
-            ),
-            (false, Some(detail)) => Some(
-                format!("Waiting for mail (reply or scheduled wake), due {detail}").into(),
-            ),
+            (true, None) => Some("Scheduled wake is overdue and has not been delivered".into()),
+            (false, Some(detail)) => {
+                Some(format!("Waiting for mail (reply or scheduled wake), due {detail}").into())
+            }
             (false, None) => None,
         };
 
@@ -634,15 +632,13 @@ impl RenderOnce for ThreadItem {
                             },
                         ))
                         .when_some(waiting_detail, |this, detail| {
-                            this.child(
-                                Label::new(detail)
-                                    .size(LabelSize::Small)
-                                    .color(if waiting_overdue {
-                                        Color::Warning
-                                    } else {
-                                        Color::Muted
-                                    }),
-                            )
+                            this.child(Label::new(detail).size(LabelSize::Small).color(
+                                if waiting_overdue {
+                                    Color::Warning
+                                } else {
+                                    Color::Muted
+                                },
+                            ))
                         })
                         .when(self.archived, |this| {
                             this.child(
