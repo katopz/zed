@@ -54,9 +54,17 @@ pub struct Origin {
     mailroom: Mailroom,
     web_home: PathBuf,
     key: OriginKey,
-    /// Served immediately, even when stale: an offline rig's SSH timeout must
-    /// never stall a page. The refresher thread in `serve` keeps it fresh.
+    /// Served only while fresh (at most one edge TTL old). A stale memo is a
+    /// MISS: it re-probes under the single-flight lock instead of serving —
+    /// sprint!346 T5: after an idle gap (> [`FLEET_IDLE_SECONDS`]) the
+    /// refresher is parked and the memo aged for hours; the first watcher to
+    /// ask got hours-old queue rows and flagged jobs that had long drained.
+    /// The probe round is bounded by the rigs' own probe timeouts — the same
+    /// cost a cold start already pays.
     fleet: Mutex<Option<Arc<Vec<u8>>>>,
+    /// Unix seconds of the probe round behind [`Origin::fleet`]; `0` until
+    /// the first round lands.
+    fleet_at: AtomicI64,
     /// Single flight: concurrent cold misses wait for one probe round.
     probing: Mutex<()>,
     last_fleet_request: AtomicI64,
@@ -89,6 +97,7 @@ impl Origin {
             web_home,
             key,
             fleet: Mutex::new(None),
+            fleet_at: AtomicI64::new(0),
             probing: Mutex::new(()),
             last_fleet_request: AtomicI64::new(0),
         }
@@ -132,6 +141,12 @@ impl Origin {
     }
 
     fn cached_fleet(&self) -> Result<Option<Arc<Vec<u8>>>> {
+        let at = self.fleet_at.load(Ordering::Relaxed);
+        let age = chrono::Utc::now().timestamp().saturating_sub(at);
+        let fresh = at > 0 && age <= i64::try_from(FLEET_TTL.as_secs()).unwrap_or(i64::MAX);
+        if !fresh {
+            return Ok(None);
+        }
         Ok(self
             .fleet
             .lock()
@@ -183,6 +198,8 @@ impl Origin {
             .fleet
             .lock()
             .map_err(|_| anyhow::anyhow!("fleet memo poisoned"))? = Some(body.clone());
+        self.fleet_at
+            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         Ok(body)
     }
 
@@ -371,15 +388,53 @@ mod tests {
             .fleet
             .lock()
             .map_err(|_| anyhow::anyhow!("poisoned"))? =
-            Some(Arc::new(b"{\"stale\":true}".to_vec()));
+            Some(Arc::new(b"{\"fresh\":true}".to_vec()));
+        origin.fleet_at.store(now, Ordering::Relaxed);
         let body = origin.fleet()?;
         assert_eq!(
             body.as_slice(),
-            b"{\"stale\":true}",
-            "stale memo served without probing"
+            b"{\"fresh\":true}",
+            "fresh memo served without probing"
         );
         assert!(origin.wants_fleet(now));
         assert!(!origin.wants_fleet(now + FLEET_IDLE_SECONDS));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_memo_is_a_miss_never_served() -> Result<()> {
+        // sprint!346 T5: after an idle gap the refresher is parked and the
+        // memo ages for hours; the first watcher to ask must not get
+        // hours-old queue rows back — the request re-probes.
+        let dir = tempfile::tempdir()?;
+        let origin = origin(dir.path())?;
+        let now = chrono::Utc::now().timestamp();
+        *origin
+            .fleet
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))? =
+            Some(Arc::new(b"{\"stale\":true}".to_vec()));
+        origin.fleet_at.store(now - 3600, Ordering::Relaxed);
+        // The probe round over this empty test mailroom may succeed (a fresh
+        // fleet body) or fail (no rigs configured) — either way the stale
+        // bytes must never come back.
+        match origin.fleet() {
+            Ok(body) => {
+                assert_ne!(
+                    body.as_slice(),
+                    b"{\"stale\":true}",
+                    "an hours-old memo must not serve"
+                );
+                let fleet: serde_json::Value = serde_json::from_slice(&body)?;
+                assert_eq!(
+                    fleet["rigs"].as_array().map(Vec::len),
+                    Some(1),
+                    "the fresh round probed the local rig"
+                );
+            }
+            Err(_) => {}
+        }
+        assert!(origin.wants_fleet(now), "the request arms the refresher");
         Ok(())
     }
 }

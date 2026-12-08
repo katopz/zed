@@ -40,13 +40,23 @@ const POISON_PROBE_EVERY: Duration = Duration::from_secs(15);
 /// (`rig keep <rig> <id>` or `rig cancel <rig> <id>`) before the runner
 /// auto-cancels the suspect run. Boss adjudication 2026-12-04.
 const POISON_DECIDE_WINDOW_SECS: u64 = 600;
-/// sprint!326 T6: how long a lone syspolicyd contender may persist before
-/// it stops being a blip and poisons. Shorter than that, it is the macOS
-/// policy daemon spiking on the job's own file storms (cargo-clean) —
-/// recorded, never poison (the amo-idle-i932 advisory).
+/// sprint!326 T6: how long a lone housekeeping-daemon contender may persist
+/// before it stops being a blip and poisons. Shorter than that, it is the
+/// macOS policy daemon or a Spotlight indexer spiking on the job's own file
+/// storms (cargo-clean) — recorded, never poison (the amo-idle-i932
+/// advisory).
 const POISON_BLIP_GRACE_SECS: u64 = 60;
-/// The exact process name the blip arm tolerates (sprint!326 T6).
-const POISON_BLIP_NAME: &str = "syspolicyd";
+/// The lone-blip tolerance class (sprint!326 T6 + sprint!346 T5): macOS
+/// housekeeping daemons that spike on a job's own file churn — `syspolicyd`
+/// (policy checks over fresh binaries) and the Spotlight metadata indexers
+/// `mds_stores`/`mds` (the cargo-clean churn class; attempt-36's ×1-sample
+/// mds_stores poison was environmental, clean ten minutes later). Exact
+/// process names, one row each; two rows of one name are real contention.
+const POISON_BLIP_NAMES: &[&str] = &["syspolicyd", "mds_stores", "mds"];
+
+fn is_blip_daemon(name: &str) -> bool {
+    POISON_BLIP_NAMES.contains(&name)
+}
 /// Ends the orchestrator's key verdict output over SSH.
 pub const KEY_VERDICT_END: &str = "key-verdict-end";
 /// Ends `rig log-local` / `rig cancel-local` output over SSH.
@@ -334,8 +344,9 @@ pub struct JobRecord {
     /// ledger and the end mail either way.
     #[serde(default)]
     pub decide_kept: bool,
-    /// sprint!326 T6: lone syspolicyd contenders under watch — poison only
-    /// if one persists past the grace; a blip never does.
+    /// sprint!326 T6 + sprint!346 T5: lone housekeeping-daemon contenders
+    /// under watch (syspolicyd, the Spotlight indexers) — poison only if one
+    /// persists past the grace; a blip never does.
     #[serde(default)]
     pub poison_blips: Vec<Poison>,
     /// sprint!326 T6: blips that never persisted — end-mail evidence only,
@@ -2010,7 +2021,7 @@ impl Mailroom {
                     write_json(&record_path, &record)?;
                     if first_poison {
                         self.job_mail_kind(
-                            NoticeKind::Progress,
+                            NoticeKind::Decision,
                             &record.spec,
                             format!(
                                 "job {} POISONED on {rig_name}: {names} started during your exclusive run; results from now on are suspect. policy={policy}: {note}",
@@ -2146,12 +2157,22 @@ impl Mailroom {
         };
         let tolerated = match record.poison_tolerated.is_empty() {
             true => String::new(),
-            false => format!(
-                "\nTOLERATED: {} lone syspolicyd blip(s) under {}s — the policy-daemon spike \
-                 class (sprint!326 T6), recorded, never poison",
-                record.poison_tolerated.len(),
-                POISON_BLIP_GRACE_SECS
-            ),
+            false => {
+                let mut names: Vec<&str> = record
+                    .poison_tolerated
+                    .iter()
+                    .map(|poison| poison.name.as_str())
+                    .collect();
+                names.sort_unstable();
+                names.dedup();
+                format!(
+                    "\nTOLERATED: {} lone housekeeping-daemon blip(s) under {}s ({}) — the macOS \
+                     spike class (sprint!326 T6 + sprint!346 T5), recorded, never poison",
+                    record.poison_tolerated.len(),
+                    POISON_BLIP_GRACE_SECS,
+                    names.join(", ")
+                )
+            }
         };
         let poison = match record.poisoned.is_empty() {
             true => String::new(),
@@ -2325,11 +2346,12 @@ impl Mailroom {
         self.job_mail_kind(NoticeKind::Terminal, spec, body);
     }
 
-    /// Issue 076 — a progress notice (STARTED, first POISON on a still-running
-    /// job) is information, not a decision point: it rides `MailMode::Fyi`,
-    /// which the Claude Stop hook never wakes a session for — it lands at the
-    /// next tool/prompt boundary for free. Only the terminal notice keeps the
-    /// spec's mode. Before this, every job woke its owner up to three times.
+    /// Issue 076 — a progress notice (STARTED, an auto-cancel mid-run) is
+    /// information, not a decision point: it rides `MailMode::Fyi`, which
+    /// the Claude Stop hook never wakes a session for — it lands at the
+    /// next tool/prompt boundary for free. Only the terminal notice keeps
+    /// the spec's mode. Before this, every job woke its owner up to three
+    /// times.
     fn job_mail_kind(&self, kind: NoticeKind, spec: &JobSpec, body: String) {
         let mode = notice_mode(kind, spec.notify_mode);
         self.job_mail_with_mode(mode, spec, body);
@@ -3317,14 +3339,18 @@ pub fn poison_decide_window_expired(
         .then_some("decide-window expired (no keep within ~10 min of the POISON mail)")
 }
 
-/// sprint!326 T6: the blip arm over one probe's fresh poisoners. A LONE
-/// fresh `syspolicyd` goes to the watch bucket (`new_blips`) instead of
+/// sprint!326 T6 + sprint!346 T5: the blip arm over one probe's fresh
+/// poisoners. A LONE fresh housekeeping daemon ([`POISON_BLIP_NAMES`], one
+/// row per name) goes to the watch bucket (`new_blips`) instead of
 /// poisoning; a watched one that persists past [`POISON_BLIP_GRACE_SECS`]
 /// comes back as poison (`promoted`); one that vanished is `gone`
-/// (tolerated evidence). Two or more simultaneous syspolicyd rows are real
-/// contention — everything poisons now, watched or not; so does every
-/// non-blip fresh entry. Fail-safe throughout: an unusable stamp reads as
-/// past the grace, and the arm only ever removes the one named daemon.
+/// (tolerated evidence). A class name with two or more simultaneous rows is
+/// real contention — everything of that name poisons now, watched or not;
+/// so does every non-class fresh entry. Two DIFFERENT class daemons at once
+/// (syspolicyd + mds_stores over one file storm) stay watched — that is the
+/// same environmental housekeeping, still bounded by the grace and the
+/// promote-on-persist. Fail-safe throughout: an unusable stamp reads as
+/// past the grace, and the arm only ever removes class names.
 pub fn split_poison_blips(
     mut fresh: Vec<Poison>,
     blips: &mut Vec<Poison>,
@@ -3332,15 +3358,20 @@ pub fn split_poison_blips(
 ) -> (Vec<Poison>, Vec<Poison>, Vec<Poison>, Vec<Poison>) {
     let mut promoted = Vec::new();
     let mut gone = Vec::new();
-    let lone = fresh
-        .iter()
-        .filter(|poison| poison.name == POISON_BLIP_NAME)
-        .count()
-        == 1;
+    // A class name with a single live row is watchable; two or more rows of
+    // one name are real contention (the lone law, per name).
+    let duplicated = |name: &str, fresh: &[Poison]| {
+        fresh.iter().filter(|poison| poison.name == name).count() > 1
+    };
     blips.retain(|blip| {
         let still = fresh.iter().any(|poison| poison.pid == blip.pid);
         match still {
-            true if lone && elapsed_secs(&blip.at, now_str) < POISON_BLIP_GRACE_SECS => true,
+            true if is_blip_daemon(&blip.name)
+                && !duplicated(&blip.name, &fresh)
+                && elapsed_secs(&blip.at, now_str) < POISON_BLIP_GRACE_SECS =>
+            {
+                true
+            }
             true => {
                 promoted.push(blip.clone());
                 false
@@ -3355,19 +3386,17 @@ pub fn split_poison_blips(
     // IS poison and must not re-enter the watch bucket below.
     fresh.retain(|poison| !blips.iter().any(|blip| blip.pid == poison.pid));
     let mut new_blips = Vec::new();
-    if lone {
-        let watched: Vec<u32> = fresh
-            .iter()
-            .filter(|poison| {
-                poison.name == POISON_BLIP_NAME && !promoted.iter().any(|p| p.pid == poison.pid)
-            })
-            .map(|poison| poison.pid)
-            .collect();
-        if let [only] = watched.as_slice() {
-            let index = fresh
-                .iter()
-                .position(|poison| poison.pid == *only)
-                .expect("just counted");
+    let watched: Vec<u32> = fresh
+        .iter()
+        .filter(|poison| {
+            is_blip_daemon(&poison.name)
+                && !duplicated(&poison.name, &fresh)
+                && !promoted.iter().any(|p| p.pid == poison.pid)
+        })
+        .map(|poison| poison.pid)
+        .collect();
+    for pid in watched {
+        if let Some(index) = fresh.iter().position(|poison| poison.pid == pid) {
             new_blips.push(fresh.remove(index));
         }
     }
@@ -3498,8 +3527,15 @@ pub fn decode<T: for<'de> Deserialize<'de>>(payload: &str) -> Result<T> {
 /// Issue 076 — which notices may wake an idle owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoticeKind {
-    /// STARTED / first POISON while still running — informational.
+    /// STARTED / auto-cancel — informational.
     Progress,
+    /// sprint!346 T5: the FIRST POISON on a notified job — the keep-or-rerun
+    /// decide window is armed and expires in ten minutes, so the notice must
+    /// WAKE (issue 076 classified this an FYI and attempt-36's notified boss
+    /// only read it after the window had closed; the owner verdict on mail
+    /// modes keeps urgent = preempt). Still first-poison-only — the coalescing
+    /// law above stands, and STARTED stays an FYI.
+    Decision,
     /// DONE / FAILED / CANCELLED / TIMEOUT — the owner's decision point.
     Terminal,
 }
@@ -3507,6 +3543,7 @@ enum NoticeKind {
 fn notice_mode(kind: NoticeKind, configured: MailMode) -> MailMode {
     match kind {
         NoticeKind::Progress => MailMode::Fyi,
+        NoticeKind::Decision => MailMode::Urgent,
         NoticeKind::Terminal => configured,
     }
 }

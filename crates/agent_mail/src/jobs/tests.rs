@@ -7,6 +7,27 @@ fn progress_notices_never_wake_terminal_keeps_configured_mode() {
     }
 }
 
+#[test]
+fn the_decide_window_poison_wakes_its_owner() {
+    use super::{NoticeKind, notice_mode};
+    // sprint!346 T5: the FIRST POISON arms a ten-minute keep-or-rerun
+    // window; an FYI delivery never wakes an idle owner, so attempt-36's
+    // boss read the mail after the window had closed. Every configured
+    // mode maps the decision point to urgent (preempt, the owner's mail
+    // verdict on modes).
+    for configured in [
+        MailMode::Urgent,
+        MailMode::Steering,
+        MailMode::Fyi,
+        MailMode::Queued,
+    ] {
+        assert_eq!(
+            notice_mode(NoticeKind::Decision, configured),
+            MailMode::Urgent
+        );
+    }
+}
+
 use super::*;
 use crate::verify::{Baseline, BaselineNumber};
 
@@ -1220,6 +1241,100 @@ fn a_foreign_cargo_never_hides_behind_the_blip_arm() {
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].name, "cargo", "the non-blip poisons as before");
     assert_eq!(new_blips.len(), 1, "the lone syspolicyd is still watched");
+}
+
+// ── sprint!346 T5: the housekeeping-daemon CLASS (syspolicyd + Spotlight) ──
+
+#[test]
+fn the_spotlight_indexer_class_is_watched_like_syspolicyd() {
+    // attempt-36's poisoner: a lone mds_stores over the preflight cargo-clean
+    // churn, ×1 sample, clean ten minutes later. Class rule: watched, and
+    // gone-by-next-probe reads as tolerated evidence, never poison.
+    let mut blips = Vec::new();
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![poison(856, "mds_stores", "2026-12-05T22:06:00Z")],
+        &mut blips,
+        "2026-12-05T22:06:15Z",
+    );
+    assert!(fresh.is_empty(), "a lone Spotlight indexer does not poison");
+    assert_eq!(new_blips.len(), 1);
+    assert!(promoted.is_empty() && gone.is_empty());
+    // The caller owns the bucket (record.poison_blips.extend(new_blips)).
+    blips.extend(new_blips);
+    let (fresh, new_blips, promoted, gone) =
+        split_poison_blips(vec![], &mut blips, "2026-12-05T22:06:30Z");
+    assert!(fresh.is_empty() && new_blips.is_empty() && promoted.is_empty());
+    assert_eq!(gone.len(), 1, "the vanished indexer is tolerated evidence");
+    assert!(blips.is_empty());
+}
+
+#[test]
+fn a_housekeeping_storm_of_two_different_daemons_stays_watched() {
+    // sprint!346 T5: one cargo-clean churn can wake syspolicyd AND the
+    // Spotlight indexer together — still environmental. The lone law is per
+    // NAME, not per probe.
+    let mut blips = Vec::new();
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![
+            poison(7, "syspolicyd", "2026-12-05T22:06:00Z"),
+            poison(856, "mds_stores", "2026-12-05T22:06:00Z"),
+        ],
+        &mut blips,
+        "2026-12-05T22:06:15Z",
+    );
+    assert!(
+        fresh.is_empty(),
+        "two different class daemons do not poison"
+    );
+    assert_eq!(new_blips.len(), 2, "both are watched");
+    assert!(promoted.is_empty() && gone.is_empty());
+}
+
+#[test]
+fn two_simultaneous_mds_stores_are_real_contention() {
+    let mut blips = Vec::new();
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![
+            poison(856, "mds_stores", "2026-12-05T22:06:00Z"),
+            poison(900, "mds_stores", "2026-12-05T22:06:00Z"),
+        ],
+        &mut blips,
+        "2026-12-05T22:06:15Z",
+    );
+    assert_eq!(fresh.len(), 2, "x2 of one indexer name = real contention");
+    assert!(new_blips.is_empty() && promoted.is_empty() && gone.is_empty());
+}
+
+#[test]
+fn a_lone_mds_stores_persisting_past_the_grace_promotes() {
+    let mut blips = vec![poison(856, "mds_stores", "2026-12-05T22:06:00Z")];
+    let (fresh, new_blips, promoted, gone) = split_poison_blips(
+        vec![poison(856, "mds_stores", "2026-12-05T22:06:00Z")],
+        &mut blips,
+        "2026-12-05T22:07:10Z",
+    );
+    assert_eq!(fresh.len(), 1, "a persistent indexer is still poison");
+    assert_eq!(promoted.len(), 1);
+    assert!(new_blips.is_empty() && gone.is_empty());
+    assert!(blips.is_empty());
+}
+
+#[test]
+fn a_lone_mds_alongside_a_real_poisoner_poisons_the_poisoner_only() {
+    // The class arm never widens: a foreign name poisons on sight, the
+    // lone class daemon beside it is still watched.
+    let mut blips = Vec::new();
+    let (fresh, new_blips, _promoted, _gone) = split_poison_blips(
+        vec![
+            poison(856, "mds", "2026-12-05T22:06:00Z"),
+            poison(9, "cargo", "2026-12-05T22:06:00Z"),
+        ],
+        &mut blips,
+        "2026-12-05T22:06:15Z",
+    );
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].name, "cargo", "the foreign name poisons as before");
+    assert_eq!(new_blips.len(), 1, "the lone mds is still watched");
 }
 
 // ── sprint!326 T5: the poison decide-window policy ──
