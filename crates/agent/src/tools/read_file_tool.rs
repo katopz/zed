@@ -563,7 +563,9 @@ mod test {
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::{SettingsStore, SplicingVec};
+    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::Arc;
     use util::path;
 
@@ -1675,6 +1677,95 @@ mod test {
         assert!(
             result.is_err(),
             "Tool should fail when authorization is denied"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_read_file_symlink_thread_grant_covers_sibling_paths(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "project": {},
+                "worktree": {
+                    "a.txt": "first",
+                    "nested": { "b.txt": "second" }
+                },
+                "elsewhere": { "c.txt": "third" }
+            }),
+        )
+        .await;
+        fs.create_symlink(
+            path!("/root/project/wt").as_ref(),
+            PathBuf::from("../worktree"),
+        )
+        .await
+        .unwrap();
+        fs.create_symlink(
+            path!("/root/project/other").as_ref(),
+            PathBuf::from("../elsewhere"),
+        )
+        .await
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project.clone(), action_log, true));
+        let grants = Rc::new(RefCell::new(
+            crate::sandboxing::ThreadSandboxGrants::default(),
+        ));
+        let read = |path: &str, cx: &mut TestAppContext| {
+            let (event_stream, event_rx) = ToolCallEventStream::test_with_grants(grants.clone());
+            let task = cx.update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(ReadFileToolInput {
+                        path: path.to_string(),
+                        start_line: None,
+                        end_line: None,
+                    }),
+                    event_stream,
+                    cx,
+                )
+            });
+            (task, event_rx)
+        };
+
+        let (task, mut event_rx) = read("project/wt/a.txt", cx);
+        let auth = event_rx.expect_authorization().await;
+        let acp_thread::PermissionOptions::Flat(options) = &auth.options else {
+            panic!("symlink prompt should offer flat options");
+        };
+        let thread_option = options
+            .iter()
+            .find(|option| option.option_id.0.as_ref() == crate::SYMLINK_ALLOW_THREAD_OPTION_ID)
+            .expect("symlink prompt should offer a for-this-thread option");
+        auth.response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                thread_option.option_id.clone(),
+                thread_option.kind.clone(),
+            ))
+            .unwrap();
+        assert!(task.await.is_ok());
+
+        let (task, mut event_rx) = read("project/wt/nested/b.txt", cx);
+        assert!(task.await.is_ok());
+        while let Ok(event) = event_rx.try_recv() {
+            assert!(
+                !matches!(event, Ok(crate::ThreadEvent::ToolCallAuthorization(_))),
+                "a sibling path under the granted symlink must not prompt again"
+            );
+        }
+
+        let (task, mut event_rx) = read("project/other/c.txt", cx);
+        let auth = event_rx.expect_authorization().await;
+        drop(auth);
+        assert!(
+            task.await.is_err(),
+            "the grant covers only the approved symlink's target, not other symlinks"
         );
     }
 

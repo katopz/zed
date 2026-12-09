@@ -2280,7 +2280,7 @@ fn test_permission_options_without_pattern() {
 }
 
 #[test]
-fn test_permission_options_symlink_target_are_flat_once_only() {
+fn test_permission_options_symlink_target_are_flat_once_or_thread() {
     let permission_options =
         ToolPermissionContext::symlink_target(EditFileTool::NAME, vec!["/outside/file.txt".into()])
             .build_permission_options();
@@ -2289,10 +2289,14 @@ fn test_permission_options_symlink_target_are_flat_once_only() {
         panic!("Expected flat permission options for symlink target authorization");
     };
 
-    assert_eq!(options.len(), 2);
+    assert_eq!(options.len(), 3);
     assert!(options.iter().any(|option| {
         option.option_id.0.as_ref() == "allow"
             && option.kind == acp_v2::PermissionOptionKind::AllowOnce
+    }));
+    assert!(options.iter().any(|option| {
+        option.option_id.0.as_ref() == crate::SYMLINK_ALLOW_THREAD_OPTION_ID
+            && option.kind == acp_v2::PermissionOptionKind::AllowAlways
     }));
     assert!(options.iter().any(|option| {
         option.option_id.0.as_ref() == "deny"

@@ -32,7 +32,7 @@ use http_proxy::HostPattern;
 use project::Project;
 use sandbox::{HostFilesystemLocation, SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use settings::{GrantedWritePath, Settings};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The directory subtrees the sandbox always grants write access to for a
 /// project: its worktree roots. This is the single source of truth shared by
@@ -328,9 +328,35 @@ pub(crate) struct ThreadSandboxGrants {
     /// target resolved at approval time. Each covers its whole subtree; redundant
     /// children are pruned on insert (by canonical target).
     write_paths: Vec<GrantedWritePath>,
+    /// Canonical symlink targets the user let agent file tools reach for the
+    /// rest of the thread (the symlink-escape prompt's "Allow for this
+    /// thread"). Each covers its whole subtree. Deliberately in-memory only:
+    /// a reopened thread asks once more instead of silently inheriting access
+    /// outside the project.
+    symlink_roots: Vec<PathBuf>,
 }
 
 impl ThreadSandboxGrants {
+    /// Whether every path is inside a symlink target granted for the thread.
+    pub fn symlink_paths_granted<'a>(&self, mut paths: impl Iterator<Item = &'a Path>) -> bool {
+        paths.all(|path| {
+            util::paths::path_within_subtree(path, self.symlink_roots.iter().map(PathBuf::as_path))
+        })
+    }
+
+    pub fn record_symlink_roots<'a>(&mut self, roots: impl Iterator<Item = &'a Path>) {
+        for root in roots {
+            if !util::paths::path_within_subtree(
+                root,
+                self.symlink_roots.iter().map(PathBuf::as_path),
+            ) {
+                self.symlink_roots
+                    .retain(|granted| !granted.starts_with(root));
+                self.symlink_roots.push(root.to_path_buf());
+            }
+        }
+    }
+
     /// Whether the union of thread grants and persistent "allow always" grants
     /// covers everything `request` asks for, so the command can run without
     /// prompting again.
@@ -532,6 +558,7 @@ impl ThreadSandboxGrants {
             sandbox_fallback: db.sandbox_fallback,
             windows_fs_warning_ack: db.windows_fs_warning_ack,
             write_paths: db.write_paths.clone(),
+            symlink_roots: Vec::new(),
         }
     }
 

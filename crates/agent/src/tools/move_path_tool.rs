@@ -140,7 +140,7 @@ impl AgentTool for MovePathTool {
             )
             .await;
 
-            let symlink_escapes: Vec<(&str, std::path::PathBuf)> =
+            let symlink_escapes: Vec<(&str, crate::tools::tool_permissions::SymlinkTarget)> =
                 project.read_with(cx, |project, cx| {
                     collect_symlink_escapes(
                         project,

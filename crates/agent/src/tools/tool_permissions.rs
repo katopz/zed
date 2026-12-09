@@ -32,8 +32,19 @@ pub enum ResolvedProjectPath {
         /// The project-relative path (before symlink resolution).
         project_path: ProjectPath,
         /// The canonical (real) filesystem path the symlink points to.
-        canonical_target: PathBuf,
+        canonical_target: SymlinkTarget,
     },
+}
+
+/// Where a symlink-escaping path really lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymlinkTarget {
+    /// The canonical path of the requested file or directory itself.
+    pub path: PathBuf,
+    /// The canonical target of the in-project symlink the path goes through.
+    /// A "for this thread" approval grants this whole subtree, so sibling
+    /// paths under the same symlink don't each prompt again.
+    pub root: PathBuf,
 }
 
 /// Asynchronously canonicalizes the absolute paths of all worktrees in a
@@ -439,7 +450,10 @@ pub fn resolve_project_path(
 
             return Ok(ResolvedProjectPath::SymlinkEscape {
                 project_path,
-                canonical_target: canonical.to_path_buf(),
+                canonical_target: SymlinkTarget {
+                    path: canonical.to_path_buf(),
+                    root: canonical.to_path_buf(),
+                },
             });
         }
     }
@@ -480,7 +494,10 @@ pub fn resolve_project_path(
 
         return Ok(ResolvedProjectPath::SymlinkEscape {
             project_path,
-            canonical_target,
+            canonical_target: SymlinkTarget {
+                path: canonical_target,
+                root: canonical_ancestor.to_path_buf(),
+            },
         });
     }
 
@@ -494,22 +511,27 @@ pub fn resolve_project_path(
 pub fn authorize_symlink_access(
     tool_name: &str,
     display_path: &str,
-    canonical_target: &Path,
+    canonical_target: &SymlinkTarget,
     event_stream: &ToolCallEventStream,
     cx: &mut App,
 ) -> Task<Result<()>> {
     let title = format!(
         "`{}` points outside the project (symlink to `{}`)",
         display_path,
-        canonical_target.display(),
+        canonical_target.path.display(),
     );
 
     let context = ToolPermissionContext::symlink_target(
         tool_name,
-        vec![canonical_target.display().to_string()],
+        vec![canonical_target.path.display().to_string()],
     );
 
-    event_stream.authorize_always_prompt(title, context, cx)
+    event_stream.authorize_symlink_escape(
+        title,
+        context,
+        std::slice::from_ref(canonical_target),
+        cx,
+    )
 }
 
 pub fn authorize_with_sensitive_settings(
@@ -543,7 +565,7 @@ pub fn authorize_with_sensitive_settings(
 /// conversions at call sites.
 pub fn authorize_symlink_escapes(
     tool_name: &str,
-    escapes: &[(&str, PathBuf)],
+    escapes: &[(&str, SymlinkTarget)],
     event_stream: &ToolCallEventStream,
     cx: &mut App,
 ) -> Task<Result<()>> {
@@ -555,7 +577,7 @@ pub fn authorize_symlink_escapes(
 
     let targets = escapes
         .iter()
-        .map(|(path, target)| format!("`{}` → `{}`", path, target.display()))
+        .map(|(path, target)| format!("`{}` → `{}`", path, target.path.display()))
         .collect::<Vec<_>>()
         .join(" and ");
     let title = format!("{} (symlinks outside project)", targets);
@@ -564,11 +586,15 @@ pub fn authorize_symlink_escapes(
         tool_name,
         escapes
             .iter()
-            .map(|(_, target)| target.display().to_string())
+            .map(|(_, target)| target.path.display().to_string())
             .collect(),
     );
+    let targets = escapes
+        .iter()
+        .map(|(_, target)| target.clone())
+        .collect::<Vec<_>>();
 
-    event_stream.authorize_always_prompt(title, context, cx)
+    event_stream.authorize_symlink_escape(title, context, &targets, cx)
 }
 
 /// Checks whether a path escapes the project via symlink, without creating
@@ -592,7 +618,7 @@ pub fn detect_symlink_escape<'a>(
     display_path: &'a str,
     canonical_worktree_roots: &[PathBuf],
     cx: &App,
-) -> Option<(&'a str, PathBuf)> {
+) -> Option<(&'a str, SymlinkTarget)> {
     match resolve_project_path(project, display_path, canonical_worktree_roots, cx).ok()? {
         ResolvedProjectPath::Safe(_) => None,
         ResolvedProjectPath::SymlinkEscape {
@@ -614,7 +640,7 @@ pub fn collect_symlink_escapes<'a>(
     destination_path: &'a str,
     canonical_worktree_roots: &[PathBuf],
     cx: &App,
-) -> Vec<(&'a str, PathBuf)> {
+) -> Vec<(&'a str, SymlinkTarget)> {
     let mut escapes = Vec::new();
     if let Some(escape) = detect_symlink_escape(project, source_path, canonical_worktree_roots, cx)
     {
@@ -1315,9 +1341,14 @@ mod tests {
                     canonical_target, ..
                 } => {
                     assert_eq!(
-                        canonical_target,
+                        canonical_target.path,
                         Path::new(path!("/root/external")),
                         "canonical target should point to external directory"
+                    );
+                    assert_eq!(
+                        canonical_target.root,
+                        Path::new(path!("/root/external")),
+                        "the symlink itself is the grant root"
                     );
                 }
                 ResolvedProjectPath::Safe(_) => {
@@ -1401,9 +1432,14 @@ mod tests {
                     canonical_target, ..
                 } => {
                     assert_eq!(
-                        canonical_target,
+                        canonical_target.path,
                         Path::new(path!("/root/external/new_dir")),
                         "missing child path should resolve to escaped canonical target",
+                    );
+                    assert_eq!(
+                        canonical_target.root,
+                        Path::new(path!("/root/external")),
+                        "a child's grant root is the symlink it goes through",
                     );
                 }
                 ResolvedProjectPath::Safe(_) => {

@@ -100,6 +100,9 @@ pub(crate) const GENERATION_LOOP_CHUNK_LIMIT: usize = 100;
 const TOOL_CALL_INTERRUPTED_BY_FOLLOW_UP_MESSAGE: &str =
     "Permission denied: user sent a follow-up message instead of approving the tool call.";
 pub(crate) const FOLLOW_UP_PERMISSION_DENIED_OPTION_ID: &str = "follow_up_permission_denied";
+/// The symlink-escape prompt option that allows the symlink's target for the
+/// rest of the thread (see [`ToolCallEventStream::authorize_symlink_escape`]).
+pub(crate) const SYMLINK_ALLOW_THREAD_OPTION_ID: &str = "allow_symlink_thread";
 pub const MAX_TOOL_NAME_LENGTH: usize = 64;
 pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 
@@ -1020,6 +1023,11 @@ impl ToolPermissionContext {
                     acp_v2::PermissionOptionId::new("allow"),
                     "Yes",
                     acp_v2::PermissionOptionKind::AllowOnce,
+                ),
+                acp_v2::PermissionOption::new(
+                    acp_v2::PermissionOptionId::new(SYMLINK_ALLOW_THREAD_OPTION_ID),
+                    "Allow this symlink for this thread",
+                    acp_v2::PermissionOptionKind::AllowAlways,
                 ),
                 acp_v2::PermissionOption::new(
                     acp_v2::PermissionOptionId::new("deny"),
@@ -6634,6 +6642,83 @@ impl ToolCallEventStream {
         self.run_authorization_loop(title, options, Some(context), None, cx)
     }
 
+    /// Like [`Self::authorize_always_prompt`] for a symlink escape, but
+    /// skips the prompt when every target lies under a symlink the user
+    /// already allowed for this thread, and records the targets' symlink
+    /// roots when the user picks "for this thread". Without the thread grant,
+    /// an agent reading through an in-project symlink (e.g. a sibling git
+    /// worktree) prompts once per file.
+    pub(crate) fn authorize_symlink_escape(
+        &self,
+        title: impl Into<String>,
+        context: ToolPermissionContext,
+        targets: &[crate::tools::SymlinkTarget],
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let granted = self
+            .sandbox_grants
+            .borrow()
+            .symlink_paths_granted(targets.iter().map(|target| target.path.as_path()));
+        if granted {
+            return Task::ready(Ok(()));
+        }
+
+        let options = context.build_permission_options();
+        let roots = targets
+            .iter()
+            .map(|target| target.root.clone())
+            .collect::<Vec<_>>();
+        let sandbox_grants = self.sandbox_grants.clone();
+        let response_rx =
+            match self.send_authorization_request(title.into(), options, Some(context)) {
+                Ok(response_rx) => response_rx,
+                Err(error) => return Task::ready(Err(error)),
+            };
+        cx.spawn(async move |_cx| {
+            let outcome = response_rx
+                .await
+                .map_err(|_| anyhow!("authorization channel closed"))?;
+            ensure_tool_call_authorization_not_interrupted(&outcome)?;
+            match outcome.option_id.0.as_ref() {
+                "allow" => Ok(()),
+                SYMLINK_ALLOW_THREAD_OPTION_ID => {
+                    sandbox_grants
+                        .borrow_mut()
+                        .record_symlink_roots(roots.iter().map(PathBuf::as_path));
+                    Ok(())
+                }
+                _ => Err(anyhow!("Permission to run tool denied by user")),
+            }
+        })
+    }
+
+    fn send_authorization_request(
+        &self,
+        title: String,
+        options: acp_thread::PermissionOptions,
+        context: Option<ToolPermissionContext>,
+    ) -> Result<oneshot::Receiver<acp_thread::SelectedPermissionOutcome>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        if let Err(error) =
+            self.stream
+                .sender
+                .unbounded_send(Ok(ThreadEvent::ToolCallAuthorization(
+                    ToolCallAuthorization {
+                        tool_call: acp_v2::ToolCallUpdate::new(self.tool_call_id.clone())
+                            .title(title),
+                        options,
+                        response: response_tx,
+                        context,
+                        kind: acp_thread::AuthorizationKind::PermissionGrant,
+                    },
+                )))
+        {
+            log::error!("Failed to send tool call authorization: {error}");
+            return Err(anyhow!("Failed to send tool call authorization: {error}"));
+        }
+        Ok(response_rx)
+    }
+
     /// Gate a sandbox *escalation* (network access, per-path writes, or full
     /// filesystem write access) on user approval.
     ///
@@ -7312,26 +7397,11 @@ impl ToolCallEventStream {
         } else {
             None
         };
+        let mut response_rx = match self.send_authorization_request(title, options, context) {
+            Ok(response_rx) => response_rx,
+            Err(error) => return Task::ready(Err(error)),
+        };
         cx.spawn(async move |cx| {
-            let (response_tx, mut response_rx) = oneshot::channel();
-            if let Err(error) =
-                stream
-                    .sender
-                    .unbounded_send(Ok(ThreadEvent::ToolCallAuthorization(
-                        ToolCallAuthorization {
-                            tool_call: acp_v2::ToolCallUpdate::new(tool_call_id.clone())
-                                .title(title),
-                            options,
-                            response: response_tx,
-                            context,
-                            kind: acp_thread::AuthorizationKind::PermissionGrant,
-                        },
-                    )))
-            {
-                log::error!("Failed to send tool call authorization: {error}");
-                return Err(anyhow!("Failed to send tool call authorization: {error}"));
-            }
-
             let Some(check_settings) = check_settings else {
                 let outcome = response_rx
                     .await
