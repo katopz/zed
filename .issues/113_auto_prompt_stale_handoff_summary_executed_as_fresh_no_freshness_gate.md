@@ -1,6 +1,6 @@
-# zed!112 — auto_prompt: a stale handoff summary executes as fresh (no freshness gate before the work starts)
+# zed!113 — auto_prompt: a stale handoff summary executes as fresh (no freshness gate before the work starts)
 
-**Status:** OPEN — moved 2026-12-09 from seal-sprints!418 (filed 2026-12-09 by zed-f4acae3e@m3); owner is `auto_prompt`'s summary-handoff state machine per BOUNDARY.md.
+**Status:** OPEN — moved 2026-12-09 from seal-sprints!418 (filed 2026-12-09 by zed-f4acae3e@m3); owner is `auto_prompt`'s summary-handoff state machine per BOUNDARY.md. RENUMBERED 112→113 same day — 112 was already allocated (the BATCH-map handoff, fb382c5660d) and closed to .docs/038 (783627ebfc5); the re-allocation was a double allocation caught before any citation spread beyond the filing mail.
 
 **Claimed:** zed-f4acae3e@m3, 1765356000, expires 2026-12-16T04:00Z
 
