@@ -1,5 +1,5 @@
 # Issue 111 — Windows boss lane strangled: orphaned refresh_origins fetches accumulate, tick.lock corpse loop, watch task never completes
-**Status:** PARTIAL — T1/T2/T3/T5 landed 60b374761f (zed-17@amo, 2026-12-09); T4 open: the task posture needs the owner credential decision (stored-password task vs S4U), and the bat degrade is box-side (4090 standing-slot lane). Duplicate-numbered sibling `111_watch_tick_git_children_unbounded.md` folded in and closed (same fix).
+**Status:** PARTIAL — T1/T2/T3 + T5 probe guard landed 60b374761f (zed-17@amo, 2026-12-09); T5 janitor blocked (orphans are elevated session-0 processes — Access is denied to the job account) and T4 open: the task posture needs the owner credential decision (stored-password task vs S4U), and the bat degrade is box-side (4090 standing-slot lane). Duplicate-numbered sibling `111_watch_tick_git_children_unbounded.md` folded in and closed (same fix).
 
 ## Measured basis (4090 `SHIKUWA`, 2026-12-09 00:34–01:35Z probes)
 
@@ -14,14 +14,16 @@
 - [x] **T2 — a hard-killed tick's tick.lock corpse needs a liveness check, not just mtime.** Write pid + timestamp into the lock; on acquire, treat stale when mtime-age exceeds `TICK_LOCK_STALE` **or** the recorded pid is provably dead (Windows: `OpenProcess`/`GetExitCodeProcess` or `tasklist` probe). Today a corpse below 10 min silently bounces every manual tick (the silent `exit 0` default report reads as "nothing to do" — indistinguishable from healthy).
 - [x] **T3 — the silent bounce must say why.** When `TickLock::acquire` returns `None`, `rig watch --once` should print one stderr line (`tick skipped: lock held by pid X, age Ys`) so a human or agent probing the lane does not re-run blind.
 - [ ] **T4 — Windows watch posture.** The task is Interactive-only (runs only while someone is logged in; scheduler refusals `0x800710E0` when headless) — the fleet's heavy rig spends most of its life with no boss/watchdog lane. Options need an owner credential decision (stored-password task vs S4U — S4U tokens cannot reach the network, so `git fetch` would fail again); until then the bat should at least set `AGENT_MAIL_BOSS_SKIP_FETCH=1`-style degrade (skip the fetch phase, scan local state — T12's pre-fetch behavior) so ticks complete cheaply instead of hanging.
-- [x] **T5 — janitor + visibility.** One bounded cleanup for the current 99-process pile (kill fetch children whose parent is dead), and a probe-side guard: `rig probe`'s heavy-process census should surface a runaway `git.exe` count as a not-quiet contender class so the next pile is visible within a day, not discovered by a failed `git gc`.
+- [-] **T5 — janitor + visibility.** One bounded cleanup for the current 99-process pile (kill fetch children whose parent is dead), and a probe-side guard: `rig probe`'s heavy-process census should surface a runaway `git.exe` count as a not-quiet contender class so the next pile is visible within a day, not discovered by a failed `git gc`.
 
 ## Landed (60b374761f)
 
 - T1: `bounded::output` runs a child in its own process group (unix) / `taskkill /T /F` (windows) and kills the tree at the deadline; `refresh_origins` fetches are bounded at 30 s (killed, not abandoned), `origin_or_local_text` reads at 5 s (a slow repo then reads the working tree for the 10-min refresh window — the 1,647-pack 18 s-per-read crawl), sync/branch_upkeep git steps at 10 min (one shared `bounded::git`).
 - T2: `tick.lock` carries its holder's pid; a dead holder is reclaimed at once, a pid-less (older build) lock still waits out the 10-min mtime bound.
 - T3: a skipped tick prints `[watch] tick skipped: lock held by pid X, age Ys` on stderr.
-- T5: the probe's not-quiet reasons carry `N git processes (likely orphaned)` at ≥24 `git` processes outside the job trees; the current pile was reaped by the janitor job on the 4090 (orphan roots >30 min old with dead parents, `taskkill /T`).
+- T5: the probe's not-quiet reasons carry `N git processes (likely orphaned)` at ≥24 `git` processes outside the job trees.
+
+- T5 janitor NOT done: janitor jobs 01a25888-a4d1 and 01a25889-28f7 on the 4090 (2026-12-09 ~09:01 local) found 96 `git.exe`, 33 orphan roots (dead parent, >30 min), and every `Stop-Process`/`taskkill` returned **Access is denied** — the roots are session-0 processes with an unreadable owner, created 07:47:07 local, i.e. an ELEVATED/SYSTEM spawner (likely the `gitsync` scheduled task), not the user-level watch tick. The job account (`SHIKUWA\katop`, session 1, non-elevated) cannot reap them; needs an elevated kill (admin PowerShell on the box, or a reboot) and a bounded fetch in the gitsync script itself.
 
 ## Records
 
