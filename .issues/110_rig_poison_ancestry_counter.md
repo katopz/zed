@@ -1,5 +1,6 @@
 # Issue 110 — rig foreign-poison policy: ancestry capture + per-source fire counter escalation
 **Status:** OPEN — filed 2026-12-09 from the live gguf_scan incident on bmo; fleet-hardening, unclaimed.
+**Claimed:** zed-17@amo until 2026-12-09T08:30Z
 
 ## Measured basis (the incident, 2026-12-09 00:50–00:57Z)
 
