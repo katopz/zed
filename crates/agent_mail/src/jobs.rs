@@ -893,7 +893,9 @@ pub fn ensure_gpu_ask_servable(gpu_mem_gb: f64, gpu_capable: bool) -> Result<()>
 /// day, and everything longer (owner decree 2026-11-12). Within a tier the
 /// shortest estimate starts first; across tiers the shorter tier wins.
 const TIER_MINUTES_SECS: u64 = 60;
-const TIER_DAYS_SECS: u64 = 24 * 60 * 60;
+/// Days-tier boundary (plan 057): an estimate at or above this is the days
+/// tier. `pub(crate)` so the boss low-priority rule targets it exactly.
+pub(crate) const TIER_DAYS_SECS: u64 = 24 * 60 * 60;
 /// Sort value for an un-estimated job: it reads as an hour-tier job with a
 /// mid-tier estimate, so omitting `--est` neither starves nor outranks an
 /// honest estimate.

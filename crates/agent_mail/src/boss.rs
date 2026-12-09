@@ -697,6 +697,57 @@ pub fn detect<'a>(
         });
     }
 
+    // Owner decree 2026-12-09: a queued job estimated above two hours is
+    // low priority — the boss re-tiers it to the days tier (`rig set --est
+    // 24h`, in place, never cancel) so sub-two-hour work always precedes it.
+    // Running jobs are never touched (forward-only); urgent jobs carry a
+    // human-approved tier jump and keep it.
+    for (rig, probe) in online {
+        let low = low_priority_jobs(probe);
+        if low.is_empty() {
+            continue;
+        }
+        let listed = low
+            .iter()
+            .take(BOSS_LOW_PRIORITY_SHOWN)
+            .map(|job| {
+                format!(
+                    "{} \"{}\" (est {}h)",
+                    job.id,
+                    job.title.as_deref().unwrap_or("?"),
+                    job.est_secs.unwrap_or(0) / 3600,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hidden = low.len().saturating_sub(BOSS_LOW_PRIORITY_SHOWN);
+        let more = if hidden > 0 {
+            format!(" (+{hidden} more — the incident refires for them)")
+        } else {
+            String::new()
+        };
+        let commands = low
+            .iter()
+            .take(BOSS_LOW_PRIORITY_SHOWN)
+            .map(|job| format!("agent-mail rig set {rig} {} --est 24h", job.id))
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        let mut ids: Vec<&str> = low.iter().map(|job| job.id.as_str()).collect();
+        ids.sort_unstable();
+        incidents.push(Incident {
+            fingerprint: format!("boss:low-priority:{rig}"),
+            detail: format!(
+                "{rig} queue holds {} queued job(s) estimated above {}h: {listed}{more}. \
+                 Owner decree — >2h is low priority; re-tier IN PLACE (never cancel, running \
+                 jobs untouched) by running exactly: {commands}",
+                low.len(),
+                BOSS_LOW_PRIORITY_EST_SECS / 3600,
+            ),
+            min_ticks: BOSS_LOW_PRIORITY_TICKS,
+            reset_key: Some(format!("{}:{}", ids.len(), ids.join(","))),
+        });
+    }
+
     // Stale mail with a live Zed somewhere is the boss's to handle; with no
     // Zed at all, the rig's `zed-wake` job owns it.
     if local_live_agents && !stale_mail.is_empty() {
@@ -749,6 +800,38 @@ pub fn starved_jobs(probe: &RigProbe) -> Vec<&crate::jobs::JobLine> {
         .queued
         .iter()
         .filter(|job| crate::jobs::starves_while_not_quiet(job))
+        .collect()
+}
+
+/// Owner decree 2026-12-09 (fleet queue law): any QUEUED job estimated above
+/// two hours is LOW PRIORITY — the boss re-tiers it to the days tier in place
+/// so sub-two-hour work always runs first. `rig set` rewrites the estimate
+/// without cancelling, so ids, keys and notify targets survive; urgent jobs
+/// (human-approved tier jumps) and already-days-tier jobs are not touched.
+/// Running jobs are past admission and out of reach by design.
+pub const BOSS_LOW_PRIORITY_EST_SECS: u64 = 2 * 60 * 60;
+/// The re-tier target estimate: exactly [`crate::jobs::TIER_DAYS_SECS`], so
+/// the job lands in the days tier (the bottom) and leaves this rule's
+/// candidate set — one re-tier per job, not a recurring one.
+pub const BOSS_LOW_PRIORITY_TARGET_EST_SECS: u64 = crate::jobs::TIER_DAYS_SECS;
+/// Mechanical, reversible action — two ticks (~20 min) is enough.
+pub const BOSS_LOW_PRIORITY_TICKS: u32 = 2;
+/// Jobs (and commands) named per incident before the "+N more" suffix.
+const BOSS_LOW_PRIORITY_SHOWN: usize = 5;
+
+/// The queued hours-tier jobs the low-priority decree demotes (owner decree
+/// 2026-12-09): not urgent, estimated strictly above
+/// [`BOSS_LOW_PRIORITY_EST_SECS`], not already days-tier.
+pub fn low_priority_jobs(probe: &RigProbe) -> Vec<&crate::jobs::JobLine> {
+    probe
+        .queued
+        .iter()
+        .filter(|job| {
+            !job.urgent
+                && job.est_secs.is_some_and(|secs| {
+                    secs > BOSS_LOW_PRIORITY_EST_SECS && secs < BOSS_LOW_PRIORITY_TARGET_EST_SECS
+                })
+        })
         .collect()
 }
 
@@ -813,6 +896,31 @@ mod tests {
     use super::*;
     use crate::Address;
     use std::path::Path;
+
+    /// The low-priority decree's decision table (owner decree 2026-12-09):
+    /// queued + not urgent + estimated strictly above 2 h + strictly below
+    /// the days tier. Boundary rows pin both ends.
+    #[test]
+    fn low_priority_jobs_demotes_queued_two_hour_plus_estimates_only() {
+        let p = probe(
+            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":false,
+                "queued":[
+                  {"id":"u-6h","text":"","lane":"Shared","position":1,"est_secs":21600,"urgent":true,"notify":"a@amo"},
+                  {"id":"plain-6h","text":"","lane":"Shared","position":2,"est_secs":21600,"notify":"b@amo"},
+                  {"id":"edge-2h","text":"","lane":"Shared","position":3,"est_secs":7200,"notify":"c@amo"},
+                  {"id":"plain-1h","text":"","lane":"Shared","position":4,"est_secs":3600,"notify":"d@amo"},
+                  {"id":"no-est","text":"","lane":"Shared","position":5,"notify":"e@amo"},
+                  {"id":"already-days","text":"","lane":"Shared","position":6,"est_secs":86400,"notify":"f@amo"},
+                  {"id":"edge-24h","text":"","lane":"Shared","position":7,"est_secs":86399,"notify":"g@amo"}]}"#,
+        );
+        let picked = low_priority_jobs(&p)
+            .iter()
+            .map(|job| job.id.as_str())
+            .collect::<Vec<_>>();
+        // 7200 (exactly 2 h) is not strictly above; 86400 (exactly 24 h) is
+        // already days-tier; both are excluded.
+        assert_eq!(picked, ["plain-6h", "edge-24h"]);
+    }
 
     #[test]
     fn orchestrator_sink_prunes_old_and_keeps_fresh() {
