@@ -30,6 +30,14 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// build to learn what its age already says.
 const ABANDONED_IDLE_HOURS: u64 = 30 * 24;
 const ABANDONED_BEHIND: usize = 1000;
+/// Branches parked by a live booking chain the sweep cannot see (owner
+/// adjudication 2026-12-09: the riir-infer issue-1259 chain keeps these
+/// booked). Listing them as landing/retirement candidates is noise, and an
+/// Abandoned verdict here would propose retiring a branch someone is using.
+const STAY_PARKED: &[(&str, &str)] = &[
+    ("riir-infer", "i1254-diag"),
+    ("riir-infer-core", "i1254-p0a-p0b"),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
@@ -285,6 +293,9 @@ pub fn check_workspace(
         };
         let target_dir = state_dir.join(format!("target-{repo_name}"));
         for (branch, idle_hours) in parked_branches(&repo, idle, now)? {
+            if STAY_PARKED.contains(&(&repo_name, &branch)) {
+                continue;
+            }
             let remote = format!("origin/{branch}");
             let branch_sha = git(&repo, &["rev-parse", &remote])?;
             let behind = git(
@@ -519,6 +530,54 @@ mod tests {
             .collect();
         let again = check_workspace(&workspace, &state, DEFAULT_IDLE, false, &cache).unwrap();
         assert_eq!(again, reports);
+    }
+
+    #[test]
+    fn stay_parked_branches_are_hidden_but_only_in_their_own_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-q", "-b", "develop"]);
+        run(&origin, &["config", "user.email", "t@t"]);
+        run(&origin, &["config", "user.name", "t"]);
+        commit(&origin, "base.txt", "base\n", 5);
+        run(&origin, &["checkout", "-q", "-b", "i1254-diag"]);
+        commit(&origin, "diag.txt", "diag\n", 3);
+        run(&origin, &["checkout", "-q", "develop"]);
+
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        for name in ["plain", "riir-infer"] {
+            run(
+                root,
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    workspace.join(name).to_str().unwrap(),
+                ],
+            );
+        }
+
+        let reports = check_workspace(
+            &workspace,
+            &root.join("state"),
+            DEFAULT_IDLE,
+            false,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let listed = |repo: &str| {
+            reports
+                .iter()
+                .any(|report| report.repo == repo && report.branch == "i1254-diag")
+        };
+        assert!(!listed("riir-infer"), "stay-parked is excluded: {reports:#?}");
+        assert!(
+            listed("plain"),
+            "the exclusion is repo-scoped, not branch-scoped: {reports:#?}"
+        );
     }
 
     #[test]
