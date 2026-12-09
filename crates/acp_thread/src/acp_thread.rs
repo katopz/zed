@@ -10660,6 +10660,7 @@ mod tests {
                 !thread.has_running_background_terminals(cx),
                 "a running foreground command is not background work"
             );
+            assert_eq!(thread.background_work_count(cx), 0);
         });
 
         // The command detached: the call completes while its terminal stays open.
@@ -10670,6 +10671,7 @@ mod tests {
             .expect("tool call completes");
         thread.read_with(cx, |thread, cx| {
             assert!(thread.has_running_background_terminals(cx));
+            assert_eq!(thread.background_work_count(cx), 1);
         });
 
         thread
@@ -10686,6 +10688,7 @@ mod tests {
             .expect("terminal exits");
         thread.read_with(cx, |thread, cx| {
             assert!(!thread.has_running_background_terminals(cx));
+            assert_eq!(thread.background_work_count(cx), 0);
         });
     }
 

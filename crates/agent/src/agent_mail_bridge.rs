@@ -99,6 +99,8 @@ pub struct MailSessionSnapshot {
     pub unconfirmed: bool,
     pub turn_failed: bool,
     pub waiting_for_mail: bool,
+    /// [`acp_thread::AcpThread::background_work_count`] at publish time.
+    pub background_work: usize,
 }
 
 /// One agent's view of agent-mail: the inboxes its live sessions claim, and
@@ -1701,6 +1703,7 @@ impl NativeAgent {
                     unconfirmed: status == ThreadStatus::Unconfirmed,
                     turn_failed: acp_thread.turn_failed(),
                     waiting_for_mail: acp_thread.is_waiting_for_mail(),
+                    background_work: acp_thread.background_work_count(cx),
                 },
             );
         }

@@ -8985,10 +8985,17 @@ fn wake_detail(wake: agent::ScheduledWake, now: DateTime<Utc>) -> (SharedString,
 /// waiting flag and an error, because the flag is cleared by any mail claimed
 /// for the thread while later rows are still armed, and a thread whose last
 /// turn errored but has a wake coming is parked on that wake, not broken.
-fn live_thread_status(thread: &acp_thread::AcpThread, wake_armed: bool) -> AgentThreadStatus {
+fn live_thread_status(
+    thread: &acp_thread::AcpThread,
+    wake_armed: bool,
+    cx: &App,
+) -> AgentThreadStatus {
     match thread.status() {
         ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
         ThreadStatus::Generating => AgentThreadStatus::Running,
+        // The turn ended but work it started runs on (issue 116); busy, so it
+        // outranks a wake the thread armed.
+        ThreadStatus::Idle if thread.background_work_count(cx) > 0 => AgentThreadStatus::Running,
         ThreadStatus::Idle if wake_armed => AgentThreadStatus::Waiting,
         ThreadStatus::Idle if thread.turn_failed() => AgentThreadStatus::Error,
         // Idle with agent-mail outstanding (a reply still owed)
@@ -9005,7 +9012,7 @@ fn snapshot_thread_status(
 ) -> AgentThreadStatus {
     if snapshot.unconfirmed {
         AgentThreadStatus::Unconfirmed
-    } else if snapshot.generating {
+    } else if snapshot.generating || snapshot.background_work > 0 {
         AgentThreadStatus::Running
     } else if wake_armed {
         AgentThreadStatus::Waiting
@@ -9058,7 +9065,7 @@ fn all_thread_infos_for_workspace(
             let status = if has_pending_tool_call {
                 AgentThreadStatus::WaitingForConfirmation
             } else {
-                live_thread_status(thread, wake.is_some())
+                live_thread_status(thread, wake.is_some(), cx)
             };
 
             let diff_stats = thread.action_log().read(cx).diff_stats(cx);

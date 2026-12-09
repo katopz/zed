@@ -6945,7 +6945,34 @@ fn idle_snapshot() -> agent::MailSessionSnapshot {
         unconfirmed: false,
         turn_failed: false,
         waiting_for_mail: false,
+        background_work: 0,
     }
+}
+
+/// Issue 116: a turn that ended with work it started still running (a
+/// backgrounded command, a live subagent) is busy, even with a wake armed.
+#[test]
+fn background_work_keeps_an_idle_thread_running() {
+    let busy = agent::MailSessionSnapshot {
+        background_work: 2,
+        ..idle_snapshot()
+    };
+    assert_eq!(
+        snapshot_thread_status(&busy, true),
+        AgentThreadStatus::Running
+    );
+    assert_eq!(
+        snapshot_thread_status(&busy, false),
+        AgentThreadStatus::Running
+    );
+    assert_eq!(
+        snapshot_thread_status(&idle_snapshot(), true),
+        AgentThreadStatus::Waiting
+    );
+    assert_eq!(
+        snapshot_thread_status(&idle_snapshot(), false),
+        AgentThreadStatus::Completed
+    );
 }
 
 /// Issue 092: a thread no panel view owns (kept alive by a mail pin after its
@@ -18361,5 +18388,9 @@ fn a_session_live_in_two_agents_shows_its_running_copy() {
         info("headless", "panel view", AgentThreadStatus::Running),
         info("headless", "stale copy", AgentThreadStatus::Completed),
     ]);
-    assert_eq!(merged[0].status, AgentThreadStatus::Running, "never downgraded");
+    assert_eq!(
+        merged[0].status,
+        AgentThreadStatus::Running,
+        "never downgraded"
+    );
 }

@@ -35,6 +35,32 @@ impl AcpThread {
         None
     }
 
+    /// Work still running after the turn ended (issue 116): commands the agent
+    /// detached into the background (their display terminal stays open until
+    /// the command ends) and announced subagent sessions still generating.
+    /// Both are explicit agent signals, and neither survives a restart: a
+    /// reloaded terminal is not running and a replayed subagent's state is
+    /// unconfirmed until the agent reports it again.
+    pub fn background_work_count(&self, cx: &App) -> usize {
+        let terminals = self
+            .entries
+            .iter()
+            .filter(|entry| match entry {
+                AgentThreadEntry::ToolCall(call) if call.status() == ToolCallStatus::Completed => {
+                    call.terminals()
+                        .any(|terminal| terminal.read(cx).is_display_running())
+                }
+                _ => false,
+            })
+            .count();
+        let subagents = self
+            .subagents
+            .values()
+            .filter(|subagent| subagent.read(cx).status() == crate::ThreadStatus::Generating)
+            .count();
+        terminals + subagents
+    }
+
     /// Estimated character footprint of each sizable entry (tool calls and
     /// assistant messages), in thread order. Tool calls measure their
     /// raw_input/raw_output JSON; assistant messages measure their markdown
