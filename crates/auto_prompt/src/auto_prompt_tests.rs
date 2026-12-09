@@ -4090,3 +4090,57 @@ fn an_armed_wake_parks_only_a_turn_with_nothing_else_open() {
     assert!(note.contains("2026-12-09 09:21:08 UTC"));
     assert!(note.contains("Continue the other open work"));
 }
+
+#[test]
+fn a_handoff_carries_its_write_time_and_escalates_once_aged() {
+    // Issue 113: a summary is a claim about the world at write time.
+    let summary = "**(3) What remains:** merge fix/033 (merge-pending)";
+    let handoff = with_first_prompt_context("continue".to_string(), Some(summary), None, None);
+    assert!(
+        handoff.starts_with(
+            "## 1. Thread Summary\n\n> **Handoff provenance:** summary handed off at "
+        )
+    );
+    assert!(handoff.contains("re-derive its premise from source"));
+    assert!(handoff.contains(summary));
+    assert_eq!(
+        extract_decision_prompt(&handoff).as_deref(),
+        Some("continue")
+    );
+
+    let fresh = escalate_stale_handoff(&handoff, chrono::Utc::now());
+    assert_eq!(fresh, handoff, "a fresh handoff carries only the stamp");
+
+    let later = chrono::Utc::now() + chrono::Duration::days(19);
+    let aged = escalate_stale_handoff(&handoff, later);
+    assert!(aged.contains("> **STALE HANDOFF:** this summary is 19 days old"));
+    assert!(aged.starts_with("## 1. Thread Summary\n\n> **Handoff provenance:**"));
+    assert_eq!(extract_decision_prompt(&aged).as_deref(), Some("continue"));
+    assert_eq!(
+        escalate_stale_handoff(&aged, later),
+        aged,
+        "escalation is idempotent"
+    );
+
+    let plain = "continue the work";
+    assert_eq!(escalate_stale_handoff(plain, later), plain);
+}
+
+#[test]
+fn a_rewrapped_handoff_drops_the_previous_hops_stamp() {
+    let first = with_first_prompt_context("go".to_string(), Some("the original ask"), None, None);
+    assert_eq!(
+        extract_original_user_message(&first).as_deref(),
+        Some("the original ask")
+    );
+    let second = with_first_prompt_context(
+        "go".to_string(),
+        extract_original_user_message(&first).as_deref(),
+        None,
+        None,
+    );
+    assert_eq!(second.matches("Handoff provenance").count(), 1);
+
+    let last_only = with_first_prompt_context("go".to_string(), None, None, Some("last words"));
+    assert!(last_only.starts_with("## 1. Last Assistant Message\n\n> **Handoff provenance:**"));
+}

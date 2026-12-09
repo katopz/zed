@@ -598,12 +598,16 @@ pub(crate) fn dispatch_action(
 /// burned in the stream-cap queue; only the queue itself passes a non-zero
 /// value. Returns `true` when the dispatch was deferred back into the queue.
 pub(crate) fn dispatch_action_with_attempts(
-    action: auto_prompt::AutoPromptAction,
+    mut action: auto_prompt::AutoPromptAction,
     conversation_view: &crate::ConversationView,
     window: &mut Window,
     cx: &mut gpui::Context<crate::ConversationView>,
     stream_cap_attempts: u32,
 ) -> bool {
+    // A delayed, queued or persisted continuation can reach this point hours
+    // after its summary was written (issue 113).
+    action.next_prompt =
+        auto_prompt::escalate_stale_handoff(&action.next_prompt, chrono::Utc::now());
     let active_agent_id = conversation_view
         .active_thread()
         .map(|tv| tv.read(cx).thread.read(cx).connection().agent_id());

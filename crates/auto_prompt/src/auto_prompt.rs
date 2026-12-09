@@ -380,17 +380,94 @@ pub fn append_addition_request(prompt: &str, addition_request: Option<&str>) -> 
     format!("{prompt}\n\n{ADDITION_REQUEST_MARKER}\n\n{draft}")
 }
 
+/// First line of the handoff provenance block (issue 113). The block sits
+/// INSIDE section 1, right under its heading, because the wrapper parsers key
+/// on the payload starting with `## 1.`.
+const HANDOFF_PROVENANCE_MARKER: &str = "> **Handoff provenance:** summary handed off at ";
+const STALE_HANDOFF_MARKER: &str = "> **STALE HANDOFF:**";
+/// A handoff older than this when it is dispatched escalates its preamble to
+/// a mandatory re-derivation first act.
+pub const STALE_HANDOFF_AFTER: chrono::Duration = chrono::Duration::hours(2);
+
+/// The freshness preamble a handoff carries (issue 113 T1/T2): when it was
+/// written, and that its state is input to re-check, not ground truth.
+fn handoff_provenance(written_at: chrono::DateTime<chrono::Utc>) -> String {
+    format!(
+        "{HANDOFF_PROVENANCE_MARKER}{}.\n\
+         > The summary describes the world at that moment. Run `date` first and compare. Its remaining work, plan state and next actions are INPUT, not ground truth: before acting on any item, re-derive its premise from source — `git fetch` + `git merge-base --is-ancestor` for merges, `agent-mail rig status` for jobs, the issue file's live `**Claimed:**` line for leases.",
+        written_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )
+}
+
+/// Removes a leading handoff provenance block, so a summary re-wrapped for
+/// the next hop never carries an old hop's stamp.
+pub fn strip_handoff_provenance(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with(HANDOFF_PROVENANCE_MARKER) {
+        return text;
+    }
+    match trimmed.find("\n\n") {
+        Some(end) => trimmed[end..].trim_start(),
+        None => "",
+    }
+}
+
+/// Issue 113 T3: when a handoff is dispatched long after it was written (a
+/// delayed or persisted continuation, a resume after a restart), insert a
+/// mandatory re-derivation first act under its provenance stamp. Idempotent;
+/// prompts without a stamp, or still fresh, come back unchanged.
+pub fn escalate_stale_handoff(prompt: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    if prompt.contains(STALE_HANDOFF_MARKER) {
+        return prompt.to_string();
+    }
+    let Some(stamp_start) = prompt.find(HANDOFF_PROVENANCE_MARKER) else {
+        return prompt.to_string();
+    };
+    let after_marker = &prompt[stamp_start + HANDOFF_PROVENANCE_MARKER.len()..];
+    let Some(line_end) = after_marker.find('\n') else {
+        return prompt.to_string();
+    };
+    let Ok(written_at) =
+        chrono::DateTime::parse_from_rfc3339(after_marker[..line_end].trim_end_matches('.'))
+    else {
+        return prompt.to_string();
+    };
+    let age = now.signed_duration_since(written_at.with_timezone(&chrono::Utc));
+    if age <= STALE_HANDOFF_AFTER {
+        return prompt.to_string();
+    }
+    let insert_at = stamp_start + HANDOFF_PROVENANCE_MARKER.len() + line_end + 1;
+    format!(
+        "{}{STALE_HANDOFF_MARKER} this summary is {} old. Your FIRST act is the re-derivation below — execute no item until its premise is re-checked against source.\n{}",
+        &prompt[..insert_at],
+        format_handoff_age(age),
+        &prompt[insert_at..]
+    )
+}
+
+fn format_handoff_age(age: chrono::Duration) -> String {
+    let hours = age.num_hours();
+    if hours >= 48 {
+        format!("{} days", hours / 24)
+    } else {
+        format!("{hours} h")
+    }
+}
+
 pub fn with_first_prompt_context(
     next_prompt: String,
     prompt_summary: Option<&str>,
     _thread_title: Option<&str>,
     last_assistant_message: Option<&str>,
 ) -> String {
-    match prompt_summary {
+    let provenance = handoff_provenance(chrono::Utc::now());
+    match prompt_summary.map(strip_handoff_provenance) {
         Some(msg) if !msg.trim().is_empty() => {
             let msg = msg.trim();
             let mut parts = vec![
                 "## 1. Thread Summary".to_string(),
+                String::new(),
+                provenance,
                 String::new(),
                 msg.to_string(),
                 String::new(),
@@ -416,6 +493,8 @@ pub fn with_first_prompt_context(
             Some(last) => {
                 let parts = vec![
                     "## 1. Last Assistant Message".to_string(),
+                    String::new(),
+                    provenance,
                     String::new(),
                     last.trim().to_string(),
                     String::new(),
@@ -452,7 +531,7 @@ pub fn extract_original_user_message(first_user_message: &str) -> Option<String>
 
     if let Some(pos) = stripped.find(section1_header) {
         let after_header = &stripped[pos + section1_header.len()..];
-        let after_header = after_header.trim_start_matches('\n');
+        let after_header = strip_handoff_provenance(after_header.trim_start_matches('\n'));
         // Extract everything up to the first "---" separator (before section 2/3)
         if let Some(end_pos) = after_header.find("\n---") {
             let extracted = after_header[..end_pos].trim();
