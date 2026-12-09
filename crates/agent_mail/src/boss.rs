@@ -58,6 +58,11 @@ pub const END_TERMINAL: &str = "stop-keyword-terminal";
 pub const END_FINAL: &str = "stop-keyword";
 /// The keyword stop honored after its corrective round — legitimate.
 pub const END_REPEATED: &str = "stop-keyword-repeated";
+/// An armed wake parked the turn and its Summary was terminal — the thread
+/// is waiting on its wake with nothing else open.
+pub const END_WAKE_TERMINAL: &str = "wake-armed-terminal";
+/// An armed wake parked a turn that ended without a Summary.
+pub const END_WAKE_UNSUMMARIZED: &str = "wake-armed-no-summary";
 
 /// How a managed chain stopped, recorded by auto_prompt for false-stop
 /// forensics.

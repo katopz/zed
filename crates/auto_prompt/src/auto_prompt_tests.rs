@@ -4059,3 +4059,34 @@ fn an_overflowed_thread_whose_request_keeps_failing_hands_off_on_its_last_retry(
     assert!(!overflow_backoff_exhausted(&data));
     chain::reset_llm_failures(session);
 }
+
+#[test]
+fn an_armed_wake_parks_only_a_turn_with_nothing_else_open() {
+    // Issue 115: the wake covers one blocked item; the Summary's other open
+    // work must still get its continuation.
+    let waiting = "\
+## Summary\n\n\
+**(1) Original task:** Re-gate i187.\n\n\
+**(2) Accomplished:**\n\
+- Armed a wake for the sibling branch landing.\n\n\
+**(3) What remains:**\n\
+- i187 re-gate: waiting on the sibling branch to land (wake armed for 09:21Z).\n\n\
+**(4) Active plan state:** none.";
+    assert!(wake_parks_turn(Some(waiting)));
+
+    let open_work = "\
+## Summary\n\n\
+**(1) Original task:** Re-gate i187.\n\n\
+**(3) What remains:**\n\
+- i187 re-gate: waiting on the sibling branch to land (wake armed for 09:21Z).\n\
+- [ ] riir-game-sdk issue 063 T2 — implement the parser now";
+    assert!(!wake_parks_turn(Some(open_work)));
+
+    assert!(wake_parks_turn(Some("Armed the wake; back at 09:21Z.")));
+    assert!(wake_parks_turn(Some("   ")));
+    assert!(wake_parks_turn(None));
+
+    let note = wake_covers_own_item_note("2026-12-09 09:21:08 UTC");
+    assert!(note.contains("2026-12-09 09:21:08 UTC"));
+    assert!(note.contains("Continue the other open work"));
+}

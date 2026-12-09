@@ -1156,6 +1156,42 @@ fn is_cancelled(
 /// on its own meanwhile — Claude Code resumes when a background task exits or
 /// a hook wakes it. Dispatching the stale decision then lands mid-turn, e.g.
 /// "Stop what you are doing and summarize" right after a test run.
+/// What the wake gate read when an automatic turn ended (issue 115).
+struct WakeGate {
+    session_id: String,
+    inbox: String,
+    cwd: Option<String>,
+    last_assistant_message: Option<String>,
+    /// Whether an armed wake should hold this turn (`wake_parks_turn`).
+    parks: bool,
+    /// A wake armed from this Zed, still in the future.
+    registry_wake: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl WakeGate {
+    fn note_parked_stop(&self, cx: &App) {
+        let session_id = self.session_id.clone();
+        let cwd = self.cwd.clone();
+        let last_assistant_message = self.last_assistant_message.clone();
+        cx.background_spawn(async move {
+            auto_prompt::note_wake_parked_stop(
+                &session_id,
+                cwd.as_deref(),
+                last_assistant_message.as_deref(),
+            );
+        })
+        .detach();
+    }
+}
+
+fn append_wake_note(action: &mut auto_prompt::AutoPromptAction, due: &str) {
+    action.next_prompt = format!(
+        "{}\n\n{}",
+        action.next_prompt.trim_end(),
+        auto_prompt::wake_covers_own_item_note(due)
+    );
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct StoppedTurn {
     activity_generation: u64,
@@ -1369,33 +1405,56 @@ fn run_auto_prompt(
     // check (wakes armed from this Zed are recorded at send time) runs here,
     // before `Processing` paints; the spool check for CLI-armed wakes and
     // Claude sessions' hook-registered inboxes runs first thing in the task.
+    //
+    // A wake covers the item it was armed for, not the whole queue (issue
+    // 115): it parks the turn only when the Summary has nothing else open
+    // (`wake_parks_turn`); otherwise the decision runs and the continuation
+    // says the wake resumes its own item.
+    let mut armed_wake_due = None;
     let wake_gate = (!is_manual && matches!(stop_reason, acp::StopReason::EndTurn)).then(|| {
         let session_id = thread.read(cx).session_id().clone();
+        let last_assistant_message = thread.read(cx).last_assistant_message_text(cx);
+        let cwd = thread.read(cx).work_dirs().and_then(|dirs| {
+            dirs.paths()
+                .first()
+                .map(|dir| dir.to_string_lossy().into_owned())
+        });
         let inboxes = cx.try_global::<agent::MailInboxes>();
         let now = chrono::Utc::now();
-        if let Some(wake) = inboxes
+        let registry_wake = inboxes
             .and_then(|inboxes| inboxes.scheduled_wake(&session_id))
             .filter(|wake| wake.due > now && !wake.is_overdue(now))
-        {
-            return Err(wake.due);
-        }
+            .map(|wake| wake.due);
         let inbox = inboxes
             .and_then(|inboxes| inboxes.live_inbox(&session_id))
             .map(str::to_string)
             .unwrap_or_else(|| agent::native_thread_mail_name(&session_id));
-        Ok((session_id.to_string(), inbox))
+        WakeGate {
+            session_id: session_id.to_string(),
+            inbox,
+            cwd,
+            parks: auto_prompt::wake_parks_turn(last_assistant_message.as_deref()),
+            last_assistant_message,
+            registry_wake,
+        }
     });
-    let wake_gate = match wake_gate {
-        Some(Err(due)) => {
+    if let Some(gate) = &wake_gate
+        && let Some(due) = gate.registry_wake
+    {
+        if gate.parks {
             log::info!(
                 "[auto_prompt] wake armed for {due} — thread is waiting, not stalled; no continuation (session={})",
-                thread.read(cx).session_id()
+                gate.session_id
             );
+            gate.note_parked_stop(cx);
             return None;
         }
-        Some(Ok(names)) => Some(names),
-        None => None,
-    };
+        log::info!(
+            "[auto_prompt] wake armed for {due} covers its own item — the Summary lists other open work; deciding (session={})",
+            gate.session_id
+        );
+        armed_wake_due = Some(due.to_string());
+    }
 
     if matches!(stop_reason, acp::StopReason::MaxTokens) {
         log::warn!(
@@ -1454,7 +1513,9 @@ fn run_auto_prompt(
             return;
         }
 
-        if let Some((session_id, inbox)) = wake_gate {
+        if let Some(gate) = wake_gate.filter(|gate| gate.registry_wake.is_none()) {
+            let session_id = gate.session_id.clone();
+            let inbox = gate.inbox.clone();
             let due = cx
                 .background_spawn(async move {
                     let mailroom = agent_mail::Mailroom::from_env().ok()?;
@@ -1467,15 +1528,22 @@ fn run_auto_prompt(
                 })
                 .await;
             if let Some(due) = due {
+                if gate.parks {
+                    log::info!(
+                        "[auto_prompt] mail scheduled for {due} — thread is waiting, not stalled; no continuation"
+                    );
+                    cx.update(|_window, cx| gate.note_parked_stop(cx)).log_err();
+                    _view
+                        .update_in(cx, |cv, _window, cx| {
+                            reset_auto_prompt_state(cv, cx);
+                        })
+                        .log_err();
+                    return;
+                }
                 log::info!(
-                    "[auto_prompt] mail scheduled for {due} — thread is waiting, not stalled; no continuation"
+                    "[auto_prompt] mail scheduled for {due} covers its own item — the Summary lists other open work; deciding"
                 );
-                _view
-                    .update_in(cx, |cv, _window, cx| {
-                        reset_auto_prompt_state(cv, cx);
-                    })
-                    .log_err();
-                return;
+                armed_wake_due = Some(due.to_string());
             }
         }
 
@@ -1517,6 +1585,9 @@ fn run_auto_prompt(
 
             auto_prompt::AutoPromptDecision::DispatchNow(mut action) => {
                 action.profile_id = profile_id.take();
+                if let Some(due) = &armed_wake_due {
+                    append_wake_note(&mut action, due);
+                }
                 action.focus_new_thread |= is_manual;
                 log::info!(
                     "[auto_prompt] DispatchNow - dispatching action with prompt: {}",
@@ -1539,6 +1610,9 @@ fn run_auto_prompt(
         } => {
             action.profile_id = profile_id.take();
             action.focus_new_thread |= is_manual;
+            if let Some(due) = &armed_wake_due {
+                append_wake_note(&mut action, due);
+            }
             log::info!(
                 "[auto_prompt] DispatchAfterDelay - scheduling action in {}ms (reason: {:?}) with prompt: {}",
                 delay_ms,

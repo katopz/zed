@@ -1297,17 +1297,65 @@ pub fn summary_declares_terminal(last_assistant_message: Option<&str>) -> bool {
     )
 }
 
+/// Whether a wake the thread armed should hold its stopped turn instead of
+/// letting the continuation decide. A wake covers the item it was armed for,
+/// not the rest of the queue (issue 115): only a turn with no voluntary
+/// Summary, or one whose Summary declares everything left armed / deferred /
+/// owner-gated, is waiting on it. A Summary that still lists open, unblocked
+/// work falls through to the ordinary decision.
+pub fn wake_parks_turn(last_assistant_message: Option<&str>) -> bool {
+    let Some(text) = last_assistant_message
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return true;
+    };
+    !looks_like_voluntary_summary(text) || summary_declares_terminal(Some(text))
+}
+
+/// The line a continuation carries when the thread armed a wake but its
+/// Summary still lists other open work.
+pub fn wake_covers_own_item_note(due: impl std::fmt::Display) -> String {
+    format!(
+        "A wake is armed for {due}; it resumes its own item when it fires. Continue the other open work from your Summary now instead of waiting on it."
+    )
+}
+
+/// Telemetry for a turn an armed wake parked (issue 115 T4): tags the stop
+/// with whether the Summary was terminal, so the fleet boss can tell a
+/// waiting thread from one parked over open work.
+pub fn note_wake_parked_stop(
+    session_id: &str,
+    cwd: Option<&str>,
+    last_assistant_message: Option<&str>,
+) {
+    if running_in_test_binary() {
+        return;
+    }
+    let had_summary = last_assistant_message.is_some_and(|message| message.contains("## Summary"));
+    let ended_by = if summary_declares_terminal(last_assistant_message) {
+        agent_mail::boss::END_WAKE_TERMINAL
+    } else {
+        agent_mail::boss::END_WAKE_UNSUMMARIZED
+    };
+    agent_mail::boss::note_stop(session_id, cwd, ended_by, had_summary);
+}
+
+// Test binaries of this crate AND of any crate linking it run from the deps
+// dir; the shipped app never does. cfg!(test) only covers the crate under
+// test, so markers would otherwise leak into the real `~/.agent-mail` from
+// dependency tests (the `.issues/059` class).
+fn running_in_test_binary() -> bool {
+    std::env::current_exe().ok().is_some_and(|path| {
+        path.components()
+            .any(|component| component.as_os_str() == "deps")
+    })
+}
+
 /// Telemetry for the fleet boss (plan 056): how a managed chain stopped, so
 /// terminal-over-open-queue false stops can be detected and re-fired.
 fn note_chain_stop(data: &LlmCallData, ended_by: &str) {
-    // Test binaries of this crate AND of any crate linking it run from the
-    // deps dir; the shipped app never does. cfg!(test) only covers the crate
-    // under test, so markers would otherwise leak into the real
-    // `~/.agent-mail` from dependency tests (the `.issues/059` class).
-    if std::env::current_exe().ok().is_some_and(|path| {
-        path.components()
-            .any(|component| component.as_os_str() == "deps")
-    }) {
+    if running_in_test_binary() {
         return;
     }
     let session_id = data.session_id.to_string();
