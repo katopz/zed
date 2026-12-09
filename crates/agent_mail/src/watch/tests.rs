@@ -1574,3 +1574,28 @@ fn pinned_jobs_fire_once_per_pair_and_movable_ones_each() {
         "both pinned jobs sit behind an 8h estimate; only the earliest says it"
     );
 }
+
+#[test]
+fn a_tick_lock_whose_holder_died_is_reclaimed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tick.lock");
+    std::fs::write(&path, "4242").unwrap();
+    let held = TickLock::acquire_with(&path, |_| true).err().unwrap();
+    assert_eq!(held.pid, Some(4242));
+    assert!(held.to_string().starts_with("lock held by pid 4242"));
+
+    let lock = TickLock::acquire_with(&path, |pid| pid != 4242).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        std::process::id().to_string()
+    );
+    drop(lock);
+    assert!(!path.exists());
+
+    // A pid-less lock (an older build's) still waits out the mtime bound.
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(
+        TickLock::acquire_with(&path, |_| false).err().unwrap().pid,
+        None
+    );
+}

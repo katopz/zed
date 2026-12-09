@@ -80,21 +80,8 @@ pub struct BranchReport {
     pub verdict: Verdict,
 }
 
-#[allow(clippy::disallowed_methods)]
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = crate::command("git")
-        .args(args)
-        .current_dir(repo)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("git {args:?} in {}", repo.display()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    crate::bounded::git(repo, args, crate::bounded::GIT_STEP_DEADLINE)
 }
 
 /// Parked branches of one clone: on origin, not merged into
@@ -573,7 +560,10 @@ mod tests {
                 .iter()
                 .any(|report| report.repo == repo && report.branch == "i1254-diag")
         };
-        assert!(!listed("riir-infer"), "stay-parked is excluded: {reports:#?}");
+        assert!(
+            !listed("riir-infer"),
+            "stay-parked is excluded: {reports:#?}"
+        );
         assert!(
             listed("plain"),
             "the exclusion is repo-scoped, not branch-scoped: {reports:#?}"

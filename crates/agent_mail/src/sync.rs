@@ -75,21 +75,8 @@ pub struct Outcome {
     pub detail: String,
 }
 
-#[allow(clippy::disallowed_methods)]
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = crate::command("git")
-        .args(args)
-        .current_dir(repo)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("git {args:?} in {}", repo.display()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    crate::bounded::git(repo, args, crate::bounded::GIT_STEP_DEADLINE)
 }
 
 fn count(repo: &Path, args: &[&str]) -> usize {

@@ -701,6 +701,23 @@ fn reaper_name(name: &str) -> bool {
     matches!(name, "launchd" | "init" | "systemd")
 }
 
+/// `git` processes outside the job trees at or above this count are a pile,
+/// not work: a healthy rig runs a handful at most (issue 111 — ~100 orphaned
+/// fetches sat on the 4090 for a week, found only by a failed `git gc`).
+const GIT_PILE_AT: usize = 24;
+
+/// The not-quiet reason for a pile of `git` processes outside the job trees.
+/// Idle orphans burn no CPU, so the contender arms never see them; their
+/// count is the signal.
+fn git_pile(rows: &[ProcessRow], excluded: &std::collections::HashSet<u32>) -> Option<String> {
+    let count = rows
+        .iter()
+        .filter(|row| !excluded.contains(&row.pid))
+        .filter(|row| matches!(row.name.to_ascii_lowercase().as_str(), "git" | "git.exe"))
+        .count();
+    (count >= GIT_PILE_AT).then(|| format!("{count} git processes (likely orphaned)"))
+}
+
 /// `root` and every process descending from it.
 pub fn descendants(rows: &[ProcessRow], roots: &[u32]) -> std::collections::HashSet<u32> {
     let mut tree: std::collections::HashSet<u32> = roots.iter().copied().collect();
@@ -768,6 +785,7 @@ pub fn contention(exclude_trees: &[u32], payload_markers: &[String]) -> Contenti
     if !contenders.is_empty() {
         not_quiet_because.push(format!("{} contender(s)", contenders.len()));
     }
+    not_quiet_because.extend(git_pile(&processes.rows, &excluded));
     if power
         .as_deref()
         .is_some_and(|power| power.starts_with("battery"))
@@ -1817,6 +1835,35 @@ fn boss_line(boss: &crate::watch::BossBeat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pile_of_git_processes_outside_the_job_trees_is_not_quiet() {
+        let row = |pid: u32, name: &str| ProcessRow {
+            pid,
+            parent: Some(1),
+            group: None,
+            name: name.into(),
+            cpu_pct: 0.0,
+            rss_bytes: 0,
+            cputime_min: 0.0,
+            command: String::new(),
+        };
+        let mut rows: Vec<ProcessRow> = (100..100 + GIT_PILE_AT as u32)
+            .map(|pid| row(pid, "git"))
+            .collect();
+        rows.push(row(1, "launchd"));
+        let none = std::collections::HashSet::new();
+        assert_eq!(
+            git_pile(&rows, &none).as_deref(),
+            Some("24 git processes (likely orphaned)")
+        );
+        let a_job_owns_one: std::collections::HashSet<u32> = [100].into_iter().collect();
+        assert_eq!(
+            git_pile(&rows, &a_job_owns_one),
+            None,
+            "job-owned git is work"
+        );
+    }
 
     fn row(name: &str, cpu_pct: f64, rss_gb: f64, cputime_min: f64) -> ProcessRow {
         ProcessRow {

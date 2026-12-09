@@ -7,6 +7,7 @@
 //! scan, done by Claude Code hooks or by `agent-mail recv`.
 
 pub mod boss;
+mod bounded;
 pub mod branch_upkeep;
 mod handoff;
 pub mod jobs;

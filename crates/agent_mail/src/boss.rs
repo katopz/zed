@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Boss incidents must persist this many watchdog ticks (10 min each, ~1 h)
@@ -221,9 +221,21 @@ pub struct OpenWork {
 /// The watchdog tick is ~10 min, so a per-repo throttle at the same cadence
 /// costs nothing on the boss lane and caps any hotter caller.
 const ORIGIN_REFRESH_EVERY: Duration = Duration::from_secs(600);
-/// One repo's fetch may stall this long before the scan proceeds without
-/// it (the scanner then reads whatever the last fetch left — never blind).
-const ORIGIN_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// One repo's fetch may stall this long before it is KILLED and the scan
+/// proceeds without it (the scanner then reads whatever the last fetch left
+/// — never blind). Issue 111: the old 10 s bound only abandoned the waiter,
+/// so the fetch ran on; a killed fetch never completes, hence the wider
+/// bound for slow links.
+const ORIGIN_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// One `git show origin/develop:<file>` may take this long. Issue 111: a
+/// 1,647-pack clone answered each read in ~18 s and a tick of dozens of reads
+/// crawled for 17+ minutes; a read past this marks the repo slow and the rest
+/// of its reads fall back to the working tree until [`ORIGIN_REFRESH_EVERY`].
+const ORIGIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Repos whose origin reads timed out, and when (see [`ORIGIN_READ_TIMEOUT`]).
+static ORIGIN_SLOW_SINCE: OnceLock<std::sync::Mutex<BTreeMap<std::path::PathBuf, Instant>>> =
+    OnceLock::new();
 
 /// Per-repo last-refresh stamps for [`refresh_origins`] (process-lifetime;
 /// the scanner is the only writer and a lost stamp only costs a re-fetch).
@@ -263,33 +275,21 @@ fn refresh_origins(repos: &[PathBuf]) {
     if due.is_empty() {
         return;
     }
-    let receivers: Vec<mpsc::Receiver<()>> = due
-        .iter()
-        .map(|path| {
-            let path = path.clone();
-            let (sender, receiver) = mpsc::channel();
-            std::thread::spawn(move || {
-                // agent-mail is a runtime-free std binary; the smol-preferring
-                // lint targets async gpui code.
-                #[allow(clippy::disallowed_methods)]
-                let done = crate::command("git")
-                    .arg("-C")
-                    .arg(&path)
-                    .args(["fetch", "--quiet", "origin", "develop"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success());
-                let _ = sender.send(());
-                let _ = done;
+    // Each fetch is killed (with its helpers) at the deadline: an abandoned
+    // fetch outlives the tick and piles up (issue 111).
+    std::thread::scope(|scope| {
+        for path in &due {
+            scope.spawn(move || {
+                if let Err(error) = crate::bounded::git(
+                    path,
+                    &["fetch", "--quiet", "origin", "develop"],
+                    ORIGIN_FETCH_TIMEOUT,
+                ) {
+                    eprintln!("[boss] origin refresh: {error:#}");
+                }
             });
-            receiver
-        })
-        .collect();
-    for receiver in receivers {
-        let _ = receiver.recv_timeout(ORIGIN_FETCH_TIMEOUT);
-    }
+        }
+    });
     stamps
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -313,18 +313,38 @@ fn origin_or_local_text(repo_path: &Path, relative: &str, local: &Path) -> Optio
     if cfg!(test) || !repo_path.join(".git").exists() {
         return fs::read_to_string(local).ok();
     }
-    let output = crate::command("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(["show", &format!("origin/develop:{relative}")])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        fs::read_to_string(local).ok()
+    let slow = ORIGIN_SLOW_SINCE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let is_slow = slow
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(repo_path)
+        .is_some_and(|since| since.elapsed() < ORIGIN_REFRESH_EVERY);
+    if is_slow {
+        return fs::read_to_string(local).ok();
+    }
+    let output = crate::bounded::output(
+        crate::command("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["show", &format!("origin/develop:{relative}")]),
+        ORIGIN_READ_TIMEOUT,
+    );
+    match output {
+        Ok(output) if output.status.success() => {
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(_) => fs::read_to_string(local).ok(),
+        Err(error) => {
+            eprintln!(
+                "[boss] origin read in {} gave up ({error}); its reads use the working tree for {} min",
+                repo_path.display(),
+                ORIGIN_REFRESH_EVERY.as_secs() / 60
+            );
+            slow.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(repo_path.to_path_buf(), Instant::now());
+            fs::read_to_string(local).ok()
+        }
     }
 }
 

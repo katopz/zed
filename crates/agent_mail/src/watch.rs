@@ -814,8 +814,13 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         return Ok(TickReport::default());
     }
     let _lock = match TickLock::acquire(&dir.join("tick.lock")) {
-        Some(lock) => lock,
-        None => return Ok(TickReport::default()),
+        Ok(lock) => lock,
+        Err(held) => {
+            // Said out loud (issue 111): a silent skip reads as "nothing to
+            // do" to whoever probes the lane by hand.
+            eprintln!("[watch] tick skipped: {held}");
+            return Ok(TickReport::default());
+        }
     };
     let events: Vec<HandoffEvent> = mailroom
         .claim(&watch_names)?
@@ -1408,22 +1413,74 @@ fn preview_round(
     as_action(verdict(cooldown_ms), in_min)
 }
 
-impl TickLock {
-    fn acquire(path: &Path) -> Option<Self> {
-        let stale = fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > TICK_LOCK_STALE);
-        if stale {
-            fs::remove_file(path).ok();
+/// Why [`TickLock::acquire`] refused: a live holder, by pid when it wrote one.
+#[derive(Debug, PartialEq, Eq)]
+struct TickLockHeld {
+    pid: Option<u32>,
+    age: Duration,
+}
+
+impl fmt::Display for TickLockHeld {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.pid {
+            Some(pid) => write!(
+                formatter,
+                "lock held by pid {pid}, age {}s",
+                self.age.as_secs()
+            ),
+            None => write!(
+                formatter,
+                "lock held (no pid recorded), age {}s",
+                self.age.as_secs()
+            ),
         }
-        fs::OpenOptions::new()
+    }
+}
+
+impl TickLock {
+    /// Takes the tick lock, recording this process's pid in it. A lock is
+    /// reclaimed when older than [`TICK_LOCK_STALE`] OR when its recorded
+    /// holder is dead (issue 111: a hard-killed tick never runs `Drop`, and
+    /// its corpse used to bounce every tick for 10 minutes).
+    fn acquire(path: &Path) -> std::result::Result<Self, TickLockHeld> {
+        Self::acquire_with(path, crate::process_alive)
+    }
+
+    fn acquire_with(
+        path: &Path,
+        alive: impl Fn(u32) -> bool,
+    ) -> std::result::Result<Self, TickLockHeld> {
+        let read_holder = || {
+            let age = fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())?;
+            let pid = fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            Some(TickLockHeld { pid, age })
+        };
+        if let Some(holder) = read_holder() {
+            let dead = holder.pid.is_some_and(|pid| !alive(pid));
+            if holder.age > TICK_LOCK_STALE || dead {
+                fs::remove_file(path).ok();
+            }
+        }
+        match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .ok()
-            .map(|_| Self(path.to_path_buf()))
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                write!(file, "{}", std::process::id()).ok();
+                Ok(Self(path.to_path_buf()))
+            }
+            Err(_) => Err(read_holder().unwrap_or(TickLockHeld {
+                pid: None,
+                age: Duration::ZERO,
+            })),
+        }
     }
 }
 
