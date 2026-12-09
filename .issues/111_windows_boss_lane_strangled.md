@@ -1,6 +1,7 @@
 # Issue 111 — Windows boss lane strangled: orphaned refresh_origins fetches accumulate, tick.lock corpse loop, watch task never completes
 **Status:** PARTIAL — T1/T2/T3 + T5 probe guard landed 60b374761f (zed-17@amo, 2026-12-09); T5 janitor resolved by time (the session-0 pile is gone; git.exe census 0 at 03:05Z) and T4 in progress: gitsync gc pass + S4U fetch experiment running (zed-c5bf681b@amo).
-**Claimed:** zed-c5bf681b@amo, 1796786328, expires 2026-12-11T03:30:00Z Duplicate-numbered sibling `111_watch_tick_git_children_unbounded.md` folded in and closed (same fix).
+**Status tail:** Duplicate-numbered sibling `111_watch_tick_git_children_unbounded.md` folded in and closed (same fix).
+**Claimed:** zed-c5bf681b@amo, 1796786328, expires 2026-12-11T03:30:00Z
 
 ## Measured basis (4090 `SHIKUWA`, 2026-12-09 00:34–01:35Z probes)
 
