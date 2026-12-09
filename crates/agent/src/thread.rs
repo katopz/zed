@@ -2922,7 +2922,13 @@ impl Thread {
                     return;
                 }
 
-                _ = this.update(cx, |this, cx| this.flush_pending_message(cx));
+                this.update(cx, |this, cx| {
+                    // A boundary request that arrived after the last boundary
+                    // targeted this turn, not the next one (i117).
+                    this.end_turn_at_next_boundary = false;
+                    this.flush_pending_message(cx);
+                })
+                .log_err();
 
                 match turn_result {
                     Ok(()) => {
@@ -3419,8 +3425,11 @@ impl Thread {
             } else if end_turn {
                 return Ok(());
             } else {
-                let end_at_boundary =
-                    this.update(cx, |this, _| this.end_turn_at_next_boundary())?;
+                // Consumed when honored: a flag left set made every later turn
+                // stop bare after its first tool result (i117).
+                let end_at_boundary = this.update(cx, |this, _| {
+                    std::mem::take(&mut this.end_turn_at_next_boundary)
+                })?;
                 if end_at_boundary {
                     log::debug!("Steering message queued, ending turn at message boundary");
                     return Ok(());

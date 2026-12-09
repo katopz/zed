@@ -9792,19 +9792,91 @@ async fn test_queued_message_ends_turn_at_boundary(cx: &mut TestAppContext) {
         "Turn should have ended after tool completion due to queued message"
     );
 
-    // Verify the boundary flag is still set
+    // i117: the flag is consumed when honored. A sticky flag ended every later
+    // turn bare right after its first tool result.
     thread.update(cx, |thread, _cx| {
         assert!(
-            thread.end_turn_at_next_boundary(),
-            "Should still have the end-turn-at-boundary flag set"
+            !thread.end_turn_at_next_boundary(),
+            "The boundary flag must be consumed by the turn that honored it"
         );
-    });
-
-    // Thread should be idle now
-    thread.update(cx, |thread, _cx| {
         assert!(
             thread.is_turn_complete(),
             "Thread should not be running after turn ends"
+        );
+    });
+
+    // The next turn must run past its tool boundary to a real closing message.
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(ClientUserMessageId::new(), ["Use the echo tool again"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+            id: "tool_2".into(),
+            name: "echo".into(),
+            raw_input: r#"{"text": "again"}"#.into(),
+            input: language_model::LanguageModelToolUseInput::Json(json!({"text": "again"})),
+            is_input_complete: true,
+            thought_signature: None,
+        }),
+    );
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::Stop(StopReason::ToolUse),
+    );
+    fake.end_last(&model);
+    cx.run_until_parked();
+    assert_eq!(
+        fake.pending_completions().len(),
+        1,
+        "The follow-up turn must continue past its tool boundary"
+    );
+    fake.send_last_text(&model, "## Summary");
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+    );
+    fake.end_last(&model);
+    let stop_reasons = stop_events(collect_events_until_stop(&mut events, cx).await);
+    assert_eq!(stop_reasons, vec![acp_v2::StopReason::EndTurn]);
+}
+
+#[gpui::test]
+async fn test_boundary_flag_set_after_last_boundary_does_not_leak_into_next_turn(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    always_allow_tools(cx);
+
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    let mut events = thread
+        .update(cx, |thread, cx| thread.send(ClientUserMessageId::new(), ["Hi"], cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    // Mail lands on the busy thread during its final, tool-free response.
+    thread.update(cx, |thread, _cx| thread.set_end_turn_at_next_boundary(true));
+    fake.send_last_text(&model, "Done");
+    fake.send_last_event(
+        &model,
+        LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+    );
+    fake.end_last(&model);
+    collect_events_until_stop(&mut events, cx).await;
+
+    thread.update(cx, |thread, _cx| {
+        assert!(
+            !thread.end_turn_at_next_boundary(),
+            "A turn that ended naturally must clear a pending boundary request"
         );
     });
 }
