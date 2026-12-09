@@ -30,14 +30,18 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// build to learn what its age already says.
 const ABANDONED_IDLE_HOURS: u64 = 30 * 24;
 const ABANDONED_BEHIND: usize = 1000;
-/// Branches parked by a live booking chain the sweep cannot see (owner
-/// adjudication 2026-12-09: the riir-infer issue-1259 chain keeps these
-/// booked). Listing them as landing/retirement candidates is noise, and an
-/// Abandoned verdict here would propose retiring a branch someone is using.
-const STAY_PARKED: &[(&str, &str)] = &[
-    ("riir-infer", "i1254-diag"),
-    ("riir-infer-core", "i1254-p0a-p0b"),
-];
+/// Branches parked by a live booking chain the sweep cannot see: the
+/// riir-infer issue-1259 chain keeps the i1254 branch pair booked in
+/// WHICHEVER clone holds it (owner adjudication 2026-12-09; the branches
+/// migrate between riir-infer and riir-infer-core). Listing them as
+/// landing/retirement candidates is noise, and an Abandoned verdict here
+/// would propose retiring a branch someone is using.
+const STAY_PARKED_REPOS: &[&str] = &["riir-infer", "riir-infer-core"];
+const STAY_PARKED_BRANCHES: &[&str] = &["i1254-diag", "i1254-p0a-p0b"];
+
+fn is_stay_parked(repo: &str, branch: &str) -> bool {
+    STAY_PARKED_REPOS.contains(&repo) && STAY_PARKED_BRANCHES.contains(&branch)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
@@ -280,7 +284,7 @@ pub fn check_workspace(
         };
         let target_dir = state_dir.join(format!("target-{repo_name}"));
         for (branch, idle_hours) in parked_branches(&repo, idle, now)? {
-            if STAY_PARKED.contains(&(&repo_name, &branch)) {
+            if is_stay_parked(&repo_name, &branch) {
                 continue;
             }
             let remote = format!("origin/{branch}");
@@ -520,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn stay_parked_branches_are_hidden_but_only_in_their_own_repo() {
+    fn stay_parked_branches_are_hidden_in_whichever_clone_holds_them() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let origin = root.join("origin");
@@ -529,9 +533,11 @@ mod tests {
         run(&origin, &["config", "user.email", "t@t"]);
         run(&origin, &["config", "user.name", "t"]);
         commit(&origin, "base.txt", "base\n", 5);
-        run(&origin, &["checkout", "-q", "-b", "i1254-diag"]);
-        commit(&origin, "diag.txt", "diag\n", 3);
-        run(&origin, &["checkout", "-q", "develop"]);
+        for (branch, file) in [("i1254-diag", "diag.txt"), ("i1254-p0a-p0b", "p0.txt")] {
+            run(&origin, &["checkout", "-q", "-b", branch]);
+            commit(&origin, file, "body\n", 3);
+            run(&origin, &["checkout", "-q", "develop"]);
+        }
 
         let workspace = root.join("ws");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -555,19 +561,21 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        let listed = |repo: &str| {
+        let listed = |repo: &str, branch: &str| {
             reports
                 .iter()
-                .any(|report| report.repo == repo && report.branch == "i1254-diag")
+                .any(|report| report.repo == repo && report.branch == branch)
         };
-        assert!(
-            !listed("riir-infer"),
-            "stay-parked is excluded: {reports:#?}"
-        );
-        assert!(
-            listed("plain"),
-            "the exclusion is repo-scoped, not branch-scoped: {reports:#?}"
-        );
+        for branch in ["i1254-diag", "i1254-p0a-p0b"] {
+            assert!(
+                !listed("riir-infer", branch),
+                "stay-parked is excluded in whichever clone holds it: {reports:#?}"
+            );
+            assert!(
+                listed("plain", branch),
+                "the exclusion is repo-scoped, not global: {reports:#?}"
+            );
+        }
     }
 
     #[test]
