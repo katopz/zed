@@ -616,6 +616,53 @@ pub fn detect<'a>(
         incidents.extend(false_stops);
     }
 
+    // Issue 109: a starved queue (nothing managed running, the rig not quiet,
+    // jobs above the backfill cap waiting on contenders) persisting past the
+    // boss window. A housekeeping agent on that rig cannot move foreign
+    // contenders; the submitters can wait, move or resubmit — so the
+    // delivery mails each starved job's `notify` address, not `*@rig`.
+    for (rig, probe) in online {
+        let Some(reason) = probe.starvation.as_deref() else {
+            continue;
+        };
+        if probe.quiet || !probe.running.is_empty() {
+            continue;
+        }
+        let starved = starved_jobs(probe);
+        if starved.is_empty() {
+            continue;
+        }
+        let contenders = probe
+            .contenders
+            .iter()
+            .take(STARVED_CONTENDERS_SHOWN)
+            .map(|contender| match contender.cwd.as_deref() {
+                Some(cwd) => format!("{} ({cwd})", contender.name),
+                None => contender.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let jobs = starved
+            .iter()
+            .map(|job| format!("{} \"{}\"", job.id, job.title.as_deref().unwrap_or("?")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut ids: Vec<&str> = starved.iter().map(|job| job.id.as_str()).collect();
+        ids.sort_unstable();
+        incidents.push(Incident {
+            fingerprint: format!("boss:starved:{rig}"),
+            detail: format!(
+                "{rig} queue starved: {reason}; contenders: {}; starved jobs: {jobs}. \
+                 Options: wait for the contenders to leave, `agent-mail rig move {rig} <id> <quiet rig>` \
+                 (or `auto`), or cancel and resubmit with a ≤{}m estimate if the work allows",
+                if contenders.is_empty() { "(none named)".to_string() } else { contenders },
+                crate::jobs::BACKFILL_MAX_EST_SECS / 60,
+            ),
+            min_ticks: BOSS_MIN_TICKS,
+            reset_key: Some(format!("{}:{}", ids.len(), ids.join(","))),
+        });
+    }
+
     // Stale mail with a live Zed somewhere is the boss's to handle; with no
     // Zed at all, the rig's `zed-wake` job owns it.
     if local_live_agents && !stale_mail.is_empty() {
@@ -657,6 +704,18 @@ fn work_set_key(works: &[&OpenWork]) -> String {
     let mut names: Vec<&str> = works.iter().map(|work| work.file.as_str()).collect();
     names.sort_unstable();
     format!("{}:{}", works.len(), names.join(","))
+}
+
+/// Contenders named in a `boss:starved:` detail; the rest are noise.
+const STARVED_CONTENDERS_SHOWN: usize = 3;
+
+/// The queued jobs a not-quiet, managed-idle rig cannot start (issue 109).
+pub fn starved_jobs(probe: &RigProbe) -> Vec<&crate::jobs::JobLine> {
+    probe
+        .queued
+        .iter()
+        .filter(|job| crate::jobs::starves_while_not_quiet(job))
+        .collect()
 }
 
 /// The bounded contract a boss-woken agent runs. Bounded because housekeeping
@@ -788,6 +847,70 @@ mod tests {
             r#"{"self":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]},"m3":{"ssh":[],"accepts_jobs":false}}}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_starved_queue_is_one_boss_incident_keyed_on_its_starved_jobs() {
+        let rigs = rigs();
+        let starved = probe(
+            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":false,
+                "starvation":"2 queued job(s) above the 30m backfill cap cannot start",
+                "contenders":[{"pid":7,"name":"snmf_t3","cpu_pct":400.0,"rss_gb":2.0,"arm":"resource","cwd":"/git/riir-ai"}],
+                "queued":[
+                  {"id":"head-x","text":"","lane":"Exclusive","position":1,"notify":"a@amo"},
+                  {"id":"long-s","text":"","lane":"Shared","position":2,"est_secs":10800,"notify":"b@bmo"},
+                  {"id":"short-s","text":"","lane":"Shared","position":3,"est_secs":600}]}"#,
+        );
+        let incidents = detect(
+            &[("amo", &starved)],
+            &rigs,
+            &[],
+            &[],
+            &[],
+            chrono::Utc::now(),
+            false,
+        );
+        let found: Vec<&Incident> = incidents
+            .iter()
+            .filter(|incident| incident.fingerprint.starts_with("boss:starved:"))
+            .collect();
+        assert_eq!(found.len(), 1, "{incidents:?}");
+        assert_eq!(found[0].fingerprint, "boss:starved:amo");
+        assert_eq!(found[0].min_ticks, BOSS_MIN_TICKS);
+        assert_eq!(found[0].reset_key.as_deref(), Some("2:head-x,long-s"));
+        assert!(found[0].detail.contains("snmf_t3 (/git/riir-ai)"));
+        assert!(
+            !found[0].detail.contains("short-s"),
+            "a backfillable job is not starved"
+        );
+        assert_eq!(
+            starved_jobs(&starved)
+                .iter()
+                .filter_map(|job| job.notify.as_deref())
+                .collect::<Vec<_>>(),
+            ["a@amo", "b@bmo"]
+        );
+
+        let mut quiet = starved.clone();
+        quiet.quiet = true;
+        let mut running = starved;
+        running.running.push(running.queued[2].clone());
+        for probe in [quiet, running] {
+            assert!(
+                detect(
+                    &[("amo", &probe)],
+                    &rigs,
+                    &[],
+                    &[],
+                    &[],
+                    chrono::Utc::now(),
+                    false
+                )
+                .iter()
+                .all(|incident| !incident.fingerprint.starts_with("boss:starved:")),
+                "a quiet rig or one running managed work is not starved"
+            );
+        }
     }
 
     #[test]

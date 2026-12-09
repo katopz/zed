@@ -1161,12 +1161,7 @@ pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -
     let head = queued.first()?;
     let starved = queued
         .iter()
-        .filter(|job| {
-            job.lane.as_deref() == Some("Exclusive")
-                || !job
-                    .est_secs
-                    .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS)
-        })
+        .filter(|job| starves_while_not_quiet(job))
         .count();
     (starved > 0).then(|| {
         format!(
@@ -1177,6 +1172,18 @@ pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -
             head.lane.as_deref().unwrap_or("?"),
         )
     })
+}
+
+/// Whether a queued job cannot start while its rig is not quiet and nothing
+/// managed runs: Exclusive jobs wait on quiet, and the backfill wave admits
+/// only Shared jobs with a DECLARED estimate under the cap. The skip
+/// predicate of [`admit_with`], shared by [`starvation_reason`] and the
+/// boss's starved-queue rule.
+pub fn starves_while_not_quiet(job: &JobLine) -> bool {
+    job.lane.as_deref() == Some("Exclusive")
+        || !job
+            .est_secs
+            .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS)
 }
 
 /// Marks this process as the standalone agent-mail binary. Called once at

@@ -1433,6 +1433,75 @@ fn an_idle_rig_queues_a_fitting_shared_job_as_one_incident() {
 }
 
 #[test]
+fn the_auto_move_is_issued_on_the_rig_that_owns_the_job() {
+    let mut busy = probe("bmo");
+    busy.queued.push(queued_line("job-a", 1));
+    let mut pinned = queued_line("job-p", 2);
+    pinned.movable = false;
+    busy.queued.push(pinned);
+    let results = vec![
+        ("amo".to_string(), Ok(probe("amo")), Duration::ZERO),
+        ("bmo".to_string(), Ok(busy), Duration::ZERO),
+    ];
+    let mut issued = Vec::new();
+    let outcome = try_auto_move("idle-rig:amo:job-a", &results, |rig, id, action| {
+        issued.push((rig.to_string(), id.to_string(), action));
+        Ok("moved".into())
+    });
+    assert_eq!(
+        outcome.map(|outcome| outcome.unwrap()).as_deref(),
+        Some("moved")
+    );
+    assert_eq!(
+        issued,
+        [(
+            "bmo".to_string(),
+            "job-a".to_string(),
+            crate::jobs::JobAction::Move {
+                target: "amo".into(),
+                force: false
+            }
+        )],
+        "move-local runs on the busy rig whose queue holds the job, targeting the quiet one"
+    );
+    for fingerprint in ["idle-rig:amo:job-p", "idle-rig:amo:gone", "stalled:x"] {
+        assert!(
+            try_auto_move(fingerprint, &results, |_, _, _| unreachable!()).is_none(),
+            "{fingerprint}: pinned, missing and foreign incidents never move"
+        );
+    }
+}
+
+#[test]
+fn an_idle_rig_of_another_os_fits_only_jobs_with_declared_caps() {
+    let rigs: crate::Rigs = serde_json::from_str(
+        r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"4090":{"ssh":[],"caps":["cuda"]}}}"#,
+    )
+    .unwrap();
+    let mut busy = probe("amo");
+    busy.queued.push(queued_line("mac-shell", 1));
+    busy.queued.push({
+        let mut line = queued_line("cuda-job", 2);
+        line.needs_caps = vec!["cuda".into()];
+        line
+    });
+    busy.running.push(queued_line("running-1", 0));
+    busy.running[0].est_secs = Some(8 * 3600);
+    let mut windows = probe("4090");
+    windows.os = "windows".into();
+    let results = vec![
+        ("amo".to_string(), Ok(busy), Duration::ZERO),
+        ("4090".to_string(), Ok(windows), Duration::ZERO),
+    ];
+    let idle: Vec<String> = detect(&results, &rigs, &[], 10 * 60_000)
+        .into_iter()
+        .map(|incident| incident.fingerprint)
+        .filter(|fingerprint| fingerprint.starts_with("idle-rig:"))
+        .collect();
+    assert_eq!(idle, ["idle-rig:4090:cuda-job"]);
+}
+
+#[test]
 fn an_idle_rig_never_fires_without_a_fit_or_below_the_wait() {
     let rigs = rigs();
     let mut busy = probe("bmo");

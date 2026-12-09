@@ -970,11 +970,12 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
                 // refused move falls through to the ordinary wake ladder (the
                 // escalation ladder covers a persistent refusal). Pinned jobs
                 // never move; their incident wakes the orchestrator to mail.
-                if let Some((busy, job_id)) = idle_rig_parts(&incident.fingerprint)
-                    && movable_queued(&results, &job_id)
+                if let Some(moved) =
+                    try_auto_move(&incident.fingerprint, &results, |rig, id, action| {
+                        mailroom.job_on_rig(rig, id, action)
+                    })
                 {
-                    let action = agent_mail_jobs_move(quiet_of(&incident.fingerprint), false);
-                    match mailroom.job_on_rig(&busy, &job_id, action) {
+                    match moved {
                         Ok(report_line) => {
                             report.moved += 1;
                             eprintln!("[watch] {report_line}");
@@ -990,7 +991,8 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
                         }
                         Err(error) => {
                             eprintln!(
-                                "[watch] auto-move of {job_id} refused — falling back to mail: {error:#}"
+                                "[watch] auto-move for {} refused — falling back to mail: {error:#}",
+                                incident.fingerprint
                             );
                         }
                     }
@@ -1598,10 +1600,16 @@ pub fn detect(
                         return false; // an old probe: no fit can be asserted
                     };
                     let free = quiet_probe.cores as f64 - quiet_probe.load1.unwrap_or(0.0);
-                    let caps_fit = line
-                        .needs_caps
-                        .iter()
-                        .all(|cap| quiet_rig.caps.iter().any(|own| own == cap));
+                    // No declared caps says nothing about the platform: such a
+                    // job only fits a rig of the busy rig's OS (issue 109 — a
+                    // windows/cuda 4090 "fit" macos shell jobs).
+                    let caps_fit = match line.needs_caps.is_empty() {
+                        true => quiet_probe.os == busy_probe.os,
+                        false => line
+                            .needs_caps
+                            .iter()
+                            .all(|cap| quiet_rig.caps.iter().any(|own| own == cap)),
+                    };
                     caps_fit && free >= cores
                 })
                 .collect();
@@ -1752,22 +1760,37 @@ fn quiet_of(fingerprint: &str) -> &str {
         .map_or("", |(quiet, _)| quiet)
 }
 
-/// Whether `job_id` sits QUEUED somewhere movable (`--movable`, issue 085):
-/// only those the watchdog re-homes itself; pinned jobs get the mail.
-fn movable_queued(results: &[(String, Result<RigProbe>, Duration)], job_id: &str) -> bool {
-    results.iter().any(|(_, outcome, _)| {
-        outcome
-            .as_ref()
-            .ok()
-            .and_then(|probe| {
-                probe
-                    .queued
-                    .iter()
-                    .find(|line| line.id == job_id)
-                    .map(|line| line.movable)
-            })
-            .unwrap_or(false)
+/// The rig whose LOCAL queue holds `job_id`, when the job there is
+/// `--movable` (issue 085). `move-local` must run on that rig: the
+/// fingerprint names only the quiet target, so the owner is read off the
+/// probes (issue 109 — the quiet rig was passed instead and every auto-move
+/// answered "no such job"). Pinned jobs return `None`; they get the mail.
+fn movable_job_owner<'a>(
+    results: &'a [(String, Result<RigProbe>, Duration)],
+    job_id: &str,
+) -> Option<&'a str> {
+    results.iter().find_map(|(name, outcome, _)| {
+        let probe = outcome.as_ref().ok()?;
+        let line = probe.queued.iter().find(|line| line.id == job_id)?;
+        line.movable.then_some(name.as_str())
     })
+}
+
+/// Issue 085 auto-move for one firing incident: `None` when it is not an
+/// idle-rig incident over a movable queued job; otherwise the outcome of
+/// `run_on_rig(owner, job, move→quiet)`, issued on the rig that OWNS the job.
+fn try_auto_move(
+    fingerprint: &str,
+    results: &[(String, Result<RigProbe>, Duration)],
+    run_on_rig: impl FnOnce(&str, &str, crate::jobs::JobAction) -> Result<String>,
+) -> Option<Result<String>> {
+    let (quiet, job_id) = idle_rig_parts(fingerprint)?;
+    let owner = movable_job_owner(results, &job_id)?;
+    Some(run_on_rig(
+        owner,
+        &job_id,
+        agent_mail_jobs_move(&quiet, false),
+    ))
 }
 
 /// The `rig move` action for an auto-move: target = the incident's quiet rig,
@@ -2117,7 +2140,12 @@ fn deliver_boss(
     // so several boss incidents must land in a single bounded run, not one
     // wake per repo.
     let mut per_target: BTreeMap<String, Vec<&Incident>> = BTreeMap::new();
+    let mut woken = Vec::new();
     for incident in incidents {
+        if let Some(rig) = incident.fingerprint.strip_prefix("boss:starved:") {
+            woken.extend(deliver_starved(mailroom, results, rig, incident));
+            continue;
+        }
         let target = if incident.fingerprint.starts_with("boss:unread-mail") {
             Some(rigs.self_rig.clone())
         } else {
@@ -2127,7 +2155,6 @@ fn deliver_boss(
             per_target.entry(target).or_default().push(incident);
         }
     }
-    let mut woken = Vec::new();
     for (target, incidents) in per_target {
         let details = incidents
             .iter()
@@ -2149,6 +2176,55 @@ fn deliver_boss(
         }
     }
     woken
+}
+
+/// Issue 109: a starved queue is mailed to the submitters of its starved
+/// jobs (each `notify` address once), never to `*@<rig>` — an agent on the
+/// starved rig can neither move foreign contenders nor decide for the
+/// submitter. Returns the addresses actually mailed.
+fn deliver_starved(
+    mailroom: &Mailroom,
+    results: &[(String, Result<RigProbe>, Duration)],
+    rig: &str,
+    incident: &Incident,
+) -> Vec<String> {
+    let Some(probe) = results
+        .iter()
+        .find(|(name, _, _)| name == rig)
+        .and_then(|(_, outcome, _)| outcome.as_ref().ok())
+    else {
+        return Vec::new();
+    };
+    let addresses: BTreeSet<&str> = crate::boss::starved_jobs(probe)
+        .into_iter()
+        .filter_map(|job| job.notify.as_deref())
+        .collect();
+    if addresses.is_empty() {
+        eprintln!(
+            "[watch] {}: no starved job carries a notify address",
+            incident.fingerprint
+        );
+    }
+    let body = format!(
+        "Boss notice (starved queue, {}): {}",
+        incident.fingerprint, incident.detail
+    );
+    addresses
+        .into_iter()
+        .filter(|address| {
+            let sent = Address::parse(address)
+                .and_then(|to| mailroom.compose(&to, "orchestrator", body.clone(), None))
+                .and_then(|envelope| mailroom.send(&envelope));
+            match sent {
+                Ok(_) => true,
+                Err(error) => {
+                    eprintln!("[watch] starved notice to {address} failed: {error:#}");
+                    false
+                }
+            }
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// macOS: install the launchd job that runs the tick every 60 s and whenever
