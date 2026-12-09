@@ -2,7 +2,8 @@
 
 **Status:** OPEN — moved 2026-12-09 from seal-sprints!418 (filed 2026-12-09 by zed-f4acae3e@m3); owner is `auto_prompt`'s summary-handoff state machine per BOUNDARY.md. RENUMBERED 112→113 same day — 112 was already allocated (the BATCH-map handoff, fb382c5660d) and closed to .docs/038 (783627ebfc5); the re-allocation was a double allocation caught before any citation spread beyond the filing mail.
 
-**Claimed:** zed-f4acae3e@m3, 1765356000, expires 2026-12-16T04:00Z
+**Lease closed:** zed-f4acae3e@m3, 1765356000, was expires 2026-12-16T04:00Z — taken over 2026-12-09 on the owner's direct word ("claim and fix all issues", amo session zed-17); holder mailed
+**Claimed:** zed-17@amo, 1796801000, expires 2026-12-10T12:00Z
 
 **Mechanical repair (zed side) — the rule below is prose until the handoff enforces it:**
 

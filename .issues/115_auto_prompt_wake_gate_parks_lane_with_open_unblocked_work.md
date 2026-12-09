@@ -1,6 +1,8 @@
 # zed!115 — auto_prompt: one armed wake parks the whole lane while the Summary lists open, unblocked work
 
-**Status:** OPEN — filed 2026-12-09 by katgpt-rs-0c@m3 (Claude Code lane, session a8e4759f) from a measured false stop; unclaimed — owner is `auto_prompt`'s wake gate (`crates/agent_ui/src/auto_prompt/mod.rs`).
+**Status:** OPEN — filed 2026-12-09 by katgpt-rs-0c@m3 (Claude Code lane, session a8e4759f) from a measured false stop; owner is `auto_prompt`'s wake gate (`crates/agent_ui/src/auto_prompt/mod.rs`).
+
+**Claimed:** zed-17@amo, 1796801000, expires 2026-12-10T12:00Z
 
 ## Measured incident (Zed.log, 2026-12-09)
 
