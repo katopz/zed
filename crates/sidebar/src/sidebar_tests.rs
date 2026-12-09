@@ -7489,6 +7489,112 @@ async fn test_pinned_member_heads_its_continuation_chain(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_chain_headed_by_unpinned_member_reads_and_unpins_as_pinned(cx: &mut TestAppContext) {
+    // A running continuation heads a chain whose pinned root went idle, so
+    // the chain sorts in the pinned tier under an unpinned head. The head row
+    // must read as pinned, and unpinning it must clear the hidden pin —
+    // otherwise an "unpinned" row sits above genuinely pinned threads.
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    let now = Utc::now();
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("other-pin")),
+        Some("Other Pin".into()),
+        now - chrono::Duration::hours(1),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    save_thread_metadata(
+        acp::SessionId::new(Arc::from("root-session")),
+        Some("Pinned Root".into()),
+        now - chrono::Duration::hours(3),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    set_pinned_at("other-pin", Some(now - chrono::Duration::hours(2)), cx);
+    set_pinned_at("root-session", Some(now - chrono::Duration::minutes(5)), cx);
+
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let running_session = active_session_id(&panel, cx);
+    save_test_thread_metadata(&running_session, &project, cx).await;
+    cx.update(|_, cx| {
+        connection.send_update(
+            running_session.clone(),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "working...".into(),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let running_thread_id = cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let store = store.read(cx);
+        let thread_id = store
+            .entry_by_session(&running_session)
+            .expect("running thread")
+            .thread_id;
+        thread_id
+    });
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_continued_from(
+                running_thread_id,
+                acp::SessionId::new(Arc::from("root-session")),
+                cx,
+            )
+        });
+    });
+    cx.run_until_parked();
+
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries[1].contains("(running)") && entries[2].contains("Other Pin"),
+        "the running head carries its chain's later pin above the other pin, got {entries:?}"
+    );
+    let head_reads_pinned = sidebar.update(cx, |sidebar, cx| {
+        !sidebar
+            .pinned_chain_members(running_thread_id, cx)
+            .is_empty()
+    });
+    assert!(
+        head_reads_pinned,
+        "the unpinned head of a pinned chain must read as pinned"
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.toggle_pin_thread(running_thread_id, cx);
+    });
+    cx.run_until_parked();
+
+    let root_pinned = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from("root-session")))
+            .is_some_and(|metadata| metadata.pinned)
+    });
+    assert!(
+        !root_pinned,
+        "unpinning the head clears the hidden member's pin"
+    );
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries[1].contains("Other Pin") && entries[2].contains("(running)"),
+        "the unpinned chain drops below the remaining pin, got {entries:?}"
+    );
+}
+
+#[gpui::test]
 async fn test_most_recently_pinned_member_heads_its_continuation_chain(cx: &mut TestAppContext) {
     // Two pinned members of one chain: the most recently pinned heads it, even
     // when the other pin has more recent activity (pinned rows order by pin

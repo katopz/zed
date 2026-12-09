@@ -6256,12 +6256,35 @@ impl Sidebar {
         self.update_entries(cx);
     }
 
+    /// The pinned threads a row's pin state stands for: the thread itself,
+    /// plus — for a chain head — every member folded under it. A chain sorts
+    /// in the pinned tier while any member is pinned, so a head whose own pin
+    /// is off still reads as pinned, and unpinning it must clear the hidden
+    /// pins too or the row never leaves the pinned tier.
+    fn pinned_chain_members(&self, thread_id: ThreadId, cx: &App) -> Vec<ThreadId> {
+        let earlier = match self.contents.continuation_rows.get(&thread_id) {
+            Some(continuation_chains::ContinuationRow::Head { earlier, .. }) => earlier.as_slice(),
+            _ => &[],
+        };
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        std::iter::once(thread_id)
+            .chain(earlier.iter().copied())
+            .filter(|id| store.entry(*id).is_some_and(|metadata| metadata.pinned))
+            .collect()
+    }
+
     fn toggle_pin_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        let pinned = ThreadMetadataStore::global(cx)
-            .read(cx)
-            .entry(thread_id)
-            .is_some_and(|metadata| metadata.pinned);
-        self.pin_thread(thread_id, !pinned, cx);
+        let pinned_members = self.pinned_chain_members(thread_id, cx);
+        if pinned_members.is_empty() {
+            self.pin_thread(thread_id, true, cx);
+            return;
+        }
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            for member in pinned_members {
+                store.set_pinned(member, false, cx);
+            }
+        });
+        self.update_entries(cx);
     }
 
     fn pin_selected_thread(
@@ -7001,6 +7024,10 @@ impl Sidebar {
             _ => has_notification,
         };
 
+        let is_pinned = !self
+            .pinned_chain_members(thread.metadata.thread_id, cx)
+            .is_empty();
+
         let thread_item = ThreadItem::new(id, title.clone())
             .base_bg(sidebar_bg)
             .icon(icon)
@@ -7056,7 +7083,6 @@ impl Sidebar {
                 this.is_truncated(false).title_slot(title_editor)
             })
             .when(is_hovered && !is_renaming, |this| {
-                let is_pinned = thread.metadata.pinned;
                 let pin_button = IconButton::new(
                     ("pin-thread", ix),
                     if is_pinned {
@@ -7195,20 +7221,17 @@ impl Sidebar {
                         .when_some(contextual_action, |this, action| this.child(action)),
                 )
             })
-            .when(
-                !is_hovered && thread.metadata.pinned && !is_renaming,
-                |this| {
-                    // Persistent pin indicator: when the row isn't hovered, show an
-                    // accent pin icon so the pinned state is visible at a glance.
-                    this.action_slot(
-                        div().child(
-                            Icon::new(IconName::Pin)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
-                        ),
-                    )
-                },
-            )
+            .when(!is_hovered && is_pinned && !is_renaming, |this| {
+                // Persistent pin indicator: when the row isn't hovered, show an
+                // accent pin icon so the pinned state is visible at a glance.
+                this.action_slot(
+                    div().child(
+                        Icon::new(IconName::Pin)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    ),
+                )
+            })
             .on_click({
                 cx.listener(move |this, _, window, cx| {
                     this.selection = None;
@@ -7260,15 +7283,10 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
-                    let (is_pinned, is_continuation) = ThreadMetadataStore::global(cx)
+                    let is_continuation = ThreadMetadataStore::global(cx)
                         .read(cx)
                         .entry(thread_id)
-                        .map_or((false, false), |metadata| {
-                            (
-                                metadata.pinned,
-                                metadata.continued_from_session_id.is_some(),
-                            )
-                        });
+                        .is_some_and(|metadata| metadata.continued_from_session_id.is_some());
                     let mail_address = is_zed_thread
                         .then(|| {
                             Self::native_thread_mail_address(
