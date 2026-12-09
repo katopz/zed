@@ -75,7 +75,8 @@ USAGE:
                                    source repo so `../<sibling>` path deps resolve to the real
                                    sibling checkouts; single-repo scope — only the named repo
                                    is worktree-added (issues 087/093)
-                                   --mirror lib@sha2,render@sha3 (issue 095; needs --worktree): pin
+                                   --mirror lib@sha2,render@sha3 (issue 095; needs --worktree; repeated
+                                   flags append, sprint!430): pin
                                    the siblings too. The primary AND each sibling are worktree-
                                    added under ONE per-job root as <root>/<repo>, so `../lib`
                                    resolves to the MIRRORED lib, never a live checkout. This
@@ -775,7 +776,16 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                 notify_mode = agent_mail::MailMode::parse(&value("--notify-mode")?)?;
             }
             "--worktree" => worktree = Some(value("--worktree")?),
-            "--mirror" => mirror = Some(value("--mirror")?),
+            "--mirror" => {
+                // sprint!430: repeated flags APPEND comma-joined - the old
+                // keep-last assignment silently dropped every mirror spec
+                // but the last (three failed bmo jobs in one lane).
+                let value = value("--mirror")?;
+                mirror = Some(match mirror {
+                    Some(prev) => format!("{prev},{value}"),
+                    None => value,
+                });
+            }
             "--allow-big-mirror" => allow_big_mirror = true,
             "--timeout" => {
                 timeout = Some(agent_mail::jobs::parse_duration(&value("--timeout")?)?.as_secs())
@@ -1378,6 +1388,26 @@ mod tests {
             "true",
         ])
         .expect_err("duplicate siblings");
+        assert!(
+            format!("{error:#}").contains("duplicate mirror sibling lib"),
+            "{error:#}"
+        );
+        // sprint!430: repeated --mirror flags APPEND (comma-joined) — the
+        // same repo across two flags must still hit the duplicate refusal,
+        // proving both values reached the validator instead of the old
+        // keep-last collapse silently dropping the first.
+        let error = run(&[
+            "bmo",
+            "--worktree",
+            "app@a",
+            "--mirror",
+            "lib@b",
+            "--mirror",
+            "lib@c",
+            "--",
+            "true",
+        ])
+        .expect_err("duplicate siblings across repeated flags");
         assert!(
             format!("{error:#}").contains("duplicate mirror sibling lib"),
             "{error:#}"

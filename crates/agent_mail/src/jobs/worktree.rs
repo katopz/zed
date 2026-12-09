@@ -258,13 +258,15 @@ fn ensure_isolated(
         Some(name) => match root {
             Some(_) => bail!(
                 "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that leaves the \
-                 mirror — add {name}@<sha> to --mirror (issue 095)",
+                 mirror — add {name}@<sha> to ONE comma-separated --mirror flag (issue 095; \
+                 repeated --mirror flags append since sprint!430, older CLIs keep the last)",
                 primary_path.display()
             ),
             None => bail!(
                 "undeclared sibling {name:?}: {}'s Cargo.toml has a path dep that would resolve \
                  to the LIVE {name} checkout beside this worktree, unpinned — declare it with \
-                 --mirror {name}@<sha> so the runner stages it at that sha (sprint!326 T2)",
+                 --mirror {name}@<sha> (ONE comma-separated flag) so the runner stages it at \
+                 that sha (sprint!326 T2)",
                 primary_path.display()
             ),
         },
