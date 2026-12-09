@@ -162,6 +162,12 @@ pub struct Contender {
     /// pays a table walk and nothing else.
     #[serde(default)]
     pub source: Option<String>,
+    /// Issue 110: the parent chain from the `sshd` session down to this
+    /// process (`sshd(10) > zsh(11) > python3(12)`), captured with
+    /// [`Self::source`] while the process is still alive — a poisoner that
+    /// self-exits in two minutes leaves nothing to inspect afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestry: Option<String>,
     /// Process start time as a unix epoch (sprint!054): fetched lazily per
     /// contender ONLY when a probe needs the own-VM correlation, so the hot
     /// classification path pays nothing. None = unfetched or unavailable
@@ -626,7 +632,35 @@ fn attribute_sshd_sources(contenders: &mut [Contender], rows: &[ProcessRow]) {
         if let Some(peer) = sshd_peer_address(sshd_pid) {
             contender.source = Some(format!("from {peer}"));
         }
+        contender.ancestry = Some(ancestry_chain(&by_pid, contender.pid, sshd_pid));
     }
+}
+
+/// `sshd(10) > zsh(11) > python3(12)`: the chain from `top` down to `pid`,
+/// bounded like [`sshd_ancestor`].
+fn ancestry_chain(
+    by_pid: &std::collections::HashMap<u32, &ProcessRow>,
+    pid: u32,
+    top: u32,
+) -> String {
+    let mut chain = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut current = Some(pid);
+    while let Some(at) = current {
+        if !visited.insert(at) {
+            break;
+        }
+        let Some(row) = by_pid.get(&at) else {
+            break;
+        };
+        chain.push(format!("{}({})", row.name, row.pid));
+        if at == top {
+            break;
+        }
+        current = row.parent;
+    }
+    chain.reverse();
+    chain.join(" > ")
 }
 
 /// Walks `pid`'s ancestry to the nearest `sshd`-named process (the
@@ -654,19 +688,14 @@ fn sshd_ancestor(by_pid: &std::collections::HashMap<u32, &ProcessRow>, pid: u32)
 /// (the thread ends when the child does) and the source stays unnamed.
 #[allow(clippy::disallowed_methods)]
 fn sshd_peer_address(sshd_pid: u32) -> Option<String> {
-    use std::sync::mpsc;
     const SSHD_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-    let pid = sshd_pid.to_string();
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let output = crate::command("lsof")
-            .args(["-a", "-p", &pid, "-i", "-n", "-P"])
-            .output()
-            .ok()
-            .map(|out| out.stdout);
-        sender.send(output).ok();
-    });
-    let stdout = receiver.recv_timeout(SSHD_PEER_TIMEOUT).ok()??;
+    // Killed at the deadline, never abandoned (issue 111).
+    let stdout = crate::bounded::output(
+        crate::command("lsof").args(["-a", "-p", &sshd_pid.to_string(), "-i", "-n", "-P"]),
+        SSHD_PEER_TIMEOUT,
+    )
+    .ok()?
+    .stdout;
     parse_lsof_peer(&String::from_utf8_lossy(&stdout))
 }
 
@@ -760,6 +789,7 @@ pub fn contention(exclude_trees: &[u32], payload_markers: &[String]) -> Contenti
                         vm_infra: vocabulary.is_vm_infrastructure(&row.name),
                         parent: row.parent,
                         source: None,
+                        ancestry: None,
                         lstart_epoch: None,
                     })
                 })
@@ -2189,6 +2219,22 @@ mod tests {
             "a token contained by an already-kept one is dropped"
         );
         assert!(joined.len() <= 16, "the cap holds");
+    }
+
+    #[test]
+    fn ancestry_chain_runs_from_the_sshd_session_down_to_the_poisoner() {
+        let rows = [
+            prow(1, None, "launchd"),
+            prow(210, Some(1), "sshd-session"),
+            prow(220, Some(210), "zsh"),
+            prow(230, Some(220), "python3"),
+        ];
+        let by_pid: std::collections::HashMap<u32, &ProcessRow> =
+            rows.iter().map(|row| (row.pid, row)).collect();
+        assert_eq!(
+            ancestry_chain(&by_pid, 230, 210),
+            "sshd-session(210) > zsh(220) > python3(230)"
+        );
     }
 
     /// i240 T2: the sshd-ancestor walk — a contender under an sshd session

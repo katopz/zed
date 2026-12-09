@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod foreign;
 mod shell;
 mod worktree;
 
@@ -319,6 +320,9 @@ pub struct Poison {
     /// `None` otherwise. Old records deserialize with None.
     #[serde(default)]
     pub source: Option<String>,
+    /// Issue 110: the sshd-to-poisoner parent chain, captured live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2014,20 +2018,10 @@ impl Mailroom {
                     let first_poison = record.poisoned.is_empty();
                     let names = fresh
                         .iter()
-                        .map(|poison| {
-                            format!(
-                                "{} (pid {}{})",
-                                poison.name,
-                                poison.pid,
-                                poison
-                                    .source
-                                    .as_deref()
-                                    .map(|source| format!(", {source}"))
-                                    .unwrap_or_default()
-                            )
-                        })
+                        .map(foreign::describe)
                         .collect::<Vec<_>>()
                         .join(", ");
+                    self.escalate_foreign_sources(&fresh, &rig_name);
                     // sprint!326 T5: every POISON mail names its policy — a
                     // poisoner that names its remote source is verified
                     // foreign and auto-cancels NOW; a notified agent gets the
@@ -2359,6 +2353,31 @@ impl Mailroom {
     /// next tool/prompt boundary for free. Only the terminal notice keeps
     /// the spec's mode. Before this, every job woke its owner up to three
     /// times.
+    /// Issue 110: counts each sourced poisoner in the rig's fire ledger and
+    /// mails a stop demand to the SOURCE rig (its first free agent; the
+    /// orchestrator when the source names no configured rig) once one source
+    /// crosses [`foreign::ESCALATE_AT_FIRES`] inside the window.
+    fn escalate_foreign_sources(&self, fresh: &[Poison], victim: &str) {
+        let Ok(rigs) = self.rigs() else {
+            return;
+        };
+        let demands = foreign::stop_demands(
+            &self.jobs_dir("foreign_fires.json"),
+            &rigs,
+            fresh,
+            victim,
+            &now(),
+        );
+        for (target, body) in demands {
+            let sent = Address::parse(&format!("*@{target}"))
+                .and_then(|to| self.compose(&to, "jobs", body, None))
+                .and_then(|envelope| self.send(&envelope));
+            if let Err(error) = sent {
+                eprintln!("[jobs] stop demand to {target} failed: {error:#}");
+            }
+        }
+    }
+
     fn job_mail_kind(&self, kind: NoticeKind, spec: &JobSpec, body: String) {
         let mode = notice_mode(kind, spec.notify_mode);
         self.job_mail_with_mode(mode, spec, body);
@@ -3451,6 +3470,7 @@ pub fn probe_poison(
             name: contender.name.clone(),
             command: contender.command.clone(),
             source: contender.source.clone(),
+            ancestry: contender.ancestry.clone(),
         };
         let vm_policy = vm_policy.filter(|_| contender.vm_infra);
         match vm_policy {

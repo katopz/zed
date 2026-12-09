@@ -51,6 +51,7 @@ fn heavy(command: &str) -> Contender {
         vm_infra: false,
         parent: None,
         source: None,
+        ancestry: None,
         lstart_epoch: None,
     }
 }

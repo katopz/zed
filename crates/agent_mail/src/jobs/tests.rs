@@ -1061,6 +1061,7 @@ fn contender_lstart(
         vm_infra,
         parent: None,
         source: None,
+        ancestry: None,
         lstart_epoch,
     }
 }
@@ -1142,6 +1143,7 @@ fn poison(pid: u32, name: &str, at: &str) -> Poison {
         name: name.into(),
         command: None,
         source: None,
+        ancestry: None,
     }
 }
 
@@ -1834,6 +1836,7 @@ fn poison_at(at: &str, pid: u32) -> Poison {
         name: "rustc".into(),
         command: None,
         source: None,
+        ancestry: None,
     }
 }
 
@@ -1912,6 +1915,7 @@ fn a_recorded_poisoner_still_running_keeps_the_run_poisoned() {
         vm_infra: false,
         parent: None,
         source: None,
+        ancestry: None,
         lstart_epoch: None,
     };
     let contention = contention_with(&[row(7)]);
