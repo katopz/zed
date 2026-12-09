@@ -78,7 +78,10 @@ pub(crate) fn git(repo: &Path, args: &[&str], deadline: Duration) -> Result<Stri
         crate::command("git")
             .args(args)
             .current_dir(repo)
-            .env("GIT_TERMINAL_PROMPT", "0"),
+            // Nobody can answer a credential prompt from a scheduled task or
+            // session 0 (issue 111): fail at once instead of at the deadline.
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never"),
         deadline,
     )
     .with_context(|| format!("git {args:?} in {}", repo.display()))?;
