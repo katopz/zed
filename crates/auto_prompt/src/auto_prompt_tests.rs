@@ -778,6 +778,51 @@ fn context_overflow_phase2_actionable_steps_continuation() {
 }
 
 #[test]
+fn context_overflow_phase2_points_the_successor_at_its_batch_row() {
+    let session = "overflow-phase2-batch-map-test";
+    set_summary_state(session, 1);
+    let summary = "## Summary\n(1) Original task: fix-them batch.\n\
+                   (2) Accomplished: claimed 401+402.\n\
+                   (3) What remains:\n- gate the branch\n\
+                   (4) Active plan state: `BATCH.md: B4` (CLAIMED)\n\
+                   (5) Suggested next actions: run the merge-tier gate.";
+    let data = overflow_test_data(session, Some(summary));
+    match context_overflow_outcome(&data) {
+        AutoPromptOutcome::Continue(action) => {
+            assert!(action.force_new_thread);
+            let pointer_at = action
+                .next_prompt
+                .find("read batch `B4` in `seal-sprints/BATCH.md` — grep for `| B4 `")
+                .unwrap_or_else(|| panic!("pointer missing: {}", action.next_prompt));
+            assert!(
+                action.next_prompt.contains("read only that row"),
+                "the read must be bounded to the row: {}",
+                action.next_prompt
+            );
+            let decision_at = action
+                .next_prompt
+                .find(CONTINUE_REMAINS_DECISION)
+                .unwrap_or_else(|| panic!("decision missing: {}", action.next_prompt));
+            assert!(
+                pointer_at < decision_at,
+                "the batch row is the successor's first read"
+            );
+        }
+        other => panic!("expected Continue, got {other:?}"),
+    }
+    clear_summary_for_session(session);
+}
+
+#[test]
+fn batch_map_pointer_reads_only_a_named_batch() {
+    use crate::overflow::batch_map_pointer;
+    assert!(batch_map_pointer("(4) Active plan state: .plans/056_boss.md").is_none());
+    assert!(batch_map_pointer("see BATCH.md: for the map").is_none());
+    let pointer = batch_map_pointer("**BATCH.md:** `fix/401-402-sync`.").unwrap_or_default();
+    assert!(pointer.contains("`fix/401-402-sync`"), "{pointer}");
+}
+
+#[test]
 fn context_overflow_phase2_uses_fixed_decision_directive() {
     // Plan 027 ("do not process"): with a summary in hand, Phase 2's
     // Decision slot is the fixed directive — no reasoned pass, no
@@ -3985,4 +4030,32 @@ async fn dispatch_unparseable_retry_reply_counts_as_failed_attempt(cx: &mut gpui
     respond_verdict(&fake, 0.9, Some("Resume the parser work."), "retry ok");
     let action = expect_continue(task.await.expect("decide"));
     assert!(action.next_prompt.contains("Resume the parser work."));
+}
+
+#[test]
+fn an_overflowed_thread_whose_request_keeps_failing_hands_off_on_its_last_retry() {
+    use crate::overflow::overflow_backoff_exhausted;
+    let session = "overflow-backoff-exhausted-test";
+    chain::reset_llm_failures(session);
+    let mut data = overflow_test_data(session, Some("mid-work, no summary"));
+    data.had_api_error = true;
+    let max_retries = load_config_cached().unwrap_or_default().max_llm_retries;
+    for _ in 0..max_retries {
+        assert!(
+            !overflow_backoff_exhausted(&data),
+            "a rate limit gets its backoff before any handoff"
+        );
+        increment_llm_failure_count(session);
+    }
+    assert!(overflow_backoff_exhausted(&data));
+
+    data.had_api_error = false;
+    assert!(
+        !overflow_backoff_exhausted(&data),
+        "a healthy overflowed thread still runs the Phase 1/2 machine"
+    );
+    data.had_api_error = true;
+    data.context_exceeds_limit = false;
+    assert!(!overflow_backoff_exhausted(&data));
+    chain::reset_llm_failures(session);
 }

@@ -55,6 +55,7 @@ pub use overflow::with_bloat_section;
 use overflow::{
     MAX_TOKENS_RESUME_PROMPT, api_unreachable_decision, context_overflow_outcome,
     cutoff_context_full_outcome, max_tokens_context_window_full, output_bloat_directive,
+    overflow_backoff_exhausted,
 };
 pub(crate) use remaining_work::{
     STOP_KEYWORD, housekeeping_continuation, message_requests_stop, stop_keyword_violation_prompt,
@@ -2461,6 +2462,13 @@ pub async fn decide_with_llm(
             "[auto_prompt::decide_with_llm] Pending-question fast path fired — dispatching answer (session={session_id_str})"
         );
         return Ok(outcome);
+    }
+
+    if overflow_backoff_exhausted(&data) {
+        log::warn!(
+            "[auto_prompt::decide_with_llm] overflow + failing source thread, backoff exhausted — orchestrating handoff summary then forking (session={session_id_str})"
+        );
+        return Ok(cutoff_context_full_outcome(&data, &cx).await);
     }
 
     if data.context_exceeds_limit {

@@ -330,6 +330,47 @@ pub(crate) fn api_unreachable_decision(
     })
 }
 
+/// Section-(4) token naming the fix-them batch row a successor resumes from
+/// (issue 112). The batch map lives in seal-sprints; only the pointer rides here.
+const BATCH_MAP_TOKEN: &str = "BATCH.md:";
+
+/// The resume pointer for a handoff summary carrying `BATCH.md: <batch>`.
+/// The map grows with every batch, so the successor is told to read only the
+/// named row — a whole-file read is the overflow the handoff just escaped.
+pub(crate) fn batch_map_pointer(summary: &str) -> Option<String> {
+    let batch = summary.match_indices(BATCH_MAP_TOKEN).find_map(|(at, _)| {
+        let id: String = summary[at + BATCH_MAP_TOKEN.len()..]
+            .trim_start_matches([' ', '\t', '`', '*'])
+            .chars()
+            .take_while(|character| {
+                character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | '/' | '#')
+            })
+            .collect();
+        let id = id.trim_end_matches(['.', '/']);
+        // Batch ids carry a number (`B1`, `S1`); a bare word is prose about the map.
+        id.contains(|character: char| character.is_ascii_digit())
+            .then(|| id.to_string())
+    })?;
+    Some(format!(
+        "Resume surface: before anything else, read batch `{batch}` in `seal-sprints/BATCH.md` — grep for `| {batch} ` and read only that row, never the whole file. Its branch, leases, worktree/target paths, gate posture and state are the source of truth for where this batch stands."
+    ))
+}
+
+/// Whether an overflowed thread whose own request keeps failing has used up
+/// the issue-007 backoff budget. Re-running the decision re-reads the same
+/// failed turn, so every retry defers again and the caller finally converts
+/// the deferral to Stopped — a dead lane until someone prompts it by hand
+/// (sprint!412: a 500k+ GLM thread broke mid-request). On this last attempt
+/// the thread is treated like a full window: a same-thread summarize request
+/// fails the same way, so the handoff must come from outside the thread.
+pub(crate) fn overflow_backoff_exhausted(data: &LlmCallData) -> bool {
+    if !data.context_exceeds_limit || !data.had_api_error {
+        return false;
+    }
+    let max_retries = load_config_cached().unwrap_or_default().max_llm_retries;
+    chain::llm_failures(&data.session_id.to_string()) >= max_retries
+}
+
 /// Phase 1/2 context-overflow state machine, shared by the native path and
 /// the Claude overflow parity path (plan 023 A2/A3). Never calls the LLM.
 ///
@@ -557,6 +598,15 @@ pub(crate) fn context_overflow_outcome(data: &LlmCallData) -> AutoPromptOutcome 
                 )
             }
             _ => continuation,
+        };
+
+        let continuation = match data
+            .last_assistant_message
+            .as_deref()
+            .and_then(batch_map_pointer)
+        {
+            Some(pointer) => format!("{pointer}\n\n{continuation}"),
+            None => continuation,
         };
 
         let next_prompt = with_first_prompt_context(
