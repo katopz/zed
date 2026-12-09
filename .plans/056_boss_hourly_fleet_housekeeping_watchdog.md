@@ -1,5 +1,5 @@
 # 056 — Boss: hourly fleet housekeeping + false-stop forensics (fallback when auto_prompt & the watchdog both miss)
-Status: verdict AGREE (round 4/5 diff-check) — boss LIVE on amo (state.json fires `boss:queue:*` per repo, wakes `*@4090` hourly on cooldown; rollback `boss: false` in watch.json) — worker side LIVE on m3 (Zed Dev 2026-11-13 carries stop markers + fleet-context counts); incident-validated 2026-11-13 (below); drain round LIVE (below): the boss inbox is drainable and wakes go out from the excluded orchestrator sink — remaining: skill/AGENTS sync drift is owner-tended
+Status: verdict AGREE (round 4/5 diff-check) — boss LIVE on amo (+ low-priority >2h demote rule, owner decree 2026-12-09, 516d30faef) (state.json fires `boss:queue:*` per repo, wakes `*@4090` hourly on cooldown; rollback `boss: false` in watch.json) — worker side LIVE on m3 (Zed Dev 2026-11-13 carries stop markers + fleet-context counts); incident-validated 2026-11-13 (below); drain round LIVE (below): the boss inbox is drainable and wakes go out from the excluded orchestrator sink — remaining: skill/AGENTS sync drift is owner-tended
 
 ## Why (the incident that triggered this)
 
@@ -250,6 +250,12 @@ launchd `dev.agent-mail.watch` spawns it per tick).
 - [x] Incident validation 2026-11-13 (seal-sprints false-stop): boss derived
       counts refuted the lane's prose; terminal-scope law + filing-is-not-routing
       landed in AGENTS.md (m3/amo/4090) + riir-refine Protocol H
+- [x] Low-priority demote rule 2026-12-09 (owner decree: any queued job
+      estimated above two hours is low priority — the manual 4-round i666
+      bottom-swap saga is what this automates): `boss:low-priority:<rig>`
+      incident names the exact `agent-mail rig set <rig> <id> --est 24h`
+      commands (in-place re-tier, never cancel; urgent and already-days-tier
+      jobs untouched; running jobs forward-only); landed 516d30faef.
 - [x] Drain round 2026-11-13: boss inbox drainable (exclude-list), wakes sent
       from the excluded orchestrator sink, bounded drain contract in the prompt,
       convergence test, verdict AGREE round 2 (`<session f6ff9772>`); orchestrator
