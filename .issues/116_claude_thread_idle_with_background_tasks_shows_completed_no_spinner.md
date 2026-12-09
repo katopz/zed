@@ -1,6 +1,8 @@
 # zed!116 — a Claude Code thread with background work still running shows Completed: no spinner in the sidebar/thread row
 
-**Status:** OPEN — filed 2026-12-09 by katgpt-rs-90@m3 (Claude Code lane) on the owner's report ("when running, a Claude thread should show spinning in the thread"). Unclaimed.
+**Status:** OPEN — filed 2026-12-09 by katgpt-rs-90@m3 (Claude Code lane) on the owner's report ("when running, a Claude thread should show spinning in the thread").
+
+**Claimed:** zed-17@amo, 1796809300, expires 2026-12-10T12:00Z
 
 ## The defect (measured on this lane, 2026-12-09)
 
