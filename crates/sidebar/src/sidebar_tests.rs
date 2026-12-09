@@ -18327,3 +18327,39 @@ fn test_mail_address_matches_query_needs_the_distinguishing_part() {
     );
     assert!(!mail_address_matches_query("task-probe@amo", "amo"));
 }
+
+#[test]
+fn a_session_live_in_two_agents_shows_its_running_copy() {
+    let info = |session: &str, title: &str, status: AgentThreadStatus| ActiveThreadInfo {
+        session_id: acp::SessionId::new(session),
+        title: title.to_string().into(),
+        status,
+        icon: IconName::ZedAgent,
+        icon_from_external_svg: None,
+        is_background: false,
+        is_title_generating: false,
+        diff_stats: DiffStats::default(),
+        waiting_detail: None,
+        waiting_overdue: false,
+    };
+    // The clicked row's own project loaded an idle copy while the mail-woken
+    // copy in another agent is mid-turn.
+    let merged = merge_live_infos(vec![
+        info("headless", "panel view", AgentThreadStatus::Completed),
+        info("other", "other", AgentThreadStatus::Completed),
+        info("headless", "mail snapshot", AgentThreadStatus::Running),
+    ]);
+    assert_eq!(merged.len(), 2, "one info per session");
+    assert_eq!(merged[0].status, AgentThreadStatus::Running);
+    assert_eq!(
+        merged[0].title.as_ref(),
+        "panel view",
+        "the view's metadata is kept"
+    );
+
+    let merged = merge_live_infos(vec![
+        info("headless", "panel view", AgentThreadStatus::Running),
+        info("headless", "stale copy", AgentThreadStatus::Completed),
+    ]);
+    assert_eq!(merged[0].status, AgentThreadStatus::Running, "never downgraded");
+}

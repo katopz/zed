@@ -1659,14 +1659,9 @@ impl Sidebar {
                 )
             })
             .collect();
-        let viewed_sessions: HashSet<acp::SessionId> = viewed_infos
-            .values()
-            .flatten()
-            .map(|info| info.session_id.clone())
-            .collect();
         let mut viewless_by_group = route_viewless_infos(
             &groups,
-            viewless_thread_infos(&workspaces, &viewed_sessions, &mail_inboxes, cx),
+            viewless_thread_infos(&workspaces, &mail_inboxes, cx),
             cx,
         );
 
@@ -1792,6 +1787,7 @@ impl Sidebar {
                 .cloned()
                 .chain(std::mem::take(&mut viewless_by_group[group_index]))
                 .collect::<Vec<_>>();
+            let live_infos = merge_live_infos(live_infos);
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
@@ -9090,13 +9086,11 @@ fn all_thread_infos_for_workspace(
 /// paired with the workspace whose native agent hosts it.
 fn viewless_thread_infos(
     workspaces: &[Entity<Workspace>],
-    viewed_sessions: &HashSet<acp::SessionId>,
     mail_inboxes: &agent::MailInboxes,
     cx: &App,
 ) -> Vec<(Entity<Workspace>, ActiveThreadInfo)> {
     let now = Utc::now();
     let mut seen_agents: HashSet<EntityId> = HashSet::default();
-    let mut seen_sessions: HashSet<acp::SessionId> = HashSet::default();
     let mut infos = Vec::new();
     for workspace in workspaces {
         let Some(native_agent) = native_agent_id_for_workspace(workspace, cx) else {
@@ -9106,11 +9100,6 @@ fn viewless_thread_infos(
             continue;
         }
         for snapshot in mail_inboxes.sessions_of(native_agent) {
-            if viewed_sessions.contains(&snapshot.session_id)
-                || !seen_sessions.insert(snapshot.session_id.clone())
-            {
-                continue;
-            }
             let wake = mail_inboxes.scheduled_wake(&snapshot.session_id);
             let (waiting_detail, waiting_overdue) = wake
                 .map(|wake| wake_detail(wake, now))
@@ -9157,6 +9146,39 @@ fn group_lists_thread(
             .workspaces
             .iter()
             .any(|workspace| workspace_path_list(workspace, cx) == *folder_paths)
+}
+
+/// One info per session. A session can be live in more than one native agent
+/// at once: mail resumes a woken thread in whichever project hosts it, and
+/// clicking its row opens it again in its own project's agent, which loads an
+/// idle copy. The running copy must win — keying on "viewed anywhere" dropped
+/// it and stopped the spinner while the turn kept going. The first info (a
+/// panel view's, which carries the richer title and diff stats) is kept, and
+/// only its status is upgraded.
+fn merge_live_infos(infos: Vec<ActiveThreadInfo>) -> Vec<ActiveThreadInfo> {
+    let mut merged: Vec<ActiveThreadInfo> = Vec::with_capacity(infos.len());
+    let mut index_by_session: HashMap<acp::SessionId, usize> = HashMap::default();
+    for info in infos {
+        match index_by_session.get(&info.session_id) {
+            Some(&index) => {
+                let Some(kept) = merged.get_mut(index) else {
+                    continue;
+                };
+                if continuation_chains::rollup_rank(info.status)
+                    > continuation_chains::rollup_rank(kept.status)
+                {
+                    kept.status = info.status;
+                    kept.waiting_detail = info.waiting_detail;
+                    kept.waiting_overdue = info.waiting_overdue;
+                }
+            }
+            None => {
+                index_by_session.insert(info.session_id.clone(), merged.len());
+                merged.push(info);
+            }
+        }
+    }
+    merged
 }
 
 /// Mail hosts a woken thread on any open project when none covers its own

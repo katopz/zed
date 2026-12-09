@@ -32,7 +32,7 @@ pub(crate) enum ContinuationRow {
 /// [`AgentThreadStatus::urgency`] this ranks a parked thread above an idle
 /// one: on a folded chain, "one of these is waiting on a wake" is worth
 /// showing, while in the sort order it must not lift the chain.
-fn rollup_rank(status: AgentThreadStatus) -> u8 {
+pub(crate) fn rollup_rank(status: AgentThreadStatus) -> u8 {
     match status {
         AgentThreadStatus::WaitingForConfirmation => 4,
         AgentThreadStatus::Running => 3,
