@@ -3,8 +3,11 @@
 //! Windows one-shot tasks created with the old `/sc once /st 00:00`
 //! incantation never self-delete: the trigger time is already past, no end
 //! boundary exists so the task never "expires", and the end-of-job
-//! `schtasks /delete` is admin-gated for a normal token. Every detached
-//! executor/kicker thus left a permanent `agent-mail-<id>` entry behind.
+//! `schtasks /delete` is REFUSED to the task's own running instance
+//! (ACCESS DENIED to the self-caller; an external caller deletes the same
+//! task fine — measured 2026-12-09), with the executor's stderr discarded
+//! by the task definition. Every detached executor/kicker thus left a
+//! permanent `agent-mail-<id>` entry behind.
 //!
 //! The fix shape: build the task as XML with a real trigger window
 //! (`StartBoundary` in the future, `EndBoundary` past the run's worst case)

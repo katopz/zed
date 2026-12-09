@@ -413,6 +413,89 @@ pub(super) fn end_windows_task(id: &str) {
     }
 }
 
+/// Windows absolute paths: the task-spawned environment's PATH is not
+/// assumed (the executor runs from a Task Scheduler instance whose
+/// environment is not the shell's).
+#[cfg(windows)]
+const SCHTASKS_EXE: &str = r"C:\Windows\System32\schtasks.exe";
+#[cfg(windows)]
+const CMD_EXE: &str = r"C:\Windows\System32\cmd.exe";
+
+/// Retires the one-shot task registration `agent-mail-{id}` (Windows; no-op
+/// elsewhere).
+///
+/// Measured (2026-12-09, the 4090's 197-task sweep): the Task Scheduler
+/// refuses a task deleting its OWN registration while this process is that
+/// task's running instance — the executor's end-of-run delete returns
+/// ACCESS DENIED, while an external caller deleting the same running task
+/// succeeds. The failure was also invisible: the task definition discards
+/// the executor's stderr, so every job silently left its registration
+/// until the trigger's EndBoundary reaped it (up to 73 h).
+///
+/// A direct delete is attempted first — it succeeds from the scheduler's
+/// `executor-died`/`cancelled` sweeps, where the instance is already
+/// gone. When it is denied, a detached helper is left behind: it sleeps
+/// past this process's exit, so the task is no longer running when its
+/// delete fires (an external caller by then). Both outcomes land in the
+/// job's log, which survives the run.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn delete_windows_task(id: &str, log_path: &Path) {
+    #[cfg(not(windows))]
+    {
+        let _ = (id, log_path);
+    }
+    #[cfg(windows)]
+    {
+        let task = format!("agent-mail-{id}");
+        let logged = |line: String| {
+            if let Ok(mut log) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(log, "{line}");
+            }
+        };
+        let denied = match crate::command(SCHTASKS_EXE)
+            .args(["/delete", "/tn", &task, "/f"])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                logged(format!("[jobs] task {task} registration deleted"));
+                None
+            }
+            Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(reason) = denied {
+            // The instance is likely still alive (executor side): defer the
+            // delete past this process's exit. `cmd /c` receives the whole
+            // line as one quoted argument — its own quote handling strips
+            // the outer pair before running it.
+            let helper =
+                format!("timeout /t 5 /nobreak >nul & {SCHTASKS_EXE} /delete /tn {task} /f");
+            match crate::command(CMD_EXE)
+                .args(["/c", &helper])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => logged(format!(
+                    "[jobs] task {task} delete deferred to a detached helper ({reason}); the \
+                     EndBoundary backstop reaps it otherwise"
+                )),
+                Err(error) => logged(format!(
+                    "[jobs] task {task} delete failed ({reason}) and the deferred helper \
+                     refused to spawn ({error}); the EndBoundary backstop reaps it"
+                )),
+            }
+        }
+    }
+}
+
 // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn kill_tree(pid: u32) {

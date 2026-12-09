@@ -32,7 +32,9 @@ mod worktree;
 
 pub use shell::dead_relative_cd_refusal;
 pub use shell::shell_operator_refusal;
-use shell::{effective_cwd, end_windows_task, job_path, kill_tree, shell, shell_command};
+use shell::{
+    delete_windows_task, effective_cwd, end_windows_task, job_path, kill_tree, shell, shell_command,
+};
 use worktree::mirror_column;
 
 const POISON_PROBE_EVERY: Duration = Duration::from_secs(15);
@@ -912,6 +914,19 @@ impl JobTier {
     }
 }
 
+/// The exec task's trigger-window size: the job's own timeout plus an hour
+/// of exit margin, or the blanket 73 h when the job has no timeout (an
+/// unbounded run must never outlive its trigger window — the window may
+/// only close after the instance is gone). The window bounds how long a
+/// FINISHED job's registration can linger; the running instance answers to
+/// the PT72H ExecutionTimeLimit instead.
+pub fn exec_end_boundary(timeout_secs: Option<u64>) -> chrono::Duration {
+    match timeout_secs {
+        Some(secs) => chrono::Duration::seconds(secs as i64 + 3600),
+        None => chrono::Duration::hours(73),
+    }
+}
+
 pub fn job_tier(est_secs: Option<u64>) -> JobTier {
     match est_secs {
         None => JobTier::Hours,
@@ -1485,7 +1500,11 @@ impl Mailroom {
         };
         let start = admit_with(&queue, &running, &capacity, quiet, cooled, &quotas, &policy);
         for id in &start {
-            self.spawn_executor(id)?;
+            let timeout_secs = queue
+                .iter()
+                .find(|spec| &spec.id == id)
+                .and_then(|spec| spec.timeout_secs);
+            self.spawn_executor(id, timeout_secs)?;
         }
         if may_spawn_kicker && start.len() < queue.len() {
             // Jobs left waiting (rig busy, not quiet, cooling down): keep one
@@ -1536,7 +1555,7 @@ impl Mailroom {
                     .ok();
             }
         }
-        self.spawn_detached(&["rig", "kick"], "kicker")
+        self.spawn_detached(&["rig", "kick"], "kicker", None)
     }
 
     /// Body of the kicker: re-run the scheduler until nothing is queued.
@@ -1566,12 +1585,12 @@ impl Mailroom {
         Ok(())
     }
 
-    fn spawn_executor(&self, id: &str) -> Result<()> {
+    fn spawn_executor(&self, id: &str, timeout_secs: Option<u64>) -> Result<()> {
         // Claim before spawning so a second scheduler never starts it twice.
         let queued = self.jobs_dir("queue").join(format!("{id}.json"));
         let starting = self.jobs_dir("running").join(format!("{id}.starting"));
         fs::rename(&queued, &starting)?;
-        if let Err(error) = self.spawn_detached(&["rig", "exec", id], id) {
+        if let Err(error) = self.spawn_detached(&["rig", "exec", id], id, timeout_secs) {
             // Roll the claim back so the job returns to admission instead of
             // stranding in `.starting` — a marker no executor consumed is
             // invisible to the reaper, to `rig status`, and to `rig cancel`.
@@ -1585,7 +1604,7 @@ impl Mailroom {
     /// Starts `agent-mail <args>` outside this process's lifetime.
     // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
     #[allow(clippy::disallowed_methods)]
-    fn spawn_detached(&self, args: &[&str], label: &str) -> Result<()> {
+    fn spawn_detached(&self, args: &[&str], label: &str, timeout_secs: Option<u64>) -> Result<()> {
         // The one gate every launch passes through (executors AND kickers):
         // an embedded host must never fork itself. Issue 040's ghost
         // `zed rig exec <id>` / `zed rig kick` spawner came from exactly this
@@ -1601,21 +1620,23 @@ impl Mailroom {
             // a one-shot scheduled task outlives the session. The XML shape
             // (issue 069) gives the task a trigger window with
             // DeleteExpiredTaskAfter, so the scheduler removes the
-            // registration itself — the admin-gated end-of-job delete no
-            // longer leaves permanent residue. The /run below starts the
-            // work immediately; the trigger is the safety net (a stray re-fire
-            // of `rig exec <id>` on a job that already started is a no-op —
-            // its `.starting` claim file is gone), and StartBoundary stays
-            // beyond the run so the /run instance is never doubled.
+            // registration itself once the window closes. The /run below
+            // starts the work immediately; the trigger is the safety net (a
+            // stray re-fire of `rig exec <id>` on a job that already started
+            // is a no-op — its `.starting` claim file is gone), and
+            // StartBoundary stays beyond the run so the /run instance is
+            // never doubled.
             let now = chrono::Utc::now();
-            // `rig kick` loops until the queue drains (it is re-armed by the
-            // next scheduler pass if the boundary ever catches it — the task
-            // name is fixed, so each spawn overwrites the one entry);
-            // `rig exec <id>` runs the job to its timeout, bounded by the
-            // PT72H execution limit.
+            // The trigger window is sized to the job (exec_end_boundary): it
+            // bounds how long a finished job's registration can linger, while
+            // the PT72H ExecutionTimeLimit — a separate setting — governs the
+            // running instance. `rig kick` loops until the queue drains (it
+            // is re-armed by the next scheduler pass if the boundary ever
+            // catches it — the task name is fixed, so each spawn overwrites
+            // the one entry).
             let end_boundary = match args.get(1) {
                 Some(&"kick") => now + chrono::Duration::hours(8),
-                _ => now + chrono::Duration::hours(73),
+                _ => now + exec_end_boundary(timeout_secs),
             };
             let task = windows_task::OneShotTask {
                 action: format!("\"{}\"", binary.display()),
@@ -2067,28 +2088,6 @@ impl Mailroom {
             fs::write(self.jobs_dir("last_exclusive_end"), now()).ok();
         }
         self.finish(record, outcome.0, outcome.1, &record_path);
-        if cfg!(windows) {
-            // Best-effort: with the issue-069 task shape the scheduler
-            // deletes the registration itself at the EndBoundary, so a
-            // failed delete here is residue-with-an-expiry-date — but it
-            // must not stay silent, or boxes accumulate tasks unnoticed.
-            match crate::command("schtasks")
-                .args(["/delete", "/tn", &format!("agent-mail-{id}"), "/f"])
-                .stderr(Stdio::piped())
-                .stdout(Stdio::null())
-                .status()
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => eprintln!(
-                    "[jobs] schtasks /delete agent-mail-{id} failed: {status}; the task \
-                     self-expires via its EndBoundary"
-                ),
-                Err(error) => eprintln!(
-                    "[jobs] schtasks /delete agent-mail-{id} failed: {error}; the task \
-                     self-expires via its EndBoundary"
-                ),
-            }
-        }
         self.schedule_jobs().ok();
         Ok(())
     }
@@ -2258,6 +2257,11 @@ impl Mailroom {
         if let Some(key) = record.spec.referee_key() {
             self.release_key_remote(&key, &summary).ok();
         }
+        // Every completion path converges here: retire the task
+        // registration (the executor's own delete is denied while it is
+        // the running instance — a deferred helper lands it after exit;
+        // see delete_windows_task).
+        delete_windows_task(&id, &log_path);
     }
 
     /// Posts a verify run's produced-vs-verified row to the orchestrator's

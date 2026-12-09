@@ -3262,3 +3262,17 @@ fn t7b_a_kicker_pid_without_a_heartbeat_is_stale_even_when_the_pid_is_live() {
         "a reused/hung pid past the heartbeat window must be replaced"
     );
 }
+
+#[test]
+fn exec_trigger_window_binds_to_the_job_timeout() {
+    use super::exec_end_boundary;
+    // A timed job's registration lingers at most its own timeout plus the
+    // exit margin — never the blanket 73 h (the 4090's 197-task flood).
+    assert_eq!(
+        exec_end_boundary(Some(600)),
+        chrono::Duration::seconds(600 + 3600)
+    );
+    // An unbounded run must never outlive its trigger window, so no
+    // timeout keeps the old blanket.
+    assert_eq!(exec_end_boundary(None), chrono::Duration::hours(73));
+}
