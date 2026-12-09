@@ -914,17 +914,17 @@ impl JobTier {
     }
 }
 
-/// The exec task's trigger-window size: the job's own timeout plus an hour
-/// of exit margin, or the blanket 73 h when the job has no timeout (an
-/// unbounded run must never outlive its trigger window — the window may
-/// only close after the instance is gone). The window bounds how long a
-/// FINISHED job's registration can linger; the running instance answers to
-/// the PT72H ExecutionTimeLimit instead.
-pub fn exec_end_boundary(timeout_secs: Option<u64>) -> chrono::Duration {
-    match timeout_secs {
-        Some(secs) => chrono::Duration::seconds(secs as i64 + 3600),
-        None => chrono::Duration::hours(73),
-    }
+/// The exec task's trigger-window size, a constant: the window is only the
+/// START safety net (it must be alive at StartBoundary so a /run that
+/// failed to take still fires); it never bounds the running instance —
+/// deleting an expired registration does NOT stop a live instance
+/// (measured 2026-12-09: a ping kept running after its window closed and
+/// the registration was reaped). The instance answers to the PT72H
+/// ExecutionTimeLimit, a separate setting. Thirty minutes bounds how long
+/// a finished job's registration can linger — the 73 h blanket was the
+/// 4090's 197-task flood.
+pub fn exec_end_boundary() -> chrono::Duration {
+    chrono::Duration::minutes(30)
 }
 
 pub fn job_tier(est_secs: Option<u64>) -> JobTier {
@@ -1500,11 +1500,7 @@ impl Mailroom {
         };
         let start = admit_with(&queue, &running, &capacity, quiet, cooled, &quotas, &policy);
         for id in &start {
-            let timeout_secs = queue
-                .iter()
-                .find(|spec| &spec.id == id)
-                .and_then(|spec| spec.timeout_secs);
-            self.spawn_executor(id, timeout_secs)?;
+            self.spawn_executor(id)?;
         }
         if may_spawn_kicker && start.len() < queue.len() {
             // Jobs left waiting (rig busy, not quiet, cooling down): keep one
@@ -1555,7 +1551,7 @@ impl Mailroom {
                     .ok();
             }
         }
-        self.spawn_detached(&["rig", "kick"], "kicker", None)
+        self.spawn_detached(&["rig", "kick"], "kicker")
     }
 
     /// Body of the kicker: re-run the scheduler until nothing is queued.
@@ -1585,12 +1581,12 @@ impl Mailroom {
         Ok(())
     }
 
-    fn spawn_executor(&self, id: &str, timeout_secs: Option<u64>) -> Result<()> {
+    fn spawn_executor(&self, id: &str) -> Result<()> {
         // Claim before spawning so a second scheduler never starts it twice.
         let queued = self.jobs_dir("queue").join(format!("{id}.json"));
         let starting = self.jobs_dir("running").join(format!("{id}.starting"));
         fs::rename(&queued, &starting)?;
-        if let Err(error) = self.spawn_detached(&["rig", "exec", id], id, timeout_secs) {
+        if let Err(error) = self.spawn_detached(&["rig", "exec", id], id) {
             // Roll the claim back so the job returns to admission instead of
             // stranding in `.starting` — a marker no executor consumed is
             // invisible to the reaper, to `rig status`, and to `rig cancel`.
@@ -1604,7 +1600,7 @@ impl Mailroom {
     /// Starts `agent-mail <args>` outside this process's lifetime.
     // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
     #[allow(clippy::disallowed_methods)]
-    fn spawn_detached(&self, args: &[&str], label: &str, timeout_secs: Option<u64>) -> Result<()> {
+    fn spawn_detached(&self, args: &[&str], label: &str) -> Result<()> {
         // The one gate every launch passes through (executors AND kickers):
         // an embedded host must never fork itself. Issue 040's ghost
         // `zed rig exec <id>` / `zed rig kick` spawner came from exactly this
@@ -1627,16 +1623,16 @@ impl Mailroom {
             // StartBoundary stays beyond the run so the /run instance is
             // never doubled.
             let now = chrono::Utc::now();
-            // The trigger window is sized to the job (exec_end_boundary): it
-            // bounds how long a finished job's registration can linger, while
+            // The trigger window is the START safety net only
+            // (exec_end_boundary): it never bounds the running instance, so a
+            // finished job's registration lingers at most 30 minutes while
             // the PT72H ExecutionTimeLimit — a separate setting — governs the
-            // running instance. `rig kick` loops until the queue drains (it
-            // is re-armed by the next scheduler pass if the boundary ever
-            // catches it — the task name is fixed, so each spawn overwrites
-            // the one entry).
+            // run. `rig kick` loops until the queue drains (it is re-armed by
+            // the next scheduler pass if the boundary ever catches it — the
+            // task name is fixed, so each spawn overwrites the one entry).
             let end_boundary = match args.get(1) {
                 Some(&"kick") => now + chrono::Duration::hours(8),
-                _ => now + exec_end_boundary(timeout_secs),
+                _ => now + exec_end_boundary(),
             };
             let task = windows_task::OneShotTask {
                 action: format!("\"{}\"", binary.display()),
