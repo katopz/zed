@@ -372,6 +372,15 @@ pub fn scan_open_work(
             if !tracked_repo(&repo_name) || exclude_repos.contains(&repo_name) {
                 continue;
             }
+            // A workspace root carries non-repo FILES that share the tracked
+            // name prefix (`E:\git\riir-train-sync.cmd`, stray `*.db`): a
+            // fetch spawned into a file's path fails loud every tick, and the
+            // 4090's roots grew several (issue 111 probe noise). Fixtures
+            // (test repos without `.git`) stay directories, so a dir check
+            // only — never a `.git` requirement here.
+            if !repo.path().is_dir() {
+                continue;
+            }
             scanned.push((repo_name, repo.path()));
         }
         refresh_origins(
@@ -960,6 +969,33 @@ mod tests {
         fs::write(&stale_path, serde_json::to_vec(&old).unwrap()).unwrap();
         let ends = recent_thread_ends(&room, chrono::Utc::now(), THREAD_END_WINDOW);
         assert!(ends.iter().all(|end| end.session != "sess-old"));
+    }
+
+    #[test]
+    fn scan_open_work_skips_prefix_named_files() {
+        // issue 111: a workspace root holds FILES that match the tracked
+        // prefix (`riir-train-sync.cmd`, `seal-online-remaster_checkout.db`);
+        // the scan treats only directories as repos — a fetch spawned into a
+        // file's path fails loud every tick.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("git");
+        let repo = root.join("riir-infer");
+        fs::create_dir_all(repo.join(".issues")).unwrap();
+        fs::write(
+            repo.join(".issues/001_open.md"),
+            "# one\nStatus: open\n\n- [ ] real item",
+        )
+        .unwrap();
+        fs::write(root.join("riir-infer-sync.cmd"), "@echo off\n").unwrap();
+        fs::write(root.join("riir-parity-run.cmd"), "@echo off\n").unwrap();
+        fs::write(root.join("seal-online-remaster_checkout.db"), "sqlite").unwrap();
+        let work = scan_open_work(
+            std::slice::from_ref(&root),
+            chrono::Utc::now(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(work.len(), 1, "only the real repo dir is scanned: {work:?}");
+        assert_eq!(work[0].file, "001_open.md");
     }
 
     #[test]
