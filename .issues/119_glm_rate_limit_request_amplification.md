@@ -1,5 +1,5 @@
 # 119 — GLM rate limits this week: overflow forks amplify requests into an exhausted quota
-**Status:** FIXED in the commit that adds this file — awaiting live confirmation (amo/m3 install)
+**Status:** FIXED in 29afdcc4b8 — awaiting live confirmation (amo/m3 install)
 
 ## Evidence (amo Zed.log, 2026-12-10 14:15–14:42)
 - Keys: Primary `retry_after 9226s` (5h window), Tertiary `433695s` (~5 days), Quaternary `157450s` (~1.8 days): weekly quota exhaustion, so every wasted request counts.
