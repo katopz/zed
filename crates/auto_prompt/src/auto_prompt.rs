@@ -1392,6 +1392,25 @@ pub fn wake_parks_turn(last_assistant_message: Option<&str>) -> bool {
     !looks_like_voluntary_summary(text) || summary_declares_terminal(Some(text))
 }
 
+/// Whether a native thread's last request ran over the overflow gate while
+/// its current turn carries no voluntary Summary (i118). Such a stop owes the
+/// overflow Phase 1 summary request: it must never park on a wake or halt the
+/// chain silently, or the thread sits idle over the gate until a human types.
+pub fn overflow_owes_summary(
+    thread: &acp_thread::AcpThread,
+    max_context_tokens: usize,
+    cx: &App,
+) -> bool {
+    let over_gate = thread
+        .token_usage()
+        .is_some_and(|usage| usage.input_tokens as usize > max_context_tokens);
+    over_gate
+        && !thread
+            .last_assistant_message_text(cx)
+            .as_deref()
+            .is_some_and(looks_like_voluntary_summary)
+}
+
 /// The line a continuation carries when the thread armed a wake but its
 /// Summary still lists other open work.
 pub fn wake_covers_own_item_note(due: impl std::fmt::Display) -> String {
@@ -1791,8 +1810,11 @@ fn decide_precheck(
             "[auto_prompt::decide] plan scoreboard: checked task count regressed since the last round"
         );
     }
+    // A mail-started turn is no chained hop: its runtime and output say
+    // nothing about a crash loop or an idle chain (i118).
     let made_progress = chain::turn_made_progress(thread.read(cx).entries())
-        || matches!(plan_progress, Some(chain::PlanProgress::Advanced { .. }));
+        || matches!(plan_progress, Some(chain::PlanProgress::Advanced { .. }))
+        || thread.read(cx).latest_submission_was_mail();
     // Chain KPIs (issue 057): count new `request_verdict` tool upserts this
     // turn so the stop log carries the observed verdict turnaround.
     let verdict_ids: Vec<String> = thread
@@ -1830,7 +1852,23 @@ fn decide_precheck(
         turn.idle_turns
     );
 
-    if turn.near_instant_turns >= chain::NEAR_INSTANT_LIMIT {
+    let owes_overflow_summary =
+        overflow_owes_summary(thread.read(cx), config.max_context_tokens, cx);
+    if owes_overflow_summary
+        && (turn.near_instant_turns >= chain::NEAR_INSTANT_LIMIT
+            || turn.idle_turns > config.max_iterations)
+    {
+        log::warn!(
+            "[auto_prompt::decide] chain halt overridden: the thread is over the overflow gate with no Summary in this turn — requesting it before any stop (session={session_id_str})"
+        );
+        debug_log::write_log(
+            "overflow_owes_summary",
+            serde_json::json!({
+                "near_instant_turns": turn.near_instant_turns,
+                "idle_turns": turn.idle_turns,
+            }),
+        );
+    } else if turn.near_instant_turns >= chain::NEAR_INSTANT_LIMIT {
         log::warn!(
             "[auto_prompt::decide] {} chained hop(s) in a row finished under {}s — the worker is dying on its first turn, halting the chain",
             turn.near_instant_turns,
@@ -1848,7 +1886,7 @@ fn decide_precheck(
         return DecidePrecheck::Decision(AutoPromptDecision::NoAction);
     }
 
-    if turn.idle_turns > config.max_iterations {
+    if !owes_overflow_summary && turn.idle_turns > config.max_iterations {
         log::info!(
             "[auto_prompt::decide] {} turns in a row without progress (max {}), stopping chain",
             turn.idle_turns,

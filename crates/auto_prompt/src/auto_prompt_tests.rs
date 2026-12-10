@@ -4144,3 +4144,66 @@ fn a_rewrapped_handoff_drops_the_previous_hops_stamp() {
     let last_only = with_first_prompt_context("go".to_string(), None, None, Some("last words"));
     assert!(last_only.starts_with("## 1. Last Assistant Message\n\n> **Handoff provenance:**"));
 }
+
+/// i118: a mail turn that ended on one tool call over the overflow gate. The
+/// earlier turn's `## Summary … <stop>` must not stand in for this stop, and
+/// the stop owes the overflow Summary request instead of parking or halting.
+#[gpui::test]
+async fn bare_mail_turn_over_the_gate_owes_the_overflow_summary(cx: &mut gpui::TestAppContext) {
+    use agent_client_protocol::schema::v1 as acp_v1;
+
+    const GATE: usize = 320_000;
+    let project = crate::chain::test_project(cx).await;
+    let thread = crate::chain::stub_thread_from_steps(vec![None], &project, cx).await;
+    let stale_summary = "## Summary\n(1) Original task: x\n(2) Accomplished: y\n(3) What remains: NOTHING\n(4) Active plan state: none\n(5) Suggested next actions: none\n\n<stop>";
+    let over_gate = acp_thread::TokenUsage {
+        max_tokens: 1_000_000,
+        used_tokens: 536_128,
+        input_tokens: 536_128,
+        output_tokens: 100,
+        max_output_tokens: None,
+    };
+    thread.update(cx, |thread, cx| {
+        thread.push_assistant_content_block(stale_summary.into(), false, cx);
+        thread.push_user_content_block(
+            None,
+            "<agent_message>note to self</agent_message>".into(),
+            cx,
+        );
+        thread
+            .upsert_tool_call(
+                acp_v1::ToolCall::new("diff", "git diff --stat")
+                    .kind(acp_v1::ToolKind::Execute)
+                    .status(acp_v1::ToolCallStatus::Completed),
+                cx,
+            )
+            .expect("tool call upsert");
+        thread.update_token_usage(Some(over_gate.clone()), cx);
+    });
+
+    thread.read_with(cx, |thread, cx| {
+        assert_eq!(
+            thread.last_assistant_message_text(cx),
+            None,
+            "a tool-only turn has no message of its own"
+        );
+        assert!(overflow_owes_summary(thread, GATE, cx));
+        assert!(
+            !overflow_owes_summary(thread, 600_000, cx),
+            "under the gate nothing is owed"
+        );
+    });
+
+    // A Summary written in the current turn settles the debt.
+    thread.update(cx, |thread, cx| {
+        thread.push_assistant_content_block(stale_summary.into(), false, cx);
+    });
+    thread.read_with(cx, |thread, cx| {
+        assert!(
+            thread
+                .last_assistant_message_text(cx)
+                .is_some_and(|text| text.contains("## Summary"))
+        );
+        assert!(!overflow_owes_summary(thread, GATE, cx));
+    });
+}

@@ -234,10 +234,13 @@ pub(crate) struct MailboxDelivery {
 
 impl MailboxDelivery {
     pub(crate) fn start(self, cx: &mut App) -> Task<Result<acp::StopReason>> {
-        if self.fyi_only {
-            self.acp_thread
-                .update(cx, |thread, _| thread.mark_next_submission_fyi_mail());
-        }
+        let fyi_only = self.fyi_only;
+        self.acp_thread.update(cx, |thread, _| {
+            thread.mark_next_submission_mail();
+            if fyi_only {
+                thread.mark_next_submission_fyi_mail();
+            }
+        });
         let connection = self
             .acp_thread
             .read(cx)

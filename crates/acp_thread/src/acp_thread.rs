@@ -3608,6 +3608,11 @@ pub struct AcpThread {
     /// Fork: the latest submission was an all-fyi mail delivery. Any other
     /// submission (the user, auto_prompt, mail that expects a reply) clears it.
     latest_submission_fyi_mail: bool,
+    /// Fork: the next submission is a mail delivery of any mode.
+    next_submission_mail: bool,
+    /// Fork: the latest submission was a mail delivery (i118): its turn was
+    /// started by mail, not by a chained auto_prompt hop.
+    latest_submission_mail: bool,
     api_error: fork::TurnApiError,
     /// Fork: the turn adopted from zed-agentd's turn state (`fork.rs`).
     detached_turn: Option<u32>,
@@ -3981,6 +3986,8 @@ impl AcpThread {
             waiting_for_mail: false,
             next_submission_fyi_mail: false,
             latest_submission_fyi_mail: false,
+            next_submission_mail: false,
+            latest_submission_mail: false,
             api_error: fork::TurnApiError::default(),
             detached_turn: None,
             local_execution_error: None,
@@ -4318,6 +4325,18 @@ impl AcpThread {
         self.latest_submission_fyi_mail
     }
 
+    /// Fork: marks the next submission as a mail delivery (any mode).
+    pub fn mark_next_submission_mail(&mut self) {
+        self.next_submission_mail = true;
+    }
+
+    /// Fork: whether the latest submission was a mail delivery. A turn mail
+    /// started is no chained hop, so its runtime says nothing about a crash
+    /// loop (i118).
+    pub fn latest_submission_was_mail(&self) -> bool {
+        self.latest_submission_mail
+    }
+
     pub fn local_execution_error(&self) -> Option<&Arc<anyhow::Error>> {
         self.local_execution_error.as_ref()
     }
@@ -4508,6 +4527,7 @@ impl AcpThread {
         cx: &mut Context<Self>,
     ) -> SubmissionId {
         self.latest_submission_fyi_mail = std::mem::take(&mut self.next_submission_fyi_mail);
+        self.latest_submission_mail = std::mem::take(&mut self.next_submission_mail);
         let id = self.submissions.register(content);
         cx.emit(AcpThreadEvent::SubmissionUpdated(id));
         cx.notify();

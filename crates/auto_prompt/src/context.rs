@@ -481,6 +481,9 @@ impl AutoPromptContext {
                         trailing_assistant_chunks.extend(assistant_chunk_sources(&msg.chunks, cx));
                     }
                     _ if in_trailing_run => break,
+                    // Turn-scoped (i118): a tool-only turn has no message of
+                    // its own, and an earlier turn's must not stand in for it.
+                    AgentThreadEntry::UserMessage(_) => break,
                     _ => {}
                 }
             }
@@ -549,6 +552,7 @@ impl AutoPromptContext {
             self.messages
                 .iter()
                 .rev()
+                .take_while(|m| !matches!(m.role, ContextMessageRole::User))
                 .find(|m| matches!(m.role, ContextMessageRole::Assistant))
                 .map(|m| m.content.as_str())
         })
@@ -737,6 +741,7 @@ fn join_trailing_assistant_messages(messages: &[ContextMessage]) -> Option<Strin
     let mut chunks: Vec<&str> = messages
         .iter()
         .rev()
+        .take_while(|m| !matches!(m.role, ContextMessageRole::User))
         .skip_while(|m| !matches!(m.role, ContextMessageRole::Assistant))
         .take_while(|m| matches!(m.role, ContextMessageRole::Assistant))
         .map(|m| m.content.as_str())

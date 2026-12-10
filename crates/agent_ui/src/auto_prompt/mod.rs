@@ -1327,6 +1327,10 @@ pub fn on_manual_auto_prompt(
 /// cannot stall a frame. A manual click additionally marks the active thread
 /// `Processing` synchronously below, so the very next paint shows feedback
 /// while the decision is being computed.
+fn is_claude_agent_thread(thread: &acp_thread::AcpThread) -> bool {
+    thread.connection().agent_id().as_ref() == CLAUDE_AGENT_ID
+}
+
 fn run_auto_prompt(
     conversation_view: &crate::ConversationView,
     thread: &gpui::Entity<acp_thread::AcpThread>,
@@ -1433,11 +1437,22 @@ fn run_auto_prompt(
             .and_then(|inboxes| inboxes.live_inbox(&session_id))
             .map(str::to_string)
             .unwrap_or_else(|| agent::native_thread_mail_name(&session_id));
+        // An overflowed native thread owes its Summary and fork first (i118):
+        // a wake landing in a full window resumes nothing useful.
+        let owes_overflow_summary = !is_claude_agent_thread(thread.read(cx))
+            && auto_prompt::overflow_owes_summary(
+                thread.read(cx),
+                auto_prompt::load_config_cached()
+                    .unwrap_or_default()
+                    .max_context_tokens,
+                cx,
+            );
         WakeGate {
             session_id: session_id.to_string(),
             inbox,
             cwd,
-            parks: auto_prompt::wake_parks_turn(last_assistant_message.as_deref()),
+            parks: !owes_overflow_summary
+                && auto_prompt::wake_parks_turn(last_assistant_message.as_deref()),
             last_assistant_message,
             registry_wake,
         }
@@ -1469,7 +1484,7 @@ fn run_auto_prompt(
     // Route to the isolated Claude path for ACP Claude agents. Claude Code
     // manages its own context/compaction — it must never hit the native
     // ContextOverflow / summarize / new-thread flow (see claude_agent.rs).
-    let is_claude_agent = thread.read(cx).connection().agent_id().as_ref() == CLAUDE_AGENT_ID;
+    let is_claude_agent = is_claude_agent_thread(thread.read(cx));
     let is_claude_agent_for_task = is_claude_agent;
 
     let mut profile_id = conversation_view
@@ -1579,6 +1594,17 @@ fn run_auto_prompt(
         match decision {
             auto_prompt::AutoPromptDecision::NoAction => {
                 log::info!("[auto_prompt] NoAction - taking no action");
+                // Nothing continues this thread now, so the orchestrator
+                // watchdog may nudge it again (i118: a dropped stop sat dead
+                // for 10.5 h under the 6 h ownership stamp).
+                if let Ok(session_id) =
+                    cx.update(|_window, cx| thread.read(cx).session_id().to_string())
+                {
+                    cx.background_spawn(async move {
+                        agent_mail::watch::release_auto_prompt_owned(&session_id).log_err();
+                    })
+                    .detach();
+                }
                 // The caller stored this (now finished) task in
                 // `_auto_prompt_task`; clear it so a later user message
                 // doesn't mistake the completed decision for a live one.

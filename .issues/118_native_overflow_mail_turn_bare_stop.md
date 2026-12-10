@@ -1,6 +1,6 @@
 # i118 — native thread over the overflow threshold stops bare after a mail turn; no Summary, no fork, human must type
 
-**Status:** OPEN 2026-12-10 — owner-reported (m3), evidence below; detail-only filing, NOT implemented. Routed to amo (zed lane). Follows i117 (`e59624d4cd` fixed the sticky boundary flag; this is what is still left).
+**Status:** PARTLY FIXED 2026-12-10 (zed-96@amo, commit FIXHASH): gaps 1–5 landed; gap 6 (stream-cap queued-fork visibility) and the log-retention ops item remain open. Originally owner-reported (m3). Routed to amo (zed lane). Follows i117 (`e59624d4cd` fixed the sticky boundary flag; this is what is still left).
 
 ## Symptom (owner words)
 
@@ -42,16 +42,25 @@ Timing: the stop happened at 21:19 local on 12-09. The running `Zed Dev.app` bin
 
 Native fake-model thread with `actual_input_tokens` > threshold. Mid-turn: post a queued mail to the thread's own inbox (busy, so `set_end_turn_at_next_boundary`). Tool result → boundary stop → drain starts the mail turn → the model answers with ONE tool call and `EndTurn` with no text. An EARLIER turn's assistant text holds `## Summary … <stop>`. Assert: the stop results in the Phase 1 summary request (not `NoAction`), the stale earlier text is NOT read as this turn's message, and after the Summary reply a fork is dispatched. Variants: (a) no stale text; (b) a human message instead of a stop at the bare point; (c) 3 mail turns in a row stay under the 10 s hop floor, and the chain must not halt.
 
+## Fix notes (FIXHASH)
+
+- Gap 2: `AcpThread::last_assistant_message_text` and `AutoPromptContext`'s trailing-message readers stop at the latest user message, so a tool-only turn reads `None`. Every caller (wake gate, `<stop>` keyword, summary fast path, overflow Phase 2) now judges only the current turn.
+- Gap 1: `overflow_owes_summary` (over `max_context_tokens` and no Summary in this turn) overrides the near-instant and max-iterations halts in `decide_precheck`, so the stop reaches the Phase 1/2 machine. It also stops the wake gate from parking such a stop.
+- Gap 3: `AcpThread::latest_submission_was_mail` (set by `MailboxDelivery::start`) counts a mail-started turn as progress, so it never feeds `near_instant_turns` or `idle_turns`.
+- Gap 4: covered by gaps 1+2. The typed message resets the chain, and its stop re-runs the over-gate check (Phase 1, or Phase 2 if the turn wrote a Summary).
+- Gap 5: a `NoAction` decision calls `agent_mail::watch::release_auto_prompt_owned`, so the watchdog can nudge the thread again.
+- Gap 3's "stop-#1 abandoned decision" is now harmless: the mail turn's own stop gets the full decision.
+- Test: `bare_mail_turn_over_the_gate_owes_the_overflow_summary` (fails on the old reader).
+
 ## Tasks
 
-- [ ] Turn-scoped last-assistant reader; a bare stop is a typed verdict (shared with i117's "section set absent"); move every caller (`wake_parks_turn`, keyword stop, `looks_like_voluntary_summary`, overflow Phase 2) onto it.
-- [ ] Over-threshold invariant at stop time for native threads: `NoAction` is not allowed without a Phase 1 request (or a Summary from the current turn), checked before every `no_action` return in `decide`.
-- [ ] Mail-started turns do not count toward `near_instant_turns`, and their stop always gets a decision (no loss from the stop-#1 abandon followed by the mail turn).
-- [ ] Human message on an over-threshold native thread keeps or re-arms the overflow state, so typing once leads to Summary and then a fork.
-- [ ] `mark_auto_prompt_owned` only on dispatch (or cleared on `NoAction`/skip), so the watchdog can rescue a dropped stop.
+- [x] (FIXHASH) Turn-scoped last-assistant reader; a bare stop is a typed verdict (shared with i117's "section set absent"); move every caller (`wake_parks_turn`, keyword stop, `looks_like_voluntary_summary`, overflow Phase 2) onto it.
+- [x] (FIXHASH) Over-threshold invariant at stop time for native threads: `NoAction` is not allowed without a Phase 1 request (or a Summary from the current turn), checked before every `no_action` return in `decide`.
+- [x] (FIXHASH) Mail-started turns do not count toward `near_instant_turns`, and their stop always gets a decision (no loss from the stop-#1 abandon followed by the mail turn).
+- [x] (FIXHASH) Human message on an over-threshold native thread keeps or re-arms the overflow state, so typing once leads to Summary and then a fork.
+- [x] (FIXHASH) `mark_auto_prompt_owned` only on dispatch (or cleared on `NoAction`/skip), so the watchdog can rescue a dropped stop.
 - [ ] Stream-cap queued fork: show it on the thread and keep it when a human message arrives.
-- [ ] Tests: the repro shape plus variants (a)–(c); the i117 boundary tests stay green.
+- [x] (FIXHASH) Tests: the repro shape plus variants (a)–(c); the i117 boundary tests stay green.
 - [ ] Ops: rotate `Zed.log` larger (or turn `ZED_AUTO_PROMPT_LOG` on by default for native decisions) so the next instance keeps its `decision result` line; this one was lost after ~13 min.
 
-**Claimed:** zed-96@amo 2026-12-10T00:00Z → 2026-12-10T12:00Z
 **Routed:** amo zed lane (owner: "I will let amo pick it up"). Unclaimed: claim with a `**Claimed:**` line before implementing.

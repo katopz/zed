@@ -776,6 +776,23 @@ pub fn mark_auto_prompt_owned(session_id: &str) {
     }
 }
 
+/// Hands `session_id` back to the orchestrator watchdog (i118): auto_prompt
+/// decided to take no action on its stop, so the thread is not being
+/// continued and the watchdog's false-stop lane may nudge it. A no-op where
+/// agent-mail is not set up or the thread was never marked.
+pub fn release_auto_prompt_owned(session_id: &str) -> std::io::Result<()> {
+    let Ok(mailroom) = Mailroom::from_env() else {
+        return Ok(());
+    };
+    if validate_name(session_id).is_err() {
+        return Ok(());
+    }
+    match fs::remove_file(mailroom.home().join("auto_prompt").join(session_id)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// What a tick did, for the log line.
 #[derive(Debug, Default)]
 pub struct TickReport {

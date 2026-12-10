@@ -11,10 +11,16 @@ use gpui::{App, Context, SharedString, Task};
 use itertools::Itertools as _;
 
 impl AcpThread {
-    /// Returns the text content of the last assistant message, if any.
-    /// Used to extract a subagent's final output after a retry.
+    /// Returns the text of the newest assistant message in the CURRENT turn
+    /// (after the latest user message), if any. A turn that ended on a tool
+    /// result with no text returns `None`: an earlier turn's message must
+    /// never be judged as this stop's (i118 — a stale `<stop>` or Summary
+    /// silently ended chains).
     pub fn last_assistant_message_text(&self, cx: &App) -> Option<String> {
         for entry in self.entries.iter().rev() {
+            if matches!(entry, AgentThreadEntry::UserMessage(_)) {
+                return None;
+            }
             if let AgentThreadEntry::AssistantMessage(message) = entry {
                 let text: String = message
                     .chunks

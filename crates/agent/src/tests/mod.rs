@@ -9859,7 +9859,9 @@ async fn test_boundary_flag_set_after_last_boundary_does_not_leak_into_next_turn
     } = setup(cx, TestModel::Fake).await;
 
     let mut events = thread
-        .update(cx, |thread, cx| thread.send(ClientUserMessageId::new(), ["Hi"], cx))
+        .update(cx, |thread, cx| {
+            thread.send(ClientUserMessageId::new(), ["Hi"], cx)
+        })
         .unwrap();
     cx.run_until_parked();
 
