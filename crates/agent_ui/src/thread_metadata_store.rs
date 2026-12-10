@@ -88,12 +88,45 @@ pub(crate) fn run_thread_metadata_migrations(connection: &db::sqlez::connection:
 /// A native thread's continuation link change, as agent-mail inbox names.
 #[derive(Debug, PartialEq, Eq)]
 struct MailForwardChange {
-    /// The thread's own inbox.
-    inbox: String,
+    /// The thread's own session (its inbox is resolved at sync time).
+    session: acp::SessionId,
     /// The predecessor it no longer continues (its forward is dropped).
-    unlinked: Option<String>,
+    unlinked: Option<acp::SessionId>,
     /// The predecessor it now continues (that inbox forwards here).
-    linked: Option<String>,
+    linked: Option<acp::SessionId>,
+}
+
+/// A thread's continuation state as `save` found it before writing (issue
+/// 122). The session is part of it: a continuation is first saved as a draft
+/// with no session id, so the link lands before the thread has an inbox, and
+/// the forward has to fire on the save that first gives it one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LinkSnapshot {
+    session_known: bool,
+    linked: Option<acp::SessionId>,
+}
+
+impl LinkSnapshot {
+    fn of(metadata: Option<&ThreadMetadata>) -> Self {
+        metadata.map_or_else(Self::default, |thread| Self {
+            session_known: thread.session_id.is_some(),
+            linked: thread.continued_from_session_id.clone(),
+        })
+    }
+}
+
+/// Every inbox name `session` answers mail at: its derived `zed-<id>`, plus
+/// the name it was mail-spawned under (`boss`, `katgpt-rs-14`, ...) while it
+/// is live. Without the second, an overflowed mail lane kept its named inbox
+/// and every wake landed on the full thread, which forked again (issue 122).
+fn session_inboxes(session: &acp::SessionId, cx: &App) -> Vec<String> {
+    let native = agent::native_thread_mail_name(session);
+    let live = cx
+        .try_global::<agent::MailInboxes>()
+        .and_then(|inboxes| inboxes.live_inbox(session))
+        .filter(|name| *name != native)
+        .map(str::to_string);
+    std::iter::once(native).chain(live).collect()
 }
 
 pub fn init(cx: &mut App) {
@@ -755,70 +788,74 @@ impl ThreadMetadataStore {
 
     pub fn save(&mut self, metadata: ThreadMetadata, cx: &mut Context<Self>) {
         let thread_id = metadata.thread_id;
-        let linked_before = self
-            .entry(thread_id)
-            .and_then(|existing| existing.continued_from_session_id.clone());
+        let before = LinkSnapshot::of(self.entry(thread_id));
         self.save_internal(metadata);
-        self.sync_mail_forward(thread_id, linked_before, cx);
+        self.sync_mail_forward(thread_id, before, cx);
         cx.notify();
     }
 
-    /// What a save changed in a native thread's continuation link, as inbox
-    /// names: `None` when nothing mail-relevant changed.
+    /// What a save changed in a native thread's continuation link: `None`
+    /// when nothing mail-relevant changed. A thread whose session became
+    /// known on this save counts its whole link as new.
     fn mail_forward_change(
         &self,
         thread_id: ThreadId,
-        linked_before: Option<acp::SessionId>,
+        before: LinkSnapshot,
     ) -> Option<MailForwardChange> {
         let thread = self.entry(thread_id)?;
-        let linked_after = thread.continued_from_session_id.clone();
-        if linked_after == linked_before || thread.agent_id != *ZED_AGENT_ID {
+        if thread.agent_id != *ZED_AGENT_ID {
             return None;
         }
-        let session_id = thread.session_id.as_ref()?;
-        let native_inbox = |session: acp::SessionId| {
+        let session = thread.session_id.clone()?;
+        let linked_after = thread.continued_from_session_id.clone();
+        let linked_before = before.linked.filter(|_| before.session_known);
+        if linked_after == linked_before {
+            return None;
+        }
+        let native = |session: acp::SessionId| {
             self.entry_by_session(&session)
                 .is_some_and(|source| source.agent_id == *ZED_AGENT_ID)
-                .then(|| agent::native_thread_mail_name(&session))
+                .then_some(session)
         };
         Some(MailForwardChange {
-            inbox: agent::native_thread_mail_name(session_id),
-            unlinked: linked_before.and_then(native_inbox),
-            linked: linked_after.and_then(native_inbox),
+            session,
+            unlinked: linked_before.and_then(native),
+            linked: linked_after.and_then(native),
         })
     }
 
     /// Keeps agent-mail routing in step with continuation links between
     /// native threads: once a thread continues another (its context ran
-    /// out), the old thread's inbox forwards to the new one, so mail and
-    /// wakes reach the thread doing the work instead of piling onto the full
-    /// one. Promoting the thread out of the chain drops the forward again.
-    fn sync_mail_forward(
-        &self,
-        thread_id: ThreadId,
-        linked_before: Option<acp::SessionId>,
-        cx: &mut Context<Self>,
-    ) {
+    /// out), every inbox of the old thread forwards to the new one, so mail
+    /// and wakes reach the thread doing the work instead of piling onto the
+    /// full one. Promoting the thread out of the chain drops the forwards.
+    fn sync_mail_forward(&self, thread_id: ThreadId, before: LinkSnapshot, cx: &mut Context<Self>) {
         // Tests must never touch the real `~/.agent-mail` (the mail bridge
         // gates the same way).
         if cfg!(any(test, feature = "test-support")) {
             return;
         }
-        let Some(MailForwardChange {
-            inbox,
-            unlinked,
-            linked,
-        }) = self.mail_forward_change(thread_id, linked_before)
-        else {
+        let Some(change) = self.mail_forward_change(thread_id, before) else {
             return;
         };
+        let inbox = session_inboxes(&change.session, cx)
+            .pop()
+            .unwrap_or_else(|| agent::native_thread_mail_name(&change.session));
+        let unlinked = change
+            .unlinked
+            .map(|session| session_inboxes(&session, cx))
+            .unwrap_or_default();
+        let linked = change
+            .linked
+            .map(|session| session_inboxes(&session, cx))
+            .unwrap_or_default();
         cx.background_spawn(async move {
             let mailroom = agent_mail::Mailroom::from_env()?;
-            if let Some(from) = unlinked {
+            for from in unlinked {
                 mailroom.clear_forward(&from, &inbox)?;
                 log::info!("[agent-mail] inbox forward {from} -> {inbox} dropped");
             }
-            if let Some(from) = linked {
+            for from in linked {
                 let moved = mailroom.set_forward(&from, &inbox)?;
                 log::info!(
                     "[agent-mail] inbox {from} now forwards to its continuation {inbox} ({moved} pending row(s) moved)"
@@ -2541,32 +2578,53 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        let inbox = |session: &acp::SessionId| agent::native_thread_mail_name(session);
+        let known = |linked: Option<acp::SessionId>| LinkSnapshot {
+            session_known: true,
+            linked,
+        };
 
         cx.update(|cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                assert_eq!(store.mail_forward_change(new_thread, None), None);
+                assert_eq!(store.mail_forward_change(new_thread, known(None)), None);
                 store.set_continued_from(new_thread, old_session.clone(), cx);
                 assert_eq!(
-                    store.mail_forward_change(new_thread, None),
+                    store.mail_forward_change(new_thread, known(None)),
                     Some(MailForwardChange {
-                        inbox: inbox(&new_session),
+                        session: new_session.clone(),
                         unlinked: None,
-                        linked: Some(inbox(&old_session)),
+                        linked: Some(old_session.clone()),
                     }),
                     "a new link forwards the old inbox to the continuation"
                 );
                 assert_eq!(
-                    store.mail_forward_change(new_thread, Some(old_session.clone())),
+                    store.mail_forward_change(new_thread, known(Some(old_session.clone()))),
                     None,
                     "re-saving an unchanged link does nothing"
                 );
+                // Issue 122: the link landed while the continuation was a
+                // draft with no session; the save that first gives it a
+                // session must still forward.
+                assert_eq!(
+                    store.mail_forward_change(
+                        new_thread,
+                        LinkSnapshot {
+                            session_known: false,
+                            linked: Some(old_session.clone()),
+                        }
+                    ),
+                    Some(MailForwardChange {
+                        session: new_session.clone(),
+                        unlinked: None,
+                        linked: Some(old_session.clone()),
+                    }),
+                    "a link set before the session existed forwards once it does"
+                );
                 store.clear_continued_from(new_thread, cx);
                 assert_eq!(
-                    store.mail_forward_change(new_thread, Some(old_session.clone())),
+                    store.mail_forward_change(new_thread, known(Some(old_session.clone()))),
                     Some(MailForwardChange {
-                        inbox: inbox(&new_session),
-                        unlinked: Some(inbox(&old_session)),
+                        session: new_session.clone(),
+                        unlinked: Some(old_session.clone()),
                         linked: None,
                     }),
                     "promoting the thread out of the chain drops the forward"
