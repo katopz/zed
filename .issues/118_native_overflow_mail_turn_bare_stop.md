@@ -1,6 +1,6 @@
 # i118 — native thread over the overflow threshold stops bare after a mail turn; no Summary, no fork, human must type
 
-**Status:** PARTLY FIXED 2026-12-10 (zed-96@amo, commit 8453e52cc8): gaps 1–5 landed; gap 6 (stream-cap queued-fork visibility) and the log-retention ops item remain open. Originally owner-reported (m3). Routed to amo (zed lane). Follows i117 (`e59624d4cd` fixed the sticky boundary flag; this is what is still left).
+**Status:** FIXED 2026-12-10 (zed-96@amo): gaps 1–5 in 8453e52cc8, gap 6 + log retention in 568cd8ac8f, gap 7 in 2420a8b1ef. Awaiting live confirmation on the new build (amo + m3). Originally owner-reported (m3). Routed to amo (zed lane). Follows i117 (`e59624d4cd` fixed the sticky boundary flag; this is what is still left).
 
 ## Symptom (owner words)
 
@@ -76,10 +76,9 @@ Native fake-model thread with `actual_input_tokens` > threshold. Mid-turn: post 
 - [x] (8453e52cc8) Mail-started turns do not count toward `near_instant_turns`, and their stop always gets a decision (no loss from the stop-#1 abandon followed by the mail turn).
 - [x] (8453e52cc8) Human message on an over-threshold native thread keeps or re-arms the overflow state, so typing once leads to Summary and then a fork.
 - [x] (8453e52cc8) `mark_auto_prompt_owned` only on dispatch (or cleared on `NoAction`/skip), so the watchdog can rescue a dropped stop.
-- [ ] Gap 7: view-less mail-driven (pinned) threads' stops reach `run_auto_prompt` (see amo evidence).
+- [x] (2420a8b1ef) Gap 7: view-less mail-driven (pinned) threads' stops reach `run_auto_prompt`. `AgentPanel` observes `MailInboxes` and hosts a background `ConversationView` (`external_thread_background`) for every mid-turn session of its native agent that no view owns. Loading a live session attaches to the running `AcpThread`, so the turn's `Stopped` reaches `chain_auto_prompt`. Views in an explicit long auto_prompt wait (Scheduled / WaitingForBackground / ForkQueued) are no longer evictable. Tests: `test_unhosted_mail_sessions_selects_generating_view_less_sessions`, `test_fork_queued_thread_not_cleaned_up` (mutation-verified). Residual risk: a mail turn shorter than one poller publish tick can stop before its view attaches; the next mail turn is hosted.
 - [x] (568cd8ac8f) Stream-cap queued fork: the source thread shows `ForkQueued` ("Fork queued (n/cap streams)…", tooltip with retry k/240; click drops the fork via `record_user_stop`). A typed message never dropped the fork: only an explicit Stop (`cancel_generation` → `record_user_stop`) does, so that half needed no change.
 - [x] (8453e52cc8) Tests: the repro shape plus variants (a)–(c); the i117 boundary tests stay green.
 - [x] (568cd8ac8f) Ops: `zlog` rotates at 32 MB instead of 1 MB (~14 h with `.old` at fleet log rates). Original text: rotate `Zed.log` larger (or turn `ZED_AUTO_PROMPT_LOG` on by default for native decisions) so the next instance keeps its `decision result` line; this one was lost after ~13 min.
 
-**Claimed:** zed-96@amo 2026-12-10T04:00Z → 2026-12-10T16:00Z
 **Routed:** amo zed lane (owner: "I will let amo pick it up"). Unclaimed: claim with a `**Claimed:**` line before implementing.
