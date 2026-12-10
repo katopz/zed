@@ -77,9 +77,9 @@ Native fake-model thread with `actual_input_tokens` > threshold. Mid-turn: post 
 - [x] (8453e52cc8) Human message on an over-threshold native thread keeps or re-arms the overflow state, so typing once leads to Summary and then a fork.
 - [x] (8453e52cc8) `mark_auto_prompt_owned` only on dispatch (or cleared on `NoAction`/skip), so the watchdog can rescue a dropped stop.
 - [ ] Gap 7: view-less mail-driven (pinned) threads' stops reach `run_auto_prompt` (see amo evidence).
-- [ ] Stream-cap queued fork: show it on the thread and keep it when a human message arrives.
+- [x] (568cd8ac8f) Stream-cap queued fork: the source thread shows `ForkQueued` ("Fork queued (n/cap streams)…", tooltip with retry k/240; click drops the fork via `record_user_stop`). A typed message never dropped the fork: only an explicit Stop (`cancel_generation` → `record_user_stop`) does, so that half needed no change.
 - [x] (8453e52cc8) Tests: the repro shape plus variants (a)–(c); the i117 boundary tests stay green.
-- [ ] Ops: rotate `Zed.log` larger (or turn `ZED_AUTO_PROMPT_LOG` on by default for native decisions) so the next instance keeps its `decision result` line; this one was lost after ~13 min.
+- [x] (568cd8ac8f) Ops: `zlog` rotates at 32 MB instead of 1 MB (~14 h with `.old` at fleet log rates). Original text: rotate `Zed.log` larger (or turn `ZED_AUTO_PROMPT_LOG` on by default for native decisions) so the next instance keeps its `decision result` line; this one was lost after ~13 min.
 
 **Claimed:** zed-96@amo 2026-12-10T04:00Z → 2026-12-10T16:00Z
 **Routed:** amo zed lane (owner: "I will let amo pick it up"). Unclaimed: claim with a `**Claimed:**` line before implementing.
