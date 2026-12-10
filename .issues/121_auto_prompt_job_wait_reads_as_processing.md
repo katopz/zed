@@ -1,5 +1,5 @@
 # 121 — a thread that stopped to wait for a rig job shows "Processing…" instead of "Waiting for background task…"
-**Status:** FIXED in the commit that adds this file — awaiting live confirmation
+**Status:** FIXED in 7c55e83454 — awaiting live confirmation
 
 ## Evidence (m3, 2026-12-10, Claude session 47ee4f88 "Strategygram FSM panel teardown")
 - 09:38Z the agent queued job `01a25f51` on amo with `--notify katgpt-rs-fe@m3` and ended with `<stop>`, blocked on that job.
