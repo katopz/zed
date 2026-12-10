@@ -1216,6 +1216,8 @@ struct WakeGate {
     last_assistant_message: Option<String>,
     /// Whether an armed wake should hold this turn (`wake_parks_turn`).
     parks: bool,
+    /// An overflowed native thread owes its Summary and fork before any wait.
+    owes_overflow_summary: bool,
     /// A wake armed from this Zed, still in the future.
     registry_wake: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -1501,6 +1503,7 @@ fn run_auto_prompt(
             cwd,
             parks: !owes_overflow_summary
                 && auto_prompt::wake_parks_turn(last_assistant_message.as_deref()),
+            owes_overflow_summary,
             last_assistant_message,
             registry_wake,
         }
@@ -1578,6 +1581,52 @@ fn run_auto_prompt(
                 dispatch_action(fallback, _view, window, cx);
             });
             return;
+        }
+
+        // Issue 121: the turn ended to wait for a rig job whose end mail
+        // resumes this thread. That wait is the agent's background task, not
+        // an idle stop: show it as such instead of deciding (a plan-snapshot
+        // fetch plus an orchestrator call) for a thread with nothing to do
+        // until the job lands. A mail turn starting clears the state (i120).
+        if let Some(gate) = wake_gate.as_ref().filter(|gate| !gate.owes_overflow_summary) {
+            let session_id = gate.session_id.clone();
+            let inbox = gate.inbox.clone();
+            let awaited = cx
+                .background_spawn(async move {
+                    let mailroom = agent_mail::Mailroom::from_env().ok()?;
+                    agent_mail::session_record::awaited_jobs(
+                        &mailroom,
+                        &session_id,
+                        &[inbox],
+                        chrono::Utc::now(),
+                    )
+                    .into_iter()
+                    .next()
+                })
+                .await;
+            if let Some(job) = awaited {
+                log::info!(
+                    "[auto_prompt] waiting for job {} on {} ({}) — its end mail resumes the thread; no continuation (session={})",
+                    job.id,
+                    job.rig,
+                    job.title,
+                    gate.session_id
+                );
+                cx.update(|_window, cx| gate.note_parked_stop(cx)).log_err();
+                _view
+                    .update_in(cx, |cv, _window, cx| {
+                        let session_id = thread.read(cx).session_id().clone();
+                        if let Some(tv) = cv.thread_view(&session_id) {
+                            tv.update(cx, |tv, cx| {
+                                tv.fork.auto_prompt_state = AutoPromptState::WaitingForBackground;
+                                tv.fork._auto_prompt_task = None;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .log_err();
+                return;
+            }
         }
 
         if let Some(gate) = wake_gate.filter(|gate| gate.registry_wake.is_none()) {

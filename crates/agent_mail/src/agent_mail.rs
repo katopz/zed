@@ -6,6 +6,7 @@
 //! is the SSH key auth the rigs already have. Receiving is a cheap directory
 //! scan, done by Claude Code hooks or by `agent-mail recv`.
 
+pub mod awaited_jobs;
 pub mod boss;
 mod bounded;
 pub mod branch_upkeep;
@@ -682,6 +683,9 @@ impl Mailroom {
             None => inbox.join("new").join(&file_name),
         };
         fs::rename(&staged, target)?;
+        if due.is_none() {
+            awaited_jobs::settle(&self.home, &inbox_name, &envelope.body);
+        }
         // Scheduled mail on Windows needs the zed-wake driver: without a
         // per-minute tick, `later/` only promotes when some inbox scan
         // happens to run (issue 072). Re-arming on every scheduled delivery

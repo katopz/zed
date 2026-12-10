@@ -1604,3 +1604,51 @@ async fn test_mail_turn_cancels_a_pending_auto_prompt_decision(cx: &mut TestAppC
         );
     });
 }
+
+/// Issue 121: a turn that ended to wait for a rig job shows "Waiting for
+/// background task…" with no task behind it. When the agent resumes on its
+/// own (a Claude session's Stop-hook rewake on the job's end mail) the wait
+/// clears; a background-terminal wait owns its polling task and is left to it.
+#[gpui::test]
+async fn test_agent_resume_clears_a_job_wait(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let connection = StubAgentConnection::new();
+    let (conversation_view, cx) =
+        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+    add_to_workspace(conversation_view.clone(), cx);
+    let thread = active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+    let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+    let set_wait = |with_task: bool, cx: &mut VisualTestContext| {
+        active_thread(&conversation_view, cx).update(cx, |view, cx| {
+            view.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::WaitingForBackground;
+            view.fork._auto_prompt_task = with_task.then(|| gpui::Task::ready(()));
+            cx.notify();
+        });
+    };
+    let state = |cx: &mut VisualTestContext| {
+        active_thread(&conversation_view, cx)
+            .read_with(cx, |view, _| view.fork.auto_prompt_state.clone())
+    };
+
+    set_wait(true, cx);
+    let terminal_wait_turn = thread.update(cx, |thread, cx| thread.send_raw("resumed", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        state(cx),
+        crate::auto_prompt::AutoPromptState::WaitingForBackground,
+        "a background-terminal wait ends through its own task"
+    );
+    cx.update(|_, _cx| connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn));
+    terminal_wait_turn.await.log_err();
+    cx.run_until_parked();
+
+    set_wait(false, cx);
+    let _job_wait_turn = thread.update(cx, |thread, cx| thread.send_raw("job 16c93ed4 DONE", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        state(cx),
+        crate::auto_prompt::AutoPromptState::Idle,
+        "the job wait clears once the agent resumes"
+    );
+}

@@ -1077,6 +1077,27 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         }
         return Err(error.context(format!("could not queue on {rig_name}")));
     }
+    // Issue 121: a local notify inbox now awaits this job's end mail, so a
+    // Zed thread that stops to wait for it reads as waiting, not idle.
+    if let Some(inbox) = notify
+        .as_deref()
+        .and_then(|notify| agent_mail::Address::parse(notify).ok())
+        .filter(|address| {
+            address
+                .rig
+                .as_deref()
+                .is_none_or(|rig| rig == rigs.self_rig)
+        })
+    {
+        let awaited =
+            agent_mail::awaited_jobs::AwaitedJob::from_spec(&spec, &rig_name, chrono::Utc::now());
+        if let Err(error) = agent_mail::awaited_jobs::record(room.home(), &inbox.name, &awaited) {
+            eprintln!(
+                "warning: could not record the awaited job for {}: {error:#}",
+                inbox.name
+            );
+        }
+    }
     println!(
         "queued job {} on {rig_name} ({:?} lane). Mail to {} when it starts and ends; \
          `agent-mail rig status {rig_name}` shows it.",

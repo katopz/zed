@@ -2017,11 +2017,14 @@ impl ConversationView {
             AcpThreadEvent::StatusChanged => {
                 if let Some(active) = self.thread_view(&session_id) {
                     let mail_turn = is_running_mail_turn(thread, cx);
+                    let generating = thread.read(cx).status() == ThreadStatus::Generating;
                     active.update(cx, |active, cx| {
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
                         if mail_turn {
                             active.yield_auto_prompt_to_mail_turn(cx);
+                        } else if generating {
+                            active.clear_job_wait_on_resume(cx);
                         }
                     });
                 }

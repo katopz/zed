@@ -1125,7 +1125,8 @@ impl ThreadView {
     }
 
     /// A mail delivery started a turn while auto_prompt was still deciding
-    /// how to continue the previous stop. The mail turn is the continuation:
+    /// how to continue the previous stop, or waiting for a job or background
+    /// task the mail now reports on. The mail turn is the continuation:
     /// drop the pending decision (and its orchestrator call) instead of
     /// showing `Processing` on a running thread until the decision lands and
     /// is discarded as stale. The mail turn's own stop re-runs the chain.
@@ -1134,6 +1135,7 @@ impl ThreadView {
             self.fork.auto_prompt_state,
             crate::auto_prompt::AutoPromptState::Processing
                 | crate::auto_prompt::AutoPromptState::Scheduled
+                | crate::auto_prompt::AutoPromptState::WaitingForBackground
         ) {
             return false;
         }
@@ -1145,6 +1147,18 @@ impl ThreadView {
         self.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::Idle;
         cx.notify();
         true
+    }
+
+    /// The agent resumed on its own (a Claude session's Stop-hook rewake on
+    /// the job's end mail) while the chain showed a job wait (issue 121).
+    /// Background-terminal waits own a polling task and end themselves.
+    pub fn clear_job_wait_on_resume(&mut self, cx: &mut Context<Self>) {
+        if self.fork.auto_prompt_state == crate::auto_prompt::AutoPromptState::WaitingForBackground
+            && self.fork._auto_prompt_task.is_none()
+        {
+            self.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::Idle;
+            cx.notify();
+        }
     }
 
     /// Drop the stuck-thread watchdog task, if any.

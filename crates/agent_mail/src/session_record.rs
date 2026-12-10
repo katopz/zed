@@ -72,12 +72,7 @@ pub fn pending_wake(
     known_names: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let mut names = known_names.to_vec();
-    if let Some(record) = SessionStore::for_mailroom(mailroom).load(session_id) {
-        names.extend(record.names);
-    }
-    names.sort();
-    names.dedup();
+    let names = session_inboxes(mailroom, session_id, known_names);
     mailroom
         .scheduled(&names)
         .iter()
@@ -86,6 +81,28 @@ pub fn pending_wake(
         .map(|at| at.with_timezone(&chrono::Utc))
         .filter(|at| *at > now)
         .min()
+}
+
+/// Rig jobs any of the session's inboxes still awaits the end mail of
+/// (issue 121), soonest deadline first.
+pub fn awaited_jobs(
+    mailroom: &Mailroom,
+    session_id: &str,
+    known_names: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::awaited_jobs::AwaitedJob> {
+    let names = session_inboxes(mailroom, session_id, known_names);
+    crate::awaited_jobs::pending(mailroom.home(), &names, now)
+}
+
+fn session_inboxes(mailroom: &Mailroom, session_id: &str, known_names: &[String]) -> Vec<String> {
+    let mut names = known_names.to_vec();
+    if let Some(record) = SessionStore::for_mailroom(mailroom).load(session_id) {
+        names.extend(record.names);
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub struct SessionStore {
