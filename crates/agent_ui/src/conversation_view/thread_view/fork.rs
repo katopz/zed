@@ -1605,30 +1605,48 @@ impl ThreadView {
             self.fork.auto_prompt_state,
             crate::auto_prompt::AutoPromptState::Scheduled
         );
+        let fork_queued = match self.fork.auto_prompt_state {
+            crate::auto_prompt::AutoPromptState::ForkQueued {
+                generating,
+                cap,
+                deferral,
+            } => Some((generating, cap, deferral)),
+            _ => None,
+        };
 
         let failed_error_message = match &self.fork.auto_prompt_state {
             crate::auto_prompt::AutoPromptState::Failed(msg) => Some(msg.clone()),
             _ => None,
         };
 
-        let (tooltip_text, icon_color) = if is_processing {
-            ("Auto-Prompt: Processing…", Color::Accent)
+        let (tooltip_text, icon_color) = if let Some((generating, cap, deferral)) = fork_queued {
+            (
+                SharedString::from(format!(
+                    "Auto-Prompt: new-thread fork queued — {generating} threads generating, stream cap {cap} \
+                     (retry {deferral}/{}) — click to drop the fork",
+                    crate::auto_prompt::STREAM_CAP_MAX_DEFERRALS
+                )),
+                Color::Accent,
+            )
+        } else if is_processing {
+            ("Auto-Prompt: Processing…".into(), Color::Accent)
         } else if is_scheduled {
             (
-                "Auto-Prompt: usage-limit wake scheduled — click to cancel the wake",
+                "Auto-Prompt: usage-limit wake scheduled — click to cancel the wake".into(),
                 Color::Accent,
             )
         } else if is_waiting {
             (
-                "Auto-Prompt: waiting for the agent's background task — click to stop waiting",
+                "Auto-Prompt: waiting for the agent's background task — click to stop waiting"
+                    .into(),
                 Color::Accent,
             )
         } else if is_failed {
-            ("Auto-Prompt: Failed — click to retry", Color::Error)
+            ("Auto-Prompt: Failed — click to retry".into(), Color::Error)
         } else if enabled {
-            ("Auto-Prompt: On", Color::Accent)
+            ("Auto-Prompt: On".into(), Color::Accent)
         } else {
-            ("Auto-Prompt: Off", Color::Muted)
+            ("Auto-Prompt: Off".into(), Color::Muted)
         };
 
         let build_tooltip = move |_window: &mut Window, cx: &mut App| {
@@ -1636,29 +1654,31 @@ impl ThreadView {
                 if let Some(ref msg) = failed_error_message {
                     Tooltip::simple(format!("Auto-prompt failed: {msg}"), cx)
                 } else {
-                    Tooltip::simple(tooltip_text, cx)
+                    Tooltip::simple(tooltip_text.clone(), cx)
                 }
             } else {
-                Tooltip::simple(tooltip_text, cx)
+                Tooltip::simple(tooltip_text.clone(), cx)
             }
         };
 
         // The processing state gets a visible text label (not just a tooltip) because
         // it's the one state where the button is also a cancel target — users need to
         // see at a glance that something is running and clickable, not discover it on hover.
-        if is_processing || is_waiting || is_scheduled {
+        if is_processing || is_waiting || is_scheduled || fork_queued.is_some() {
             Button::new(
                 "auto-prompt-toggle",
-                if is_waiting {
-                    "Waiting for background task…"
+                if let Some((generating, cap, _)) = fork_queued {
+                    SharedString::from(format!("Fork queued ({generating}/{cap} streams)…"))
+                } else if is_waiting {
+                    "Waiting for background task…".into()
                 } else if is_scheduled {
-                    "Waiting for limit reset…"
+                    "Waiting for limit reset…".into()
                 } else {
-                    "Processing…"
+                    "Processing…".into()
                 },
             )
             .start_icon(
-                Icon::new(if is_waiting || is_scheduled {
+                Icon::new(if is_waiting || is_scheduled || fork_queued.is_some() {
                     IconName::Clock
                 } else {
                     IconName::Sparkle
@@ -1819,6 +1839,19 @@ impl ThreadView {
             self.fork.auto_prompt_state,
             crate::auto_prompt::AutoPromptState::Failed(_)
         );
+
+        if matches!(
+            self.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::ForkQueued { .. }
+        ) {
+            log::info!("[auto_prompt] Dropping the stream-cap-queued fork (user click)");
+            // The queue loop drops a fork whose chain the user stopped.
+            let session_id = self.thread.read(cx).session_id().clone();
+            crate::auto_prompt::record_user_stop(&session_id, cx);
+            self.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::Idle;
+            cx.notify();
+            return;
+        }
 
         if is_processing {
             log::info!("[auto_prompt] Cancelling auto-prompt processing");

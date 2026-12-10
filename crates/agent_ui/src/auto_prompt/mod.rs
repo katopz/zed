@@ -335,6 +335,14 @@ pub enum AutoPromptState {
     /// still runs; the chain resumes once that work and the agent's own
     /// follow-up turn are done.
     WaitingForBackground,
+    /// A new-thread fork is queued behind the concurrent-stream cap (i118):
+    /// the thread is not idle, its continuation waits for a free stream.
+    /// Click drops the queued fork.
+    ForkQueued {
+        generating: usize,
+        cap: usize,
+        deferral: u32,
+    },
     /// Auto-prompt failed with an error. Contains the error message for display.
     Failed(String),
 }
@@ -548,7 +556,7 @@ const STREAM_CAP_RETRY_DELAY_MS: u64 = 5_000;
 /// retried every 5s, silently, reading as "auto_prompt never triggered" and
 /// forcing a manual click (issue 018). The override admits one extra stream,
 /// once, per starved chain — bounded repaint-pressure cost vs. a dead chain.
-const STREAM_CAP_MAX_DEFERRALS: u32 = 240;
+pub(crate) const STREAM_CAP_MAX_DEFERRALS: u32 = 240;
 
 /// Outcome of the stream-cap gate for one background new-thread dispatch.
 #[derive(PartialEq, Eq, Debug)]
@@ -760,7 +768,11 @@ pub(crate) fn dispatch_action_with_attempts(
             })
             .unwrap_or(0);
         let cap = effective_stream_cap();
-        match stream_cap_decision(generating, cap, stream_cap_attempts) {
+        let decision = stream_cap_decision(generating, cap, stream_cap_attempts);
+        if decision != StreamCapDecision::Defer {
+            set_fork_queued_state(conversation_view, &action.from_session_id, None, cx);
+        }
+        match decision {
             StreamCapDecision::Dispatch => {}
             StreamCapDecision::Escalate => {
                 log::warn!(
@@ -797,6 +809,16 @@ pub(crate) fn dispatch_action_with_attempts(
                 // (2026-09-11 22:16 freeze: hundreds of loops at deferral
                 // generations 19–21 drowned the main thread and spun 1MB of
                 // logs in the final second).
+                set_fork_queued_state(
+                    conversation_view,
+                    &action.from_session_id,
+                    Some(AutoPromptState::ForkQueued {
+                        generating,
+                        cap,
+                        deferral: next_attempts,
+                    }),
+                    cx,
+                );
                 if stream_cap_attempts == 0 {
                     spawn_stream_cap_retry(action, next_attempts, window, cx);
                 }
@@ -1079,6 +1101,31 @@ pub(crate) fn chain_stopped_since(
         .is_some_and(|at| *at >= since)
 }
 
+/// Shows (`Some`) or clears (`None`) the queued-fork state on the fork's
+/// source thread. Clearing touches only a `ForkQueued` state: the source may
+/// have moved on (a typed message, a new decision) while the fork waited.
+fn set_fork_queued_state(
+    conversation_view: &crate::ConversationView,
+    source: &acp::SessionId,
+    state: Option<AutoPromptState>,
+    cx: &mut gpui::Context<crate::ConversationView>,
+) {
+    let Some(thread_view) = conversation_view.thread_view(source) else {
+        return;
+    };
+    thread_view.update(cx, |thread_view, cx| {
+        let current = &mut thread_view.fork.auto_prompt_state;
+        match state {
+            Some(state) => *current = state,
+            None if matches!(current, AutoPromptState::ForkQueued { .. }) => {
+                *current = AutoPromptState::Idle;
+            }
+            None => return,
+        }
+        cx.notify();
+    });
+}
+
 /// Why a stream-cap-queued fork must not dispatch any more, if it must not.
 fn queued_fork_abandoned(
     view: &crate::ConversationView,
@@ -1122,6 +1169,7 @@ fn spawn_stream_cap_retry(
                         "[auto_prompt] stream-cap queue: fork from {:?} dropped — {reason}",
                         action.from_session_id
                     );
+                    set_fork_queued_state(view, &action.from_session_id, None, cx);
                     return false;
                 }
                 log::info!("[auto_prompt] stream-cap queue: retrying deferred dispatch");

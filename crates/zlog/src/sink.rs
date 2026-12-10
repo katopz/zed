@@ -32,7 +32,9 @@ static ENABLED_SINKS_STDERR: AtomicBool = AtomicBool::new(false);
 /// Atomic counter for the size of the log file in bytes.
 static SINK_FILE_SIZE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Maximum size of the log file before it will be rotated, in bytes.
-const SINK_FILE_SIZE_BYTES_MAX: u64 = 1024 * 1024; // 1 MB
+// Fork: agent fleets log ~1 MB per 13 min, so 1 MB lost the decision line of a
+// stop within minutes (i118). 32 MB + the rotated file keeps ~14 h.
+const SINK_FILE_SIZE_BYTES_MAX: u64 = 32 * 1024 * 1024;
 
 pub struct Record<'a> {
     pub scope: ScopeRef<'a>,
