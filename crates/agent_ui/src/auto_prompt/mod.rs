@@ -567,9 +567,23 @@ enum StreamCapDecision {
     Defer,
     /// Starved past [`STREAM_CAP_MAX_DEFERRALS`] — dispatch anyway.
     Escalate,
+    /// Another thread of the same lane is generating — wait, never escalate
+    /// (issue 122: one GLM stream per lane).
+    LaneBusy,
 }
 
-fn stream_cap_decision(generating: usize, cap: usize, deferrals: u32) -> StreamCapDecision {
+fn stream_cap_decision(
+    generating: usize,
+    cap: usize,
+    deferrals: u32,
+    lane_generating: usize,
+) -> StreamCapDecision {
+    // Issue 122: the lane gate precedes the global cap and is not subject to
+    // the issue-018 override. That override exists so one starved chain is
+    // not dead; a lane whose own successor is streaming is alive.
+    if lane_generating > 0 {
+        return StreamCapDecision::LaneBusy;
+    }
     if generating < cap {
         return StreamCapDecision::Dispatch;
     }
@@ -768,8 +782,25 @@ pub(crate) fn dispatch_action_with_attempts(
             })
             .unwrap_or(0);
         let cap = effective_stream_cap();
-        let decision = stream_cap_decision(generating, cap, stream_cap_attempts);
-        if decision != StreamCapDecision::Defer {
+        let lane = lane_root(&action.from_session_id, cx);
+        let lane_generating = conversation_view
+            .workspace()
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<crate::AgentPanel>(cx))
+            .map(|panel| {
+                panel
+                    .read(cx)
+                    .generating_session_count(cx, Some(dispatching_view_id), |session| {
+                        lane_root(session, cx) == lane
+                    })
+            })
+            .unwrap_or(0);
+        let decision = stream_cap_decision(generating, cap, stream_cap_attempts, lane_generating);
+        let waits = matches!(
+            decision,
+            StreamCapDecision::Defer | StreamCapDecision::LaneBusy
+        );
+        if !waits {
             set_fork_queued_state(conversation_view, &action.from_session_id, None, cx);
         }
         match decision {
@@ -782,9 +813,16 @@ pub(crate) fn dispatch_action_with_attempts(
                     stream_cap_attempts * STREAM_CAP_RETRY_DELAY_MS as u32 / 60_000
                 );
             }
-            StreamCapDecision::Defer => {
+            StreamCapDecision::Defer | StreamCapDecision::LaneBusy => {
                 let next_attempts = stream_cap_attempts + 1;
-                if stream_cap_attempts == 0 {
+                if decision == StreamCapDecision::LaneBusy {
+                    log::info!(
+                        "[auto_prompt] dispatch_action: lane {lane:?} already has \
+                         {lane_generating} thread(s) generating — fork from {:?} waits \
+                         (one stream per lane, issue 122)",
+                        action.from_session_id
+                    );
+                } else if stream_cap_attempts == 0 {
                     log::warn!(
                         "[auto_prompt] dispatch_action: stream cap saturated ({generating} generating, \
                          cap {cap}) — new-thread fork queued, retrying every \
@@ -820,7 +858,8 @@ pub(crate) fn dispatch_action_with_attempts(
                     cx,
                 );
                 if stream_cap_attempts == 0 {
-                    spawn_stream_cap_retry(action, next_attempts, window, cx);
+                    let ticket = claim_lane_ticket(&lane, cx);
+                    spawn_stream_cap_retry(action, next_attempts, lane, ticket, window, cx);
                 }
                 return true;
             }
@@ -1062,25 +1101,7 @@ const STOPPED_CHAIN_RETENTION: std::time::Duration = std::time::Duration::from_s
 /// itself and every thread it continues from (a fork queued by an earlier
 /// member continues the same work).
 pub(crate) fn record_user_stop(session_id: &acp::SessionId, cx: &mut gpui::App) {
-    let mut chain = vec![session_id.clone()];
-    if let Some(store) = ThreadMetadataStore::try_global(cx) {
-        let store = store.read(cx);
-        let mut current = session_id.clone();
-        // Bounded walk: a corrupt link cycle must not hang the stop.
-        for _ in 0..64 {
-            let Some(from) = store
-                .entry_by_session(&current)
-                .and_then(|metadata| metadata.continued_from_session_id.clone())
-            else {
-                break;
-            };
-            if chain.contains(&from) {
-                break;
-            }
-            chain.push(from.clone());
-            current = from;
-        }
-    }
+    let chain = chain_ancestors(session_id, cx);
     let now = std::time::Instant::now();
     let stopped = cx.default_global::<StoppedChains>();
     stopped
@@ -1088,6 +1109,87 @@ pub(crate) fn record_user_stop(session_id: &acp::SessionId, cx: &mut gpui::App) 
         .retain(|_, at| now.duration_since(*at) < STOPPED_CHAIN_RETENTION);
     for session in chain {
         stopped.0.insert(session, now);
+    }
+}
+
+/// Upper bound on a `continued_from` walk: a corrupt link cycle must not hang.
+const CHAIN_WALK_LIMIT: usize = 64;
+
+/// `session` followed by every thread it continues from, nearest first.
+/// `parent` resolves one `continued_from_session_id` link. Bounded and
+/// cycle-safe.
+fn walk_chain(
+    session: &acp::SessionId,
+    parent: impl Fn(&acp::SessionId) -> Option<acp::SessionId>,
+) -> Vec<acp::SessionId> {
+    let mut chain = vec![session.clone()];
+    for _ in 0..CHAIN_WALK_LIMIT {
+        let Some(from) = chain.last().and_then(&parent) else {
+            break;
+        };
+        if chain.contains(&from) {
+            break;
+        }
+        chain.push(from);
+    }
+    chain
+}
+
+fn chain_ancestors(session: &acp::SessionId, cx: &gpui::App) -> Vec<acp::SessionId> {
+    let Some(store) = ThreadMetadataStore::try_global(cx) else {
+        return vec![session.clone()];
+    };
+    let store = store.read(cx);
+    walk_chain(session, |current| {
+        store
+            .entry_by_session(current)
+            .and_then(|metadata| metadata.continued_from_session_id.clone())
+    })
+}
+
+/// The lane a thread belongs to: the first thread of its continuation chain
+/// (issue 122). Every fork of an overflowed lane (the `[M] boss` thread and
+/// its successors) shares one root.
+pub(crate) fn lane_root(session: &acp::SessionId, cx: &gpui::App) -> acp::SessionId {
+    chain_ancestors(session, cx)
+        .pop()
+        .unwrap_or_else(|| session.clone())
+}
+
+/// The newest queued fork per lane (issue 122). Each stream-cap retry loop
+/// holds the ticket it was issued; a newer fork from the same lane bumps the
+/// lane's ticket and the older loop drops. Without this, every stop of an
+/// overflowed mail lane queued its own loop and the issue-018 override later
+/// released all of them at once.
+#[derive(Default)]
+struct LaneTickets {
+    next: u64,
+    current: collections::HashMap<acp::SessionId, u64>,
+}
+
+impl gpui::Global for LaneTickets {}
+
+fn claim_lane_ticket(lane: &acp::SessionId, cx: &mut gpui::App) -> u64 {
+    let tickets = cx.default_global::<LaneTickets>();
+    tickets.next += 1;
+    let ticket = tickets.next;
+    tickets.current.insert(lane.clone(), ticket);
+    ticket
+}
+
+fn lane_ticket_superseded(lane: &acp::SessionId, ticket: u64, cx: &gpui::App) -> bool {
+    cx.try_global::<LaneTickets>()
+        .and_then(|tickets| tickets.current.get(lane))
+        .is_some_and(|current| *current != ticket)
+}
+
+fn release_lane_ticket(lane: &acp::SessionId, ticket: u64, cx: &mut gpui::App) {
+    if !cx.has_global::<LaneTickets>() {
+        return;
+    }
+    let tickets = cx.global_mut::<LaneTickets>();
+    if tickets.current.get(lane) == Some(&ticket) {
+        tickets.current.remove(lane);
     }
 }
 
@@ -1130,11 +1232,16 @@ fn set_fork_queued_state(
 fn queued_fork_abandoned(
     view: &crate::ConversationView,
     source: &acp::SessionId,
+    lane: &acp::SessionId,
+    ticket: u64,
     queued_at: std::time::Instant,
     cx: &gpui::App,
 ) -> Option<&'static str> {
     if chain_stopped_since(source, queued_at, cx) {
         return Some("the user stopped this chain after the fork was queued");
+    }
+    if lane_ticket_superseded(lane, ticket, cx) {
+        return Some("a newer fork from the same lane superseded it (issue 122)");
     }
     view.thread_view(source)
         .is_some_and(|thread_view| !thread_view.read(cx).fork.auto_prompt_enabled)
@@ -1151,6 +1258,8 @@ fn queued_fork_abandoned(
 fn spawn_stream_cap_retry(
     action: auto_prompt::AutoPromptAction,
     deferrals: u32,
+    lane: acp::SessionId,
+    ticket: u64,
     window: &mut Window,
     cx: &mut gpui::Context<crate::ConversationView>,
 ) {
@@ -1162,9 +1271,14 @@ fn spawn_stream_cap_retry(
                 .timer(std::time::Duration::from_millis(STREAM_CAP_RETRY_DELAY_MS))
                 .await;
             let deferred = view.update_in(cx, |view, window, cx| {
-                if let Some(reason) =
-                    queued_fork_abandoned(view, &action.from_session_id, queued_at, cx)
-                {
+                if let Some(reason) = queued_fork_abandoned(
+                    view,
+                    &action.from_session_id,
+                    &lane,
+                    ticket,
+                    queued_at,
+                    cx,
+                ) {
                     log::info!(
                         "[auto_prompt] stream-cap queue: fork from {:?} dropped — {reason}",
                         action.from_session_id
@@ -1177,7 +1291,11 @@ fn spawn_stream_cap_retry(
             });
             match deferred {
                 Ok(true) => deferrals += 1,
-                Ok(false) => break,
+                Ok(false) => {
+                    view.update(cx, |_, cx| release_lane_ticket(&lane, ticket, cx))
+                        .ok();
+                    break;
+                }
                 Err(err) => {
                     log::warn!("[auto_prompt] stream-cap queue abandoned (view dropped): {err}");
                     break;
@@ -2854,30 +2972,74 @@ mod tests {
     // delay a chain but never starve it forever.
     #[test]
     fn stream_cap_decision_dispatches_under_cap() {
-        assert_eq!(stream_cap_decision(0, 2, 0), StreamCapDecision::Dispatch);
-        assert_eq!(stream_cap_decision(1, 2, 0), StreamCapDecision::Dispatch);
+        assert_eq!(stream_cap_decision(0, 2, 0, 0), StreamCapDecision::Dispatch);
+        assert_eq!(stream_cap_decision(1, 2, 0, 0), StreamCapDecision::Dispatch);
         // Cap 0 resolves to usize::MAX (unlimited) before this fn runs; any
         // finite count is then "under cap".
         assert_eq!(
-            stream_cap_decision(5, usize::MAX, 0),
+            stream_cap_decision(5, usize::MAX, 0, 0),
             StreamCapDecision::Dispatch
         );
     }
 
     #[test]
     fn stream_cap_decision_defers_then_escalates_at_bound() {
-        assert_eq!(stream_cap_decision(2, 2, 0), StreamCapDecision::Defer);
+        assert_eq!(stream_cap_decision(2, 2, 0, 0), StreamCapDecision::Defer);
         assert_eq!(
-            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS - 1),
+            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS - 1, 0),
             StreamCapDecision::Defer
         );
         assert_eq!(
-            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS),
+            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS, 0),
             StreamCapDecision::Escalate
         );
         assert_eq!(
-            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS + 50),
+            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS + 50, 0),
             StreamCapDecision::Escalate
+        );
+    }
+
+    // Issue 122: a busy lane waits even under the cap and even past the
+    // issue-018 escalation bound — one GLM stream per lane.
+    #[test]
+    fn lane_busy_beats_dispatch_and_escalation() {
+        assert_eq!(stream_cap_decision(0, 2, 0, 1), StreamCapDecision::LaneBusy);
+        assert_eq!(
+            stream_cap_decision(5, 2, STREAM_CAP_MAX_DEFERRALS + 50, 1),
+            StreamCapDecision::LaneBusy
+        );
+        assert_eq!(
+            stream_cap_decision(5, usize::MAX, 0, 2),
+            StreamCapDecision::LaneBusy
+        );
+    }
+
+    #[test]
+    fn walk_chain_reaches_the_root_and_survives_cycles() {
+        let id = |s: &str| acp::SessionId::new(s);
+        let links: collections::HashMap<acp::SessionId, acp::SessionId> = [
+            (id("c1"), id("boss")),
+            (id("c2"), id("boss")),
+            (id("g1"), id("c1")),
+        ]
+        .into_iter()
+        .collect();
+        let parent = |s: &acp::SessionId| links.get(s).cloned();
+        // Siblings and a grandchild share the boss lane.
+        assert_eq!(walk_chain(&id("c2"), parent).last(), Some(&id("boss")));
+        assert_eq!(
+            walk_chain(&id("g1"), parent),
+            vec![id("g1"), id("c1"), id("boss")]
+        );
+        assert_eq!(walk_chain(&id("boss"), parent), vec![id("boss")]);
+        // A corrupt cycle terminates.
+        let cyc: collections::HashMap<acp::SessionId, acp::SessionId> =
+            [(id("a"), id("b")), (id("b"), id("a"))]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            walk_chain(&id("a"), |s| cyc.get(s).cloned()),
+            vec![id("a"), id("b")]
         );
     }
 

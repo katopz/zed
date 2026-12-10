@@ -755,6 +755,27 @@ impl AgentPanel {
             .count()
     }
 
+    /// Number of `Generating` threads whose session satisfies `matches`
+    /// (issue 122: the lane gate counts one continuation chain's streams).
+    /// `skip_view` as in [`Self::generating_thread_count`].
+    pub(crate) fn generating_session_count(
+        &self,
+        cx: &App,
+        skip_view: Option<gpui::EntityId>,
+        matches: impl Fn(&acp_v2::SessionId) -> bool,
+    ) -> usize {
+        self.conversation_views()
+            .iter()
+            .filter(|view| skip_view.is_none_or(|id| id != view.entity_id()))
+            .filter_map(|view| view.read(cx).active_thread())
+            .filter(|thread_view| {
+                let thread = thread_view.read(cx).thread.read(cx);
+                matches!(thread.status(), acp_thread::ThreadStatus::Generating)
+                    && matches(thread.session_id())
+            })
+            .count()
+    }
+
     /// Find an `AcpThread` by session-id prefix (Plan 015). Scans all active
     /// and retained conversation views, returning the first whose
     /// `session_id` starts with the given prefix. Logs a warning on collision
