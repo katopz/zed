@@ -172,6 +172,13 @@ pub struct KeyHealthTracker {
     /// evenly across the healthy spares instead of clustering on one key.
     /// Randomized start so the first fresh pick after launch isn't fixed.
     rotation_cursor: u64,
+    /// Ephemeral (never persisted): when the in-flight fail-open scout
+    /// started. While every key is backed off only this one request may test
+    /// the upstream; every other thread waits locally (issue 119).
+    pub(super) fail_open_scout_since: Option<Instant>,
+    /// Ephemeral (never persisted): when the last fail-open scout started,
+    /// spacing scouts against upstream-attested windows.
+    last_fail_open_at: Option<Instant>,
 }
 
 /// A thread's sticky key assignment, plus when it was last refreshed (for
@@ -197,6 +204,8 @@ impl Default for KeyHealthTracker {
             last_used_slot: None,
             thread_picks: HashMap::new(),
             rotation_cursor: rand::rng().random::<u64>(),
+            fail_open_scout_since: None,
+            last_fail_open_at: None,
         }
     }
 }
@@ -1240,6 +1249,90 @@ pub fn snapshot_health(key_health: &Arc<ParkingMutex<KeyHealthTracker>>) -> KeyH
     key_health.lock().clone()
 }
 
+/// A scout older than this is treated as lost (its future was dropped without
+/// reporting), so a stuck flag can never wedge the provider.
+pub(super) const FAIL_OPEN_SCOUT_STALE: Duration = Duration::from_secs(120);
+
+/// Minimum gap between scouts when every window is upstream-attested. The
+/// server already said when the quota resets; one check per interval covers a
+/// misread reset hint without sending a guaranteed 429 per thread per retry.
+pub const ATTESTED_SCOUT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The shortest local hold, so a window that is about to expire does not turn
+/// into a zero-delay retry spin.
+const MIN_LOCAL_HOLD: Duration = Duration::from_secs(5);
+
+/// Whether a request may reach the upstream right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyGate {
+    /// A key is healthy (or no key is enabled): select normally.
+    Open,
+    /// Every enabled key is backed off and this request is the single scout
+    /// allowed to test the upstream.
+    Scout,
+    /// Every enabled key is backed off and another request owns the check:
+    /// fail locally, without a network call, retrying after the hint.
+    Hold { retry_after: Duration },
+}
+
+/// Single channel for availability checks: while every enabled key is backed
+/// off, at most one request per provider probes the upstream and the rest hold
+/// locally — before this every thread's retry loop sent its own doomed request.
+pub fn key_gate(
+    candidates: &[(Arc<str>, KeySlot)],
+    health: &mut KeyHealthTracker,
+    now: Instant,
+) -> KeyGate {
+    let enabled: Vec<&KeyHealth> = candidates
+        .iter()
+        .map(|(_, slot)| health.get(*slot))
+        .filter(|slot_health| slot_health.enabled)
+        .collect();
+    if enabled
+        .iter()
+        .any(|slot_health| !slot_health.is_backed_off(now))
+    {
+        return KeyGate::Open;
+    }
+    let Some(earliest) = enabled
+        .iter()
+        .filter_map(|slot_health| slot_health.backoff_until)
+        .min()
+    else {
+        return KeyGate::Open;
+    };
+    let all_attested = enabled
+        .iter()
+        .all(|slot_health| slot_health.backoff_from_upstream_hint);
+    let retry_after = earliest.saturating_duration_since(now).max(MIN_LOCAL_HOLD);
+
+    let scout_in_flight = health
+        .fail_open_scout_since
+        .is_some_and(|since| now.saturating_duration_since(since) < FAIL_OPEN_SCOUT_STALE);
+    let attested_scout_too_soon = all_attested
+        && health
+            .last_fail_open_at
+            .is_some_and(|last| now.saturating_duration_since(last) < ATTESTED_SCOUT_INTERVAL);
+    if scout_in_flight || attested_scout_too_soon {
+        return KeyGate::Hold { retry_after };
+    }
+    health.fail_open_scout_since = Some(now);
+    health.last_fail_open_at = Some(now);
+    KeyGate::Scout
+}
+
+/// Clears the scout flag when the scout's attempt ends — including when its
+/// future is dropped mid-request (a cancelled turn).
+struct FailOpenScout<'a> {
+    key_health: &'a Arc<ParkingMutex<KeyHealthTracker>>,
+}
+
+impl Drop for FailOpenScout<'_> {
+    fn drop(&mut self) {
+        self.key_health.lock().fail_open_scout_since = None;
+    }
+}
+
 /// Drives intra-request key rotation. Tries up to `candidates.len()` keys,
 /// each selected at the moment of the attempt (so a slot that just got backed
 /// off is skipped on the next pick). On the first success the resulting stream
@@ -1285,13 +1378,34 @@ pub async fn retry_stream<S>(
         // Selection mutates ephemeral state (rotation cursor, per-thread
         // sticky map, UI slot) and therefore runs under the tracker lock; the
         // lock is released before the attempt future is awaited.
-        let picked = {
+        let (gate, picked) = {
             let mut health = key_health.lock();
-            select_from_candidates(&remaining, &mut health, thread_id, Instant::now())
+            let now = Instant::now();
+            let gate = key_gate(&remaining, &mut health, now);
+            let picked = match gate {
+                KeyGate::Hold { .. } => None,
+                KeyGate::Open | KeyGate::Scout => {
+                    select_from_candidates(&remaining, &mut health, thread_id, now)
+                }
+            };
+            (gate, picked)
         };
+        if let KeyGate::Hold { retry_after } = gate {
+            log::debug!("{provider}: every key is backed off, holding locally for {retry_after:?}");
+            return Err(LanguageModelCompletionError::from_http_status(
+                provider,
+                http_client::StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "Rate limit reached for requests (every API key is backed off; next check in {})",
+                    format_backoff_remaining(retry_after)
+                ),
+                Some(retry_after),
+            ));
+        }
         let Some((api_key, slot)) = picked else {
             break;
         };
+        let _scout = (gate == KeyGate::Scout).then(|| FailOpenScout { key_health });
 
         match do_attempt(api_key).await {
             Ok(stream) => {

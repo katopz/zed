@@ -241,6 +241,20 @@ impl OpenAiCompatibleLanguageModelProvider {
         if probe_inputs.is_empty() {
             return;
         }
+        // A healthy key means the new thread's first request already works;
+        // probing the backed-off ones would only spend requests to learn what
+        // their own backoff expiry reports for free.
+        let any_key_healthy = {
+            let health = key_health.lock();
+            let now = Instant::now();
+            probe_inputs.iter().any(|(slot, _)| {
+                let slot_health = health.get(*slot);
+                slot_health.enabled && !slot_health.is_backed_off(now)
+            })
+        };
+        if any_key_healthy {
+            return;
+        }
         if !claim_key_reprobe(&mut last_key_reprobe_at.lock(), Instant::now()) {
             log::debug!("reset_key_session: probes skipped, last burst within cooldown");
             return;

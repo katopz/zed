@@ -2,7 +2,10 @@
 //! do not conflict on them (plan 038).
 
 use super::*;
-use health::KeyHealth;
+use health::{
+    ATTESTED_SCOUT_INTERVAL, FAIL_OPEN_SCOUT_STALE, KeyGate, KeyHealth, is_rate_limit, key_gate,
+    retry_stream,
+};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -407,4 +410,121 @@ fn key_reprobe_bursts_are_spaced_by_the_cooldown() {
         start + KEY_REPROBE_COOLDOWN
     ));
     assert_eq!(last_reprobe_at, Some(start + KEY_REPROBE_COOLDOWN));
+}
+
+fn backed_off_pair(attested: bool, now: Instant) -> (Vec<(Arc<str>, KeySlot)>, KeyHealthTracker) {
+    let candidates: Vec<(Arc<str>, KeySlot)> = vec![
+        (Arc::<str>::from("key-a"), KeySlot::Primary),
+        (Arc::<str>::from("key-b"), KeySlot::Secondary),
+    ];
+    let mut health = KeyHealthTracker::default();
+    for (_, slot) in &candidates {
+        let hint = attested.then_some(Duration::from_secs(3600));
+        health.record_rate_limit(*slot, now, hint, None);
+    }
+    (candidates, health)
+}
+
+#[test]
+fn key_gate_is_open_while_any_key_is_healthy() {
+    let now = Instant::now();
+    let (candidates, mut health) = backed_off_pair(false, now);
+    health.record_success(KeySlot::Secondary);
+    assert_eq!(key_gate(&candidates, &mut health, now), KeyGate::Open);
+    assert_eq!(key_gate(&candidates, &mut health, now), KeyGate::Open);
+}
+
+#[test]
+fn key_gate_lets_one_scout_check_a_speculative_backoff() {
+    let now = Instant::now();
+    let (candidates, mut health) = backed_off_pair(false, now);
+    assert_eq!(key_gate(&candidates, &mut health, now), KeyGate::Scout);
+    assert!(
+        matches!(
+            key_gate(&candidates, &mut health, now),
+            KeyGate::Hold { .. }
+        ),
+        "a second thread must not check while the scout is out"
+    );
+    health.fail_open_scout_since = None;
+    assert_eq!(
+        key_gate(&candidates, &mut health, now + Duration::from_secs(1)),
+        KeyGate::Scout,
+        "a speculative window may be re-checked once the scout reports"
+    );
+}
+
+#[test]
+fn key_gate_reclaims_a_lost_scout() {
+    let now = Instant::now();
+    let (candidates, mut health) = backed_off_pair(true, now);
+    health.fail_open_scout_since = Some(now);
+    let later = now + FAIL_OPEN_SCOUT_STALE + Duration::from_secs(1);
+    assert_eq!(
+        key_gate(&candidates, &mut health, later),
+        KeyGate::Scout,
+        "a scout whose future was lost never wedges the provider"
+    );
+}
+
+#[test]
+fn key_gate_spaces_scouts_against_attested_windows() {
+    let now = Instant::now();
+    let (candidates, mut health) = backed_off_pair(true, now);
+    assert_eq!(key_gate(&candidates, &mut health, now), KeyGate::Scout);
+    health.fail_open_scout_since = None;
+    let KeyGate::Hold { retry_after } =
+        key_gate(&candidates, &mut health, now + Duration::from_secs(10))
+    else {
+        panic!("an attested window is re-checked at most once per interval");
+    };
+    assert!(
+        retry_after > Duration::from_secs(3000),
+        "hold carries the reset hint"
+    );
+    assert_eq!(
+        key_gate(&candidates, &mut health, now + ATTESTED_SCOUT_INTERVAL),
+        KeyGate::Scout
+    );
+}
+
+#[test]
+fn retry_stream_holds_locally_while_a_scout_is_out() {
+    let now = Instant::now();
+    let (candidates, mut health) = backed_off_pair(false, now);
+    assert_eq!(key_gate(&candidates, &mut health, now), KeyGate::Scout);
+    let key_health = Arc::new(ParkingMutex::new(health));
+    let attempts = Arc::new(parking_lot::Mutex::new(0_usize));
+
+    let attempts_for_closure = attempts.clone();
+    let result: Result<i32, _> = smol::block_on(retry_stream(
+        &candidates,
+        &key_health,
+        None,
+        LanguageModelProviderName::new("test"),
+        move |_api_key| {
+            *attempts_for_closure.lock() += 1;
+            Box::pin(async move { Ok(1_i32) })
+        },
+    ));
+
+    let error = result.expect_err("held requests fail locally");
+    assert!(is_rate_limit(&error));
+    assert_eq!(*attempts.lock(), 0, "no request reaches the upstream");
+}
+
+#[test]
+fn retry_stream_scout_releases_the_channel_when_done() {
+    let now = Instant::now();
+    let (candidates, health) = backed_off_pair(false, now);
+    let key_health = Arc::new(ParkingMutex::new(health));
+    let result: Result<i32, _> = smol::block_on(retry_stream(
+        &candidates,
+        &key_health,
+        None,
+        LanguageModelProviderName::new("test"),
+        |_api_key| Box::pin(async move { Ok(7_i32) }),
+    ));
+    assert_eq!(result.expect("the scout goes through"), 7);
+    assert!(key_health.lock().fail_open_scout_since.is_none());
 }
