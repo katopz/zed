@@ -112,6 +112,16 @@ pub fn error_mentions_weekly(text: &str) -> bool {
         || lowered.contains("seven-day")
 }
 
+/// The error text is a provider rate-limit rejection of any kind: a 429, a
+/// GLM "Rate limit reached for requests", or a subscription usage limit.
+/// Native turn errors arrive stringified, so the typed category is gone.
+pub fn is_provider_rate_limit_text(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered.contains("rate limit")
+        || lowered.contains("too many requests")
+        || is_rate_limit_error(text)
+}
+
 /// Parse a session-limit reset schedule from `text`, interpreting the
 /// wall-clock time in the local timezone at `Local::now()`.
 pub fn parse_session_limit(text: &str, margin_secs: u64) -> Option<SessionLimitReset> {

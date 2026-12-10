@@ -347,6 +347,7 @@ fn overflow_test_data_with(
         actual_input_tokens: Some(300_000),
         had_error: false,
         had_api_error: false,
+        api_error_rate_limited: false,
         stop_phase: context::StopPhase::Working,
         context_exceeds_limit: true,
         cutoff_context_full: false,
@@ -4057,7 +4058,30 @@ fn an_overflowed_thread_whose_request_keeps_failing_hands_off_on_its_last_retry(
     data.had_api_error = true;
     data.context_exceeds_limit = false;
     assert!(!overflow_backoff_exhausted(&data));
+
+    data.context_exceeds_limit = true;
+    data.api_error_rate_limited = true;
+    assert!(
+        !overflow_backoff_exhausted(&data),
+        "a rate-limited thread never forks: the successor hits the same quota"
+    );
     chain::reset_llm_failures(session);
+}
+
+#[test]
+fn provider_rate_limit_text_covers_glm_and_http_forms() {
+    use crate::session_limit::is_provider_rate_limit_text;
+    assert!(is_provider_rate_limit_text(
+        "Rate limit reached for requests"
+    ));
+    assert!(is_provider_rate_limit_text("HTTP 429 Too Many Requests"));
+    assert!(is_provider_rate_limit_text(
+        "{\"errorKind\": \"rate_limit\"}"
+    ));
+    assert!(!is_provider_rate_limit_text(
+        "stream closed: connection reset"
+    ));
+    assert!(!is_provider_rate_limit_text("context length exceeded"));
 }
 
 #[test]

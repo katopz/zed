@@ -21,6 +21,10 @@ pub struct State {
     pub(super) key_health_dirty: Arc<ParkingMutex<Option<Task<()>>>>,
     /// Path under `paths::data_dir()` where `key_health` is persisted.
     pub(super) key_health_path: PathBuf,
+    /// When the last new-thread re-probe burst fired. Every auto_prompt fork
+    /// creates a thread, and a burst pings every configured key, so without a
+    /// cooldown a fork-heavy chain spends quota on probes alone.
+    pub(super) last_key_reprobe_at: Arc<ParkingMutex<Option<Instant>>>,
     pub(super) settings: OpenAiCompatibleSettings,
     pub(super) credentials_provider: Arc<dyn CredentialsProvider>,
 }
@@ -224,9 +228,10 @@ impl OpenAiCompatibleLanguageModelProvider {
         // rotation cursor. The probes below remain: they re-verify every
         // configured key (including backed-off ones) so stale backoffs clear
         // before the new thread's first pick.
-        let (probe_inputs, key_health, key_health_dirty, key_health_path) =
+        let (last_key_reprobe_at, probe_inputs, key_health, key_health_dirty, key_health_path) =
             self.state.read_with(cx, |state, _| {
                 (
+                    state.last_key_reprobe_at.clone(),
                     state.all_probe_inputs(),
                     state.key_health.clone(),
                     state.key_health_dirty.clone(),
@@ -234,6 +239,10 @@ impl OpenAiCompatibleLanguageModelProvider {
                 )
             });
         if probe_inputs.is_empty() {
+            return;
+        }
+        if !claim_key_reprobe(&mut last_key_reprobe_at.lock(), Instant::now()) {
+            log::debug!("reset_key_session: probes skipped, last burst within cooldown");
             return;
         }
         let http_client = self.http_client.clone();
@@ -287,6 +296,23 @@ impl OpenAiCompatibleLanguageModelProvider {
         })
         .detach();
     }
+}
+
+/// Minimum gap between two new-thread re-probe bursts. A probe only clears a
+/// backoff that already expires on its own, so a burst per fork buys nothing
+/// over one per cooldown window.
+pub(super) const KEY_REPROBE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+/// Records `now` as the latest burst and returns true when no burst fired
+/// within [`KEY_REPROBE_COOLDOWN`].
+pub(super) fn claim_key_reprobe(last_reprobe_at: &mut Option<Instant>, now: Instant) -> bool {
+    if last_reprobe_at
+        .is_some_and(|last| now.saturating_duration_since(last) < KEY_REPROBE_COOLDOWN)
+    {
+        return false;
+    }
+    *last_reprobe_at = Some(now);
+    true
 }
 
 pub(super) struct ConfigurationView {
@@ -412,6 +438,7 @@ impl State {
                 key_health,
                 key_health_dirty,
                 key_health_path,
+                last_key_reprobe_at: Arc::new(ParkingMutex::new(None)),
                 settings,
                 credentials_provider,
             }

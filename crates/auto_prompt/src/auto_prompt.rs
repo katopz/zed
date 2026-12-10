@@ -704,6 +704,9 @@ pub struct LlmCallData {
     /// Use this (not `had_error`) for decisions with a high cost of a false
     /// positive, like the context-overflow backoff guard in `decide_with_llm`.
     pub had_api_error: bool,
+    /// The failed completion request was a provider rate limit. A fork while
+    /// limited only spends more requests against the same exhausted quota.
+    pub api_error_rate_limited: bool,
     /// Current stop lifecycle phase (Working, PreStop, Verified).
     /// Controls confidence thresholds and scopes the handbrake to post-verification.
     pub stop_phase: context::StopPhase,
@@ -767,6 +770,7 @@ impl std::fmt::Debug for LlmCallData {
             .field("actual_input_tokens", &self.actual_input_tokens)
             .field("had_error", &self.had_error)
             .field("had_api_error", &self.had_api_error)
+            .field("api_error_rate_limited", &self.api_error_rate_limited)
             .field("stop_phase", &self.stop_phase)
             .field("context_exceeds_limit", &self.context_exceeds_limit)
             .field("cutoff_context_full", &self.cutoff_context_full)
@@ -1991,6 +1995,7 @@ fn decide_precheck(
                 actual_input_tokens,
                 had_error: thread.read(cx).had_error(),
                 had_api_error: thread.read(cx).had_api_error(),
+                api_error_rate_limited: api_error_rate_limited(thread.read(cx)),
                 stop_phase,
                 context_exceeds_limit,
                 cutoff_context_full: false,
@@ -2483,6 +2488,7 @@ fn decide_with_context(
         actual_input_tokens: auto_prompt_ctx.actual_input_tokens,
         had_error: auto_prompt_ctx.had_error,
         had_api_error: auto_prompt_ctx.had_api_error,
+        api_error_rate_limited: api_error_rate_limited(thread.read(cx)),
         stop_phase,
         context_exceeds_limit,
         cutoff_context_full,
@@ -2546,6 +2552,12 @@ fn maybe_clarification_request(data: &LlmCallData) -> Option<AutoPromptOutcome> 
 /// "continue" dispatches back into the same blocked API forever (the
 /// send → 405 → decide → send loop that froze Zed while the GLM endpoint was
 /// WAF-blocked, 2026-09-11). Extracted so the rule is directly testable.
+fn api_error_rate_limited(thread: &acp_thread::AcpThread) -> bool {
+    thread
+        .last_api_error()
+        .is_some_and(session_limit::is_provider_rate_limit_text)
+}
+
 fn should_defer_after_retry_exhaustion(had_api_error: bool) -> bool {
     had_api_error
 }

@@ -363,8 +363,13 @@ pub(crate) fn batch_map_pointer(summary: &str) -> Option<String> {
 /// (sprint!412: a 500k+ GLM thread broke mid-request). On this last attempt
 /// the thread is treated like a full window: a same-thread summarize request
 /// fails the same way, so the handoff must come from outside the thread.
+///
+/// A rate limit never qualifies: the successor's first turn, the handoff
+/// summary call, its title generation and the new-thread key probes all hit
+/// the same exhausted quota — the issue-007 death spiral that made GLM rate
+/// limits a daily event once this handoff shipped.
 pub(crate) fn overflow_backoff_exhausted(data: &LlmCallData) -> bool {
-    if !data.context_exceeds_limit || !data.had_api_error {
+    if !data.context_exceeds_limit || !data.had_api_error || data.api_error_rate_limited {
         return false;
     }
     let max_retries = load_config_cached().unwrap_or_default().max_llm_retries;

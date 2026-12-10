@@ -464,6 +464,7 @@ mod hidden_thread_async {
             actual_input_tokens: None,
             had_error: false,
             had_api_error: false,
+            api_error_rate_limited: false,
             stop_phase: crate::context::StopPhase::Working,
             context_exceeds_limit: false,
             cutoff_context_full: false,

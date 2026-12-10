@@ -59,6 +59,7 @@ fn fake_state_with_no_keys() -> State {
         key_health: Arc::new(ParkingMutex::new(KeyHealthTracker::default())),
         key_health_dirty: Arc::new(ParkingMutex::new(None)),
         key_health_path: key_health_path_for("test"),
+        last_key_reprobe_at: Arc::new(ParkingMutex::new(None)),
         settings: OpenAiCompatibleSettings {
             api_url: "https://example.test".to_string(),
             ..Default::default()
@@ -386,4 +387,24 @@ fn classify_probe_error_other_status_becomes_err_with_message() {
         }
         other => panic!("expected Err, got {other:?}"),
     }
+}
+
+#[test]
+fn key_reprobe_bursts_are_spaced_by_the_cooldown() {
+    let start = Instant::now();
+    let mut last_reprobe_at = None;
+    assert!(claim_key_reprobe(&mut last_reprobe_at, start));
+    assert!(!claim_key_reprobe(
+        &mut last_reprobe_at,
+        start + Duration::from_secs(60)
+    ));
+    assert!(!claim_key_reprobe(
+        &mut last_reprobe_at,
+        start + KEY_REPROBE_COOLDOWN - Duration::from_secs(1)
+    ));
+    assert!(claim_key_reprobe(
+        &mut last_reprobe_at,
+        start + KEY_REPROBE_COOLDOWN
+    ));
+    assert_eq!(last_reprobe_at, Some(start + KEY_REPROBE_COOLDOWN));
 }

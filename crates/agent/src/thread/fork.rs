@@ -372,7 +372,9 @@ pub(crate) async fn stream_completion_with_retry(
         };
         match result {
             Ok(stream) => return Ok(stream),
-            Err(err) if attempt < METADATA_GENERATION_MAX_RETRIES => {
+            // A rate-limit answer will not change 500ms later; retrying it
+            // only spends another request against the exhausted quota.
+            Err(err) if attempt < METADATA_GENERATION_MAX_RETRIES && !is_rate_limit(&err) => {
                 attempt += 1;
                 log::warn!(
                     "metadata generation call failed (attempt {attempt}/{METADATA_GENERATION_MAX_RETRIES}): {err:#}, retrying"
@@ -384,6 +386,16 @@ pub(crate) async fn stream_completion_with_retry(
             Err(err) => return Err(err),
         }
     }
+}
+
+fn is_rate_limit(error: &LanguageModelCompletionError) -> bool {
+    matches!(
+        error,
+        LanguageModelCompletionError::ProviderRejection {
+            category: ProviderErrorCategory::RateLimit,
+            ..
+        }
+    )
 }
 
 pub(super) fn push_image_markdown(markdown: &mut String, image: &LanguageModelImage) {
