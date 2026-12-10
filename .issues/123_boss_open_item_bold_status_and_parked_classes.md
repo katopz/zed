@@ -9,4 +9,5 @@
 - [x] Status line found past leading markdown markers (`*`, `_`, `>`).
 - [x] A status whose first word is PARKED / INTEL / DEFERRED hides the file, checkbox or not (position-gated like LANDED; "OPEN — deferred design lane" stays open). Verdict (Claude, under the 2026-11-11 gating law): reverse the old "surface PARKED, the boss triages" contract; the triage cost a turn per item per tick and changed nothing.
 - [x] An OPEN first word is never finished by a later word ("OPEN — T1 CLOSED" stays open).
-- [ ] Live: after the agent-mail CLI reinstall, `agent-mail rig status` per-repo counts drop and boss incidents stop naming parked items.
+- [x] CLI measured 2026-12-10 19:37 (+07): `agent-mail rig status` (new binary) cut the fleet count 279 → 250 (riir-train 179→166, riir-refine 18→11, seal-sprints 30→27, riir-infer 13→11, riir-ai 8→6, riir-dapps 7→6, seal-remake 6→5).
+- [ ] Live: the running Zed links the old `agent_mail` and rewrites `fleet-cache.json` with the old counts (seen 19:35) — confirm after the Zed reinstall that the cache holds the lower counts and boss incidents stop naming parked items.
