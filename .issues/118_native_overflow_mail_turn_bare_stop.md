@@ -24,6 +24,23 @@ Token usage (`request_token_usage`): the mail turn `037589da` ran at **536,128 c
 
 Timing: the stop happened at 21:19 local on 12-09. The running `Zed Dev.app` binary was built 23:41 and started 00:03, so **this stop is on the pre-`e59624d4cd` binary**. The sticky flag explains why the mail turn stopped after one tool. It does NOT explain why auto_prompt, which DID run on that stop, neither asked for the Summary nor forked, and nothing in any build makes an over-threshold native thread recover from a bare stop. That is the bug that is still left. Zed.log rotates at ~1 MB (~13 min of history here), so the 14:19Z auto_prompt decision line is gone; `ZED_AUTO_PROMPT_LOG` was off (`/tmp/zed_auto_prompt` empty).
 
+## amo evidence — thread 5d58a8d6 (session `cbaa2980-4b13-4b4d-a2bd-178ff2afa727`, "riir-infer 1300 Q6 probe re-run receipt", GLM), captured 2026-12-10 10:47 local
+
+Saved before the app swap at `amo:~/i118-evidence-5d58a8d6-20261210-1047/` (thread.json = decompressed threads.db blob, Zed.log + Zed.log.old). The running binary was built 2026-12-09 22:43 local, BEFORE e59624d4cd (i117) and 8453e52cc8 (i118), so this is old-binary behaviour plus one new finding.
+
+| entries | what happened |
+|---|---|
+| 39, 47, 49 | real `## Summary` closings on 12-09 (~13:4x local) |
+| 50 → 53 | wake mail (`01a25971`, due 06:45Z) → tool-only turn → `Resume` → tool-only, ended bare. The auto_prompt ownership mark was written 13:54 local (the last mark ever for this session), then **19 h of silence**. This matches gap 2: the stale reader saw entry 49's Summary as this stop's message. |
+| 54 → 93 | mail at ~02:06Z 12-10 started a ~38-tool turn with no text at all, ending on four `send_message` calls (incl. the wake re-arm). Bare stop. |
+| 94 … 105 | six mails, each starting a turn of exactly ONE tool call then stop. This is the i117 sticky boundary flag on the old binary. ~376–387K cache-read tokens per request, over the 320K gate, and no Summary or fork ever. |
+
+The ownership mark (`~/.agent-mail/auto_prompt/cbaa2980…`) was last written 12-09 13:54 and never on any of the 12-10 stops, while other sessions were marked the same day. `chain_auto_prompt` writes the mark right after its "no thread view" and "auto-prompt disabled" checks. So every 12-10 stop of this thread was dropped before auto_prompt saw it. Zed restarted at 23:58 and the thread had no open view. Its turns were mail-resumed by the bridge, which pins view-less threads (`agent_mail_bridge.rs` `pinned_threads`: "resumed threads have no panel view to own them … nothing else observes a view-less `AcpThread`"). Its stops therefore never reached `ConversationView::chain_auto_prompt`, the only auto_prompt stop hook. The sidebar evicted its later-opened view at 10:42 and 10:44 (retained_threads cap 8).
+
+### Gap 7 (NEW, not fixed by 8453e52cc8): view-less mail-driven threads never reach auto_prompt
+
+A native thread resumed or spawned by mail with no panel view, after a restart or once evicted from the 8-view retention cap, runs turns that no auto_prompt stop hook observes. It gets no Summary demand, no overflow fork, and no continuation. Fleet threads are mostly mail-driven, so this hits the common case. **Wanted:** the stop of every pinned mail thread (`pinned_threads` / `waiting_pins`) reaches the same `run_auto_prompt` decision as a viewed thread. Options: the panel keeps (or recreates) a background `ConversationView` for a pinned session while its turn runs, or a view-less stop hook in agent_ui subscribes to pinned `AcpThread` `Stopped` events and drives the decision without a view (dispatch needs a view for same-thread sends, so the first option is likely simpler).
+
 ## Gaps found by reading the code (each one can produce "stops once, human must type")
 
 1. **Context overflow is only checked when a fork is dispatched, never at a stop.** `dispatch_action` compares `effective` against `threshold` to choose a new thread, but it is only reached through a `DispatchNow`. The overflow Phase 1 (`CONTEXT_OVERFLOW_SUMMARY_PROMPT`, `overflow.rs`) runs only on paths that already decided to continue. A bare `EndTurn` stop at 536K that `decide` turns into `NoAction` (any `no_action` reason) leaves an overflowed thread idle with no Summary. **Rule wanted:** a native thread whose last request is over `threshold` must never settle on `NoAction` without first sending the Phase 1 summary request (or a `<stop>`-terminal Summary must already exist in the CURRENT turn).
@@ -59,6 +76,7 @@ Native fake-model thread with `actual_input_tokens` > threshold. Mid-turn: post 
 - [x] (8453e52cc8) Mail-started turns do not count toward `near_instant_turns`, and their stop always gets a decision (no loss from the stop-#1 abandon followed by the mail turn).
 - [x] (8453e52cc8) Human message on an over-threshold native thread keeps or re-arms the overflow state, so typing once leads to Summary and then a fork.
 - [x] (8453e52cc8) `mark_auto_prompt_owned` only on dispatch (or cleared on `NoAction`/skip), so the watchdog can rescue a dropped stop.
+- [ ] Gap 7: view-less mail-driven (pinned) threads' stops reach `run_auto_prompt` (see amo evidence).
 - [ ] Stream-cap queued fork: show it on the thread and keep it when a human message arrives.
 - [x] (8453e52cc8) Tests: the repro shape plus variants (a)–(c); the i117 boundary tests stay green.
 - [ ] Ops: rotate `Zed.log` larger (or turn `ZED_AUTO_PROMPT_LOG` on by default for native decisions) so the next instance keeps its `decision result` line; this one was lost after ~13 min.
