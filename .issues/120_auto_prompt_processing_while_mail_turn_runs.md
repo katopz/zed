@@ -1,5 +1,5 @@
 # 120 — auto_prompt shows "Processing…" (and spends an orchestrator call) on a thread a mail turn is running
-**Status:** FIXED in the commit that adds this file — awaiting live confirmation
+**Status:** FIXED in c033dbae93 — awaiting live confirmation
 
 ## Evidence (amo Zed.log, 2026-12-10, i119 build)
 - 16:04:06 `[deliver] 1 envelope(s) start a turn on session f6d43707`; 16:04:08 `on_thread_stopped` starts a decision; 16:04:19 `agent resumed while the decision was pending — dropping it (session=f6d43707, status=Generating)`.
