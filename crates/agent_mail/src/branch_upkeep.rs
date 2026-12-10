@@ -13,6 +13,12 @@
 //! Routing is the orchestrator's: the run mails it the verdict table (owner =
 //! last committer) — land the green ones, hand the conflicts to their owner
 //! while they are small, propose `archive/<branch>` retirement for dead ones.
+//!
+//! Stand-downs (owner rulings 2026-12-09 + 2026-12-10): a branch whose sprint
+//! ticket holds a LIVE `**Claimed:**` lease, and a branch whose tip is younger
+//! than 48h, are booked/live work the drift counters cannot see — the alarm
+//! class is replaced by an informational STAND-DOWN row so crossings do not
+//! refuse work off a stale record.
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -30,6 +36,10 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// build to learn what its age already says.
 const ABANDONED_IDLE_HOURS: u64 = 30 * 24;
 const ABANDONED_BEHIND: usize = 1000;
+/// A tip committed this recently is a live surface regardless of the counters
+/// (owner ruling 2026-12-10: shop-chaos-lane read ABANDONED at 27h idle off a
+/// yesterday commit — the behind arm fired on an active wip surface).
+const FRESH_TIP_HOURS: u64 = 48;
 /// Branches parked by a live booking chain the sweep cannot see: the
 /// riir-infer issue-1259 chain keeps the i1254 branch pair booked in
 /// WHICHEVER clone holds it (owner adjudication 2026-12-09; the branches
@@ -43,6 +53,90 @@ fn is_stay_parked(repo: &str, branch: &str) -> bool {
     STAY_PARKED_REPOS.contains(&repo) && STAY_PARKED_BRANCHES.contains(&branch)
 }
 
+/// The fleet claim-lease grammar: `**Claimed:** <session>, <epoch>, expires
+/// <ISO-UTC>` on its own line. `2026-12-12T08:52Z` (minutes, no seconds) and
+/// full RFC 3339 both parse.
+fn parse_expires(token: &str) -> Option<i64> {
+    let t = token.trim();
+    let z = t.trim_end_matches('Z');
+    chrono::DateTime::parse_from_rfc3339(&format!("{z}:00Z"))
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(&format!("{z}:00+00:00")))
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(t))
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+/// Live-lease read of one `**Claimed:**` remainder: unexpired → the
+/// stand-down reason; unparsable → fail-closed (treated live, named). An
+/// expired lease is not live.
+fn claim_line_live(rest: &str, now: i64) -> Option<String> {
+    let mut fields = rest.trim_start().splitn(3, ',');
+    let session = fields.next()?.trim();
+    fields.next()?; // the epoch is bookkeeping; the expiry is the authority
+    let expiry = fields.next()?.trim();
+    let token = expiry
+        .strip_prefix("expires")
+        .map(str::trim)
+        .unwrap_or(expiry)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    match parse_expires(token) {
+        Some(expires) if expires > now => Some(format!("{session} until {token}")),
+        Some(_) => None,
+        None => Some(format!(
+            "{session} — unparsable expiry '{token}'; treated live (fail-closed)"
+        )),
+    }
+}
+
+/// The sprint-ticket lease plane (owner ruling 2026-12-10): a parked branch
+/// whose sprint id maps to a ticket holding a LIVE `**Claimed:**` line is
+/// booked work the drift counter cannot see. Searched: the clone's own
+/// `.issues`/`.plans`, then the fleet's `seal-sprints` ticket repo beside the
+/// workspace root.
+fn live_lease_reason(root: &Path, repo: &Path, branch: &str, now: i64) -> Option<String> {
+    let digits: String = branch
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let number: u32 = digits.parse().ok()?;
+    let mut ticket_dirs = vec![repo.join(".issues"), repo.join(".plans")];
+    let sprints = root.join("seal-sprints");
+    if sprints != repo {
+        ticket_dirs.push(sprints.join(".issues"));
+        ticket_dirs.push(sprints.join(".plans"));
+    }
+    for dir in ticket_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if !name.ends_with(".md")
+                || !(name.starts_with(&format!("{number}_"))
+                    || name.starts_with(&format!("{number:03}_")))
+            {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            for line in text.lines() {
+                let Some(at) = line.find("**Claimed:**") else {
+                    continue;
+                };
+                if let Some(reason) = claim_line_live(&line[at + "**Claimed:**".len()..], now) {
+                    return Some(format!("{name}: {reason}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     CleanGreen,
@@ -54,6 +148,11 @@ pub enum Verdict {
     },
     /// Too old or too far behind to be worth a rebase: propose retirement.
     Abandoned,
+    /// Booked or live work the counters cannot see: informational, never an
+    /// alarm a crossing should act on.
+    StandDown {
+        reason: String,
+    },
     /// The rebase or the check could not run (not a property of the branch).
     Error {
         detail: String,
@@ -67,6 +166,7 @@ impl Verdict {
             Verdict::CleanRed { crates } => format!("CLEAN+RED {}", crates.join(",")),
             Verdict::Conflict { files } => format!("CONFLICT {}", files.join(",")),
             Verdict::Abandoned => "ABANDONED (retire: archive/<branch> tag + remote delete)".into(),
+            Verdict::StandDown { reason } => format!("STAND-DOWN {reason}"),
             Verdict::Error { detail } => format!("ERROR {detail}"),
         }
     }
@@ -299,19 +399,37 @@ pub fn check_workspace(
             let owner =
                 git(&repo, &["log", "-1", "--format=%an <%ae>", &remote]).unwrap_or_default();
             let key = format!("{repo_name}/{branch}");
+            // Live lease + fresh-tip stand-downs are recomputed every run:
+            // both are time-sensitive, so neither may ride the sha cache.
+            let lease = live_lease_reason(root, &repo, &branch, now);
+            let fresh_tip = idle_hours < FRESH_TIP_HOURS;
             let cached = cache.get(&key).filter(|report| {
                 report.branch_sha == branch_sha
                     && report.develop_sha == develop_sha
-                    && !matches!(report.verdict, Verdict::Error { .. })
+                    && !matches!(
+                        report.verdict,
+                        Verdict::Error { .. } | Verdict::StandDown { .. }
+                    )
             });
             let abandoned = idle_hours >= ABANDONED_IDLE_HOURS || behind >= ABANDONED_BEHIND;
-            let verdict = match (cached, run_checks) {
-                _ if abandoned => Verdict::Abandoned,
-                (Some(report), _) => report.verdict.clone(),
-                (None, true) => check_branch(&repo, &branch, &scratch, &target_dir),
-                (None, false) => Verdict::Error {
-                    detail: "not checked (--no-test)".into(),
-                },
+            let verdict = if let Some(reason) = lease {
+                Verdict::StandDown { reason }
+            } else if fresh_tip {
+                match cached.map(|report| &report.verdict) {
+                    Some(Verdict::CleanGreen) => Verdict::CleanGreen,
+                    _ => Verdict::StandDown {
+                        reason: format!("tip {idle_hours}h old (<{FRESH_TIP_HOURS}h — live surface)"),
+                    },
+                }
+            } else {
+                match (cached, run_checks) {
+                    _ if abandoned => Verdict::Abandoned,
+                    (Some(report), _) => report.verdict.clone(),
+                    (None, true) => check_branch(&repo, &branch, &scratch, &target_dir),
+                    (None, false) => Verdict::Error {
+                        detail: "not checked (--no-test)".into(),
+                    },
+                }
             };
             reports.push(BranchReport {
                 repo: repo_name.clone(),
@@ -337,6 +455,7 @@ pub fn report(reports: &[BranchReport]) -> String {
         Verdict::CleanRed { .. } => 2,
         Verdict::Error { .. } => 3,
         Verdict::Abandoned => 4,
+        Verdict::StandDown { .. } => 5,
     });
     let mut lines = ordered
         .iter()
@@ -352,10 +471,22 @@ pub fn report(reports: &[BranchReport]) -> String {
             )
         })
         .collect::<Vec<_>>();
-    lines.push(format!(
-        "{} parked branch(es) measured; nothing was pushed and no branch ref moved",
-        reports.len()
-    ));
+    let stand_downs = reports
+        .iter()
+        .filter(|report| matches!(report.verdict, Verdict::StandDown { .. }))
+        .count();
+    lines.push(if stand_downs > 0 {
+        format!(
+            "{} parked branch(es) measured, {} stand-down (live lease or fresh tip); nothing was pushed and no branch ref moved",
+            reports.len(),
+            stand_downs
+        )
+    } else {
+        format!(
+            "{} parked branch(es) measured; nothing was pushed and no branch ref moved",
+            reports.len()
+        )
+    });
     lines.join("\n")
 }
 
@@ -576,6 +707,105 @@ mod tests {
                 "the exclusion is repo-scoped, not global: {reports:#?}"
             );
         }
+    }
+
+    #[test]
+    fn live_leases_and_fresh_tips_stand_the_alarm_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-q", "-b", "develop"]);
+        run(&origin, &["config", "user.email", "t@t"]);
+        run(&origin, &["config", "user.name", "t"]);
+        commit(&origin, "base.txt", "base\n", 10);
+        for (branch, file, days) in [
+            ("s167", "a.txt", 3),
+            ("s168", "b.txt", 1),
+            ("s169", "c.txt", 3),
+            ("s170", "d.txt", 3),
+        ] {
+            run(&origin, &["checkout", "-q", "-b", branch]);
+            commit(&origin, file, "body\n", days);
+            run(&origin, &["checkout", "-q", "develop"]);
+        }
+
+        let workspace = root.join("ws");
+        let tickets = workspace.join("seal-sprints").join(".issues");
+        std::fs::create_dir_all(&tickets).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let stamp = |offset_secs: i64| {
+            chrono::DateTime::from_timestamp(now + offset_secs, 0)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%MZ")
+                .to_string()
+        };
+        std::fs::write(
+            tickets.join("167_sprint.md"),
+            format!(
+                "**Status:** open\n**Claimed:** katgpt-rs-14@amo, 1796892746, expires {}\n",
+                stamp(48 * 3600)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tickets.join("170_sprint.md"),
+            format!(
+                "**Status:** open\n**Claimed:** gone@amo, 1796892746, expires {}\n",
+                stamp(-3600)
+            ),
+        )
+        .unwrap();
+
+        run(
+            root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                workspace.join("plain").to_str().unwrap(),
+            ],
+        );
+
+        let reports = check_workspace(
+            &workspace,
+            &root.join("state"),
+            DEFAULT_IDLE,
+            false,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let verdict = |branch: &str| {
+            reports
+                .iter()
+                .find(|report| report.branch == branch)
+                .map(|report| report.verdict.clone())
+        };
+        let leased = verdict("s167");
+        assert!(
+            matches!(&leased, Some(Verdict::StandDown { reason })
+                if reason.contains("167_sprint.md") && reason.contains("katgpt-rs-14@amo")),
+            "{leased:?}"
+        );
+        let fresh = verdict("s168");
+        assert!(
+            matches!(&fresh, Some(Verdict::StandDown { reason }) if reason.contains("live surface")),
+            "{fresh:?}"
+        );
+        assert_eq!(
+            verdict("s169"),
+            Some(Verdict::Error {
+                detail: "not checked (--no-test)".into()
+            }),
+            "no ticket, old tip: the ordinary path"
+        );
+        assert_eq!(
+            verdict("s170"),
+            Some(Verdict::Error {
+                detail: "not checked (--no-test)".into()
+            }),
+            "an expired lease is not live"
+        );
     }
 
     #[test]
