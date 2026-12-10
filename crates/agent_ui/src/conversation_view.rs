@@ -792,6 +792,12 @@ fn subagent_sessions_referenced_by_tool_calls(
     })
 }
 
+/// The thread is running a turn the agent-mail bridge started.
+fn is_running_mail_turn(thread: &Entity<AcpThread>, cx: &App) -> bool {
+    let thread = thread.read(cx);
+    thread.status() == ThreadStatus::Generating && thread.latest_submission_was_mail()
+}
+
 fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
     match event {
         AcpThreadEvent::NewEntry
@@ -2010,18 +2016,26 @@ impl ConversationView {
             }
             AcpThreadEvent::StatusChanged => {
                 if let Some(active) = self.thread_view(&session_id) {
+                    let mail_turn = is_running_mail_turn(thread, cx);
                     active.update(cx, |active, cx| {
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
+                        if mail_turn {
+                            active.yield_auto_prompt_to_mail_turn(cx);
+                        }
                     });
                 }
             }
             AcpThreadEvent::SubmissionUpdated(submission_id) => {
                 if let Some(active) = self.thread_view(&session_id) {
                     let is_latest = thread.read(cx).latest_submission_id() == Some(*submission_id);
+                    let mail_turn = is_latest && is_running_mail_turn(thread, cx);
                     active.update(cx, |active, cx| {
                         if is_latest {
                             active.current_submission = Some(*submission_id);
+                        }
+                        if mail_turn {
+                            active.yield_auto_prompt_to_mail_turn(cx);
                         }
                         cx.notify();
                     });

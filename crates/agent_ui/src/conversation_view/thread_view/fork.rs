@@ -1124,6 +1124,29 @@ impl ThreadView {
         !thread.has_in_progress_tool_calls()
     }
 
+    /// A mail delivery started a turn while auto_prompt was still deciding
+    /// how to continue the previous stop. The mail turn is the continuation:
+    /// drop the pending decision (and its orchestrator call) instead of
+    /// showing `Processing` on a running thread until the decision lands and
+    /// is discarded as stale. The mail turn's own stop re-runs the chain.
+    pub fn yield_auto_prompt_to_mail_turn(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(
+            self.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::Processing
+                | crate::auto_prompt::AutoPromptState::Scheduled
+        ) {
+            return false;
+        }
+        log::info!(
+            "[auto_prompt] mail turn started while a decision was pending — yielding to it (session={:?})",
+            self.thread.read(cx).session_id()
+        );
+        self.fork._auto_prompt_task = None;
+        self.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::Idle;
+        cx.notify();
+        true
+    }
+
     /// Drop the stuck-thread watchdog task, if any.
     ///
     /// Called by `auto_prompt::cancel_watchdog_for_thread` when the thread

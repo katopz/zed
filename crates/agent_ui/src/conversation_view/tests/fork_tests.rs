@@ -1549,3 +1549,58 @@ async fn test_retry_generation_resets_turn_stopwatch(cx: &mut TestAppContext) {
         "retry_generation must reset turn_started_at to a fresh Instant::now()"
     );
 }
+
+/// A mail delivery that starts a turn while auto_prompt is still deciding how
+/// to continue the previous stop is the continuation: the pending decision
+/// (and its orchestrator call) is dropped instead of showing `Processing` on
+/// a running thread. A turn that is not mail leaves the decision alone.
+#[gpui::test]
+async fn test_mail_turn_cancels_a_pending_auto_prompt_decision(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let connection = StubAgentConnection::new();
+    let (conversation_view, cx) =
+        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+    add_to_workspace(conversation_view.clone(), cx);
+    let thread = active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+    let set_pending_decision = |cx: &mut VisualTestContext| {
+        active_thread(&conversation_view, cx).update(cx, |view, cx| {
+            view.fork.auto_prompt_enabled = true;
+            view.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::Processing;
+            view.fork._auto_prompt_task = Some(gpui::Task::ready(()));
+            cx.notify();
+        });
+    };
+
+    set_pending_decision(cx);
+    let ordinary_turn = thread.update(cx, |thread, cx| thread.send_raw("ordinary", cx));
+    cx.run_until_parked();
+    active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+        assert_eq!(
+            view.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::Processing,
+            "a turn that is not mail does not cancel the decision"
+        );
+        assert!(view.fork._auto_prompt_task.is_some());
+    });
+    let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+    cx.update(|_, _cx| connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn));
+    ordinary_turn.await.log_err();
+    cx.run_until_parked();
+
+    set_pending_decision(cx);
+    thread.update(cx, |thread, _| thread.mark_next_submission_mail());
+    let _mail_turn = thread.update(cx, |thread, cx| thread.send_raw("mail from boss@amo", cx));
+    cx.run_until_parked();
+    active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+        assert_eq!(
+            view.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::Idle,
+            "the mail turn is the continuation"
+        );
+        assert!(
+            view.fork._auto_prompt_task.is_none(),
+            "the pending decision and its orchestrator call are dropped"
+        );
+    });
+}
