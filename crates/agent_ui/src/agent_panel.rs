@@ -1470,7 +1470,7 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -1594,7 +1594,7 @@ impl AgentPanel {
         };
 
         panel.ensure_native_agent_connection(cx);
-        panel.start_fork_tasks(cx);
+        panel.start_fork_tasks(window, cx);
         panel
     }
 

@@ -906,3 +906,143 @@ fn resolve_auto_prompt_fallback_prefers_the_thread_choice() {
     assert!(resolve_auto_prompt_fallback(None, Some(true)));
     assert!(resolve_auto_prompt_fallback(None, None));
 }
+
+fn mail_snapshot(session: &str, generating: bool) -> agent::MailSessionSnapshot {
+    agent::MailSessionSnapshot {
+        session_id: acp_v2::SessionId::new(session),
+        inbox: format!("zed-{session}"),
+        title: None,
+        title_generating: false,
+        generating,
+        unconfirmed: false,
+        turn_failed: false,
+        waiting_for_mail: false,
+        background_work: 0,
+    }
+}
+
+/// i118 gap 7: only a mail-driven session that is mid-turn and owned by no
+/// panel view needs a background view; an idle one has no stop coming, and
+/// a viewed one already reaches auto_prompt through its view.
+#[test]
+fn test_unhosted_mail_sessions_selects_generating_view_less_sessions() {
+    let sessions = [
+        mail_snapshot("viewed-busy", true),
+        mail_snapshot("viewless-busy", true),
+        mail_snapshot("viewless-idle", false),
+    ];
+    let viewed = [acp_v2::SessionId::new("viewed-busy")]
+        .into_iter()
+        .collect::<collections::HashSet<_>>();
+    assert_eq!(
+        crate::agent_panel::fork::unhosted_mail_sessions(sessions.iter(), &viewed),
+        vec![acp_v2::SessionId::new("viewless-busy")]
+    );
+}
+
+/// i118: a view whose fork waits behind the stream cap must survive idle
+/// cleanup — evicting it drops the queued fork's source view and the chain.
+#[gpui::test]
+async fn test_fork_queued_thread_not_cleaned_up(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+
+    let connection = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id("loadable-stub".into())
+        .with_telemetry_id("loadable-stub".into());
+    let (_session_id_a, thread_id_a) =
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    let session_id_a = active_session_id(&panel, &cx);
+    cx.update(|_, _cx| connection.end_turn(session_id_a.clone(), acp::StopReason::EndTurn));
+    cx.run_until_parked();
+
+    let (_session_id_b, thread_id_b) =
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    let session_id_b = active_session_id(&panel, &cx);
+    cx.update(|_, _cx| connection.end_turn(session_id_b.clone(), acp::StopReason::EndTurn));
+    cx.run_until_parked();
+
+    let set_state = |panel: &mut AgentPanel,
+                     thread_id: Option<ThreadId>,
+                     state: crate::auto_prompt::AutoPromptState,
+                     cx: &mut Context<AgentPanel>| {
+        let view = match thread_id {
+            Some(thread_id) => panel
+                .retained_threads
+                .get(&thread_id)
+                .expect("thread B retained")
+                .clone(),
+            None => panel
+                .active_conversation_view()
+                .expect("thread B active")
+                .clone(),
+        };
+        let thread_view = view
+            .read(cx)
+            .root_thread_view()
+            .expect("thread B connected");
+        thread_view.update(cx, |tv, _cx| {
+            tv.fork._auto_prompt_task = None;
+            tv.is_loading_contents = false;
+            tv.fork.auto_prompt_state = state;
+        });
+    };
+    panel.update(&mut cx, |panel, cx| {
+        set_state(
+            panel,
+            None,
+            crate::auto_prompt::AutoPromptState::ForkQueued {
+                generating: 5,
+                cap: 2,
+                deferral: 1,
+            },
+            cx,
+        )
+    });
+
+    cx.update(|_, cx| {
+        AgentSettings::override_global(
+            AgentSettings {
+                max_idle_retained_threads: 0,
+                ..AgentSettings::get_global(cx).clone()
+            },
+            cx,
+        );
+    });
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.load_agent_thread(
+            crate::Agent::NativeAgent,
+            thread_id_a,
+            None,
+            None,
+            true,
+            AgentThreadSource::Sidebar,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    panel.update(&mut cx, |panel, cx| panel.cleanup_retained_threads(cx));
+    panel.read_with(&cx, |panel, _cx| {
+        assert!(
+            panel.retained_threads.contains_key(&thread_id_b),
+            "a thread with a stream-cap-queued fork must survive cleanup"
+        );
+    });
+
+    panel.update(&mut cx, |panel, cx| {
+        set_state(
+            panel,
+            Some(thread_id_b),
+            crate::auto_prompt::AutoPromptState::Idle,
+            cx,
+        );
+        panel.cleanup_retained_threads(cx);
+    });
+    panel.read_with(&cx, |panel, _cx| {
+        assert!(
+            !panel.retained_threads.contains_key(&thread_id_b),
+            "once the fork is gone, the idle thread is cleanable again"
+        );
+    });
+}

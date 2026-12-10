@@ -228,6 +228,9 @@ pub(super) struct ForkAgentPanelState {
     /// `auto_prompt::peer_states` and injects them into the active agent
     /// thread as `AgentBoardNotification` entries. Held to keep the task alive.
     pub(super) _notification_drain_task: Option<Task<()>>,
+    /// i118 gap 7: keeps view-less mail-driven sessions hosted (see
+    /// [`AgentPanel::host_view_less_mail_sessions`]).
+    pub(super) _mail_sessions_subscription: Option<gpui::Subscription>,
     /// Plan 060: per-session tail fingerprint (entry count + hash of the last
     /// entry's markdown) already mirrored to the web Threads tab. Streaming
     /// entries update in place, so a plain count is not enough — the tail hash
@@ -242,6 +245,7 @@ impl Default for ForkAgentPanelState {
             auto_prompt_enabled: true,
             per_thread_auto_prompt: HashMap::default(),
             _notification_drain_task: None,
+            _mail_sessions_subscription: None,
             thread_broadcast_tails: HashMap::default(),
         }
     }
@@ -331,7 +335,12 @@ pub(super) const MAX_RETAINED_THREADS: usize = 8;
 impl AgentPanel {
     /// Fork tasks started once the panel exists: the verdict reviewer
     /// registration and the notification drain timer.
-    pub(super) fn start_fork_tasks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_fork_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fork._mail_sessions_subscription = Some(
+            cx.observe_global_in::<agent::MailInboxes>(window, |this, window, cx| {
+                this.host_view_less_mail_sessions(window, cx)
+            }),
+        );
         // Verdict ping-pong (proposal 001 phase 6): expose the panel's Claude
         // Code connection to the `request_verdict` tool. Re-registered if a
         // second panel spawns (last one wins); the reviewer re-resolves a
@@ -598,6 +607,81 @@ impl AgentPanel {
         Some(thread_id)
     }
 
+    /// i118 gap 7: a native session that mail spawned or resumed has no panel
+    /// view (the bridge pins its `AcpThread` alone), and auto_prompt's stop
+    /// hook lives on `ConversationView` — so its turns ended with no Summary
+    /// demand, no overflow fork and no continuation. Every such session that
+    /// is mid-turn gets a background view here; loading a live session
+    /// attaches to its running `AcpThread`, so the view sees the turn's stop.
+    pub(super) fn host_view_less_mail_sessions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent_id) = self.native_agent_entity_id(cx) else {
+            return;
+        };
+        let Some(inboxes) = cx.try_global::<agent::MailInboxes>() else {
+            return;
+        };
+        let viewed = self
+            .conversation_views()
+            .into_iter()
+            .filter_map(|view| view.read(cx).root_thread(cx))
+            .map(|thread| thread.read(cx).session_id().clone())
+            .collect::<collections::HashSet<_>>();
+        let unhosted = unhosted_mail_sessions(inboxes.sessions_of(agent_id), &viewed);
+        let Some(store) = ThreadMetadataStore::try_global(cx) else {
+            return;
+        };
+        for session_id in unhosted {
+            let Some((thread_id, work_dirs, title)) = store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .map(|metadata| {
+                    (
+                        metadata.thread_id,
+                        metadata.folder_paths().clone(),
+                        metadata.title(),
+                    )
+                })
+            else {
+                log::warn!(
+                    "[agent_panel] mail-driven session {session_id} has no thread metadata — its stop cannot reach auto_prompt"
+                );
+                continue;
+            };
+            log::info!(
+                "[agent_panel] hosting view-less mail-driven session {session_id} so its stop reaches auto_prompt (i118)"
+            );
+            self.external_thread_background(
+                Some(crate::Agent::NativeAgent),
+                Some(thread_id),
+                Some(work_dirs),
+                title,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn native_agent_entity_id(&self, cx: &App) -> Option<gpui::EntityId> {
+        let entry = self
+            .connection_store
+            .read(cx)
+            .entry(&crate::Agent::NativeAgent)?;
+        match entry.read(cx) {
+            crate::agent_connection_store::AgentConnectionEntry::Connected(state) => state
+                .connection
+                .clone()
+                .downcast::<agent::NativeAgentConnection>()
+                .map(|connection| connection.0.entity_id()),
+            _ => None,
+        }
+    }
+
     /// One-line summaries of sibling threads that are actively generating, for
     /// auto_prompt start-context. Idle/draft threads are skipped — a
     /// continuation prompt cares about concurrent work, not parked threads.
@@ -783,13 +867,20 @@ impl AgentPanel {
         // evicted while its summary/content is still loading — which is the
         // "new thread disappears while summary is loading" bug.
         //
-        // Note: we intentionally do NOT guard on `_auto_prompt_task` —
-        // that task is the orchestration LLM call, and cancelling it on
-        // eviction merely stops the auto_prompt chain for an otherwise
-        // idle thread; it does not lose user data. Guarding it would
-        // prevent legitimate cleanup of idle threads (the stub-thread
-        // regression tests create threads whose `on_thread_stopped`
-        // plants a pending auto_prompt task).
+        // A short `Processing` decision is not a guard (a hung decision must
+        // not pin its view forever, and eviction takes the oldest idle view
+        // first — never the one whose turn just stopped), but the explicit
+        // long waits are: evicting a scheduled wake, a background wait or a
+        // stream-cap-queued fork silently ended the chain of an idle fleet
+        // thread (i118).
+        if matches!(
+            thread_view.fork.auto_prompt_state,
+            crate::auto_prompt::AutoPromptState::Scheduled
+                | crate::auto_prompt::AutoPromptState::WaitingForBackground
+                | crate::auto_prompt::AutoPromptState::ForkQueued { .. }
+        ) {
+            return false;
+        }
         if thread_view.is_loading_contents {
             return false;
         }
@@ -814,4 +905,16 @@ fn sync_external_subagents(cx: &mut App) {
     if enabled != agent_servers::ExternalSubagents::enabled(cx) {
         agent_servers::ExternalSubagents::set_enabled(enabled, cx);
     }
+}
+
+/// The mail-driven sessions mid-turn that no view in the panel owns (i118
+/// gap 7): their stop would otherwise reach no auto_prompt hook.
+pub(super) fn unhosted_mail_sessions<'a>(
+    sessions: impl Iterator<Item = &'a agent::MailSessionSnapshot>,
+    viewed: &collections::HashSet<acp_v2::SessionId>,
+) -> Vec<acp_v2::SessionId> {
+    sessions
+        .filter(|session| session.generating && !viewed.contains(&session.session_id))
+        .map(|session| session.session_id.clone())
+        .collect()
 }
