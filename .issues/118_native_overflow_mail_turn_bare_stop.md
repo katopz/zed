@@ -63,4 +63,5 @@ Native fake-model thread with `actual_input_tokens` > threshold. Mid-turn: post 
 - [x] (8453e52cc8) Tests: the repro shape plus variants (a)–(c); the i117 boundary tests stay green.
 - [ ] Ops: rotate `Zed.log` larger (or turn `ZED_AUTO_PROMPT_LOG` on by default for native decisions) so the next instance keeps its `decision result` line; this one was lost after ~13 min.
 
+**Claimed:** zed-96@amo 2026-12-10T04:00Z → 2026-12-10T16:00Z
 **Routed:** amo zed lane (owner: "I will let amo pick it up"). Unclaimed: claim with a `**Claimed:**` line before implementing.
