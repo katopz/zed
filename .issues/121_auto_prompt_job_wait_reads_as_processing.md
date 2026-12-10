@@ -11,5 +11,5 @@
 - [x] `session_record::awaited_jobs` resolves the session's inboxes like `pending_wake`.
 - [x] auto_prompt's wake gate: an awaited job parks the turn as `WaitingForBackground` ("Waiting for background task…") — no snapshot fetch, no orchestrator call. An overflowed native thread still owes its Summary/fork first.
 - [x] The wait clears when the agent resumes: a bridge mail turn (i120 yield, extended) or a self-resume (Claude Stop-hook rewake) via `clear_job_wait_on_resume`.
-- [ ] Follow-up: the ~90 s `warm_plan_snapshots` before every Claude decision on a loaded rig still paints `Processing…`; bound or background it.
+- [x] Plan snapshots build up to 8 repos at once (`context_files::origin_snapshots`, both the Claude warm and the native read) — a ~30-repo lane went ~90 s → about one fetch round.
 - [ ] Live: a stop after `rig run --notify` logs `waiting for job … no continuation` and shows the waiting label until the end mail resumes the thread.

@@ -76,8 +76,8 @@ pub(crate) async fn read_plan_files(
 
     let mut plan_files = Vec::new();
 
-    for work_dir in work_dirs {
-        let origin_files = plan_source::origin_plan_files(work_dir, fetch_executor).await;
+    let snapshots = origin_snapshots(work_dirs, fetch_executor).await;
+    for (work_dir, origin_files) in work_dirs.iter().zip(snapshots) {
         let candidates = origin_candidates(&origin_files, work_dir);
         push_unclaimed(candidates, &session_id, &mut plan_files);
     }
@@ -122,10 +122,29 @@ pub fn warm_plan_snapshots(
 ) -> gpui::Task<()> {
     let inner = executor.clone();
     executor.spawn(async move {
-        for work_dir in work_dirs {
-            plan_source::origin_plan_files(&work_dir, Some(&inner)).await;
-        }
+        origin_snapshots(&work_dirs, Some(&inner)).await;
     })
+}
+
+/// How many repos snapshot at once. Each is a gated `git fetch` (≤10s) plus
+/// `ls-tree`/`cat-file`; a lane spanning ~30 repos took ~90s one by one on a
+/// loaded rig (issue 121), all of it painted as `Processing…`.
+const PLAN_SNAPSHOT_CONCURRENCY: usize = 8;
+
+/// Origin snapshots for `work_dirs`, in order, built concurrently.
+async fn origin_snapshots(
+    work_dirs: &[std::path::PathBuf],
+    fetch_executor: Option<&gpui::BackgroundExecutor>,
+) -> Vec<Arc<Vec<plan_source::OriginPlanFile>>> {
+    let mut snapshots = Vec::with_capacity(work_dirs.len());
+    for chunk in work_dirs.chunks(PLAN_SNAPSHOT_CONCURRENCY) {
+        let pending: Vec<_> = chunk
+            .iter()
+            .map(|work_dir| plan_source::origin_plan_files(work_dir, fetch_executor))
+            .collect();
+        snapshots.extend(futures::future::join_all(pending).await);
+    }
+    snapshots
 }
 
 /// Map origin files to (abs path, content) pairs, or fall back to the
@@ -336,4 +355,23 @@ pub(crate) fn read_doc_files(work_dirs: &[std::path::PathBuf]) -> Vec<String> {
     }
 
     doc_files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_snapshots_cover_every_work_dir_across_chunks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let work_dirs: Vec<std::path::PathBuf> = (0..PLAN_SNAPSHOT_CONCURRENCY * 2 + 3)
+            .map(|index| {
+                let dir = root.path().join(format!("repo-{index}"));
+                std::fs::create_dir_all(&dir).expect("mkdir");
+                dir
+            })
+            .collect();
+        let snapshots = smol::block_on(origin_snapshots(&work_dirs, None));
+        assert_eq!(snapshots.len(), work_dirs.len());
+    }
 }
