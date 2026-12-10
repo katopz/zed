@@ -1986,7 +1986,14 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     let status = text
         .lines()
         .take(4)
-        .find(|line| line.trim_start().to_ascii_lowercase().starts_with("status"))
+        // Issue 123: the fleet writes `**Status:** ...`; markdown markers
+        // before the key hid every bolded status, so DONE/CLOSED/LANDED
+        // files counted as open boss work.
+        .find(|line| {
+            line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '>'))
+                .to_ascii_lowercase()
+                .starts_with("status")
+        })
         .unwrap_or("")
         .to_ascii_uppercase();
     // Content tokens only (empty runs from markdown markers dropped), so a
@@ -2003,7 +2010,10 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
         "OBSOLETE",
         "WONTFIX",
     ];
-    if tokens.iter().take(4).any(|token| finished.contains(token)) {
+    // Issue 123: an explicit OPEN lead wins over a finished word later in
+    // the line ("Status: OPEN — T1 CLOSED, T2 next" is open work).
+    let opens = tokens.get(1) == Some(&"OPEN");
+    if !opens && tokens.iter().take(4).any(|token| finished.contains(token)) {
         return None;
     }
     // LANDED is position-gated (issue 064): the fleet convention writes it as
@@ -2011,6 +2021,15 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     // mention in an open file ("Status: OPEN — R1 landed: ...") can never
     // finish it.
     if tokens.get(1) == Some(&"LANDED") {
+        return None;
+    }
+    // Issue 123: a record whose status OPENS with a parked class is waiting
+    // on a trigger no lane can pull (a consumer, a sibling's landing, a
+    // re-raise condition) — re-firing it burned a turn per boss tick for a
+    // re-adjudication that wrote "DEFER stands" again. Position-gated like
+    // LANDED, so "Status: OPEN — deferred design lane" stays actionable.
+    const PARKED: [&str; 3] = ["PARKED", "INTEL", "DEFERRED"];
+    if tokens.get(1).is_some_and(|token| PARKED.contains(token)) {
         return None;
     }
     let lease_closed = text.contains("**Lease closed:**");

@@ -668,6 +668,34 @@ fn backlog_skips_done_and_claimed_items() {
         Some("x"),
         "an expired lease does not"
     );
+    // Issue 123: a parked/intel/deferred record is not boss work; a prose
+    // "deferred" after OPEN stays actionable.
+    for parked in [
+        "Status: PARKED (T0 refused) — x",
+        "**Status:** INTEL — reference-design evidence",
+        "Status: DEFERRED on plan 494",
+        "**Status:** DONE — 9df",
+        "**Status:** LANDED — the first full green",
+    ] {
+        assert_eq!(
+            open_item(&format!("# P\n{parked}\n- [ ] later\n"), now),
+            None,
+            "{parked}"
+        );
+    }
+    assert_eq!(
+        open_item("# P\n**Status:** OPEN — T1 CLOSED\n- [ ] t2\n", now).as_deref(),
+        Some("t2"),
+        "an OPEN lead beats a later finished word"
+    );
+    assert_eq!(
+        open_item(
+            "# P\nStatus: OPEN — deferred design lane\n- [ ] todo\n",
+            now
+        )
+        .as_deref(),
+        Some("todo")
+    );
     // Issue 064: LANDED finishes only as the first status token; a prose
     // mention in an open status never does.
     assert_eq!(
@@ -710,14 +738,13 @@ fn backlog_skips_done_and_claimed_items() {
         None,
         "no status line at all stays unlisted"
     );
-    // PARKED with a checkbox: the checkbox is the surface (the status is
-    // not returned when a task exists). PARKED without one is surfaced —
-    // consistent with OPEN: prose-only files are work too, and the boss
-    // contract's triage reads the status and skips the gated ones.
+    // Issue 123 reverses the old "PARKED is surfaced, the boss triages it"
+    // contract: the triage cost a GLM turn per item per tick to re-read
+    // "DEFER stands". A parked status hides the file, checkbox or not.
     assert_eq!(
-        open_item("# P\nStatus: PARKED — owner-gated\n- [ ] x\n", now).as_deref(),
-        Some("x"),
-        "a checkbox still wins over the status line"
+        open_item("# P\nStatus: PARKED — owner-gated\n- [ ] x\n", now),
+        None,
+        "a parked status hides its checkboxes too"
     );
 
     // The claim grace: a lease expired inside the last hour still hides
