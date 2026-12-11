@@ -639,6 +639,9 @@ fn run(args: Vec<String>) -> Result<i32> {
                         return Ok(0);
                     }
                 }
+                if let Err(error) = agent_mail::zed_wake::roll_log(&room) {
+                    eprintln!("zed-wake: {error:#}");
+                }
                 let report = agent_mail::zed_wake::tick(&room, chrono::Utc::now())?;
                 if let Some(relaunch) = &report.relaunch {
                     for launched in &relaunch.launched {

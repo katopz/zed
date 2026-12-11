@@ -18,6 +18,25 @@ fn watch_dir(mailroom: &Mailroom) -> PathBuf {
     mailroom.home().join("watch")
 }
 
+/// launchd appends every per-minute tick to `zed-wake.log` and never rotates
+/// it (issue 126: 30 MB on amo). Past this size the tick rolls it to `.1`.
+const LOG_ROLL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Rolls `watch/zed-wake.log` to `zed-wake.log.1` once it passes
+/// [`LOG_ROLL_BYTES`], keeping one previous generation. launchd reopens
+/// the path on the next spawn, so the rename needs no signal.
+pub fn roll_log(mailroom: &Mailroom) -> Result<()> {
+    let log = watch_dir(mailroom).join("zed-wake.log");
+    let Ok(metadata) = fs::metadata(&log) else {
+        return Ok(());
+    };
+    if metadata.len() > LOG_ROLL_BYTES {
+        fs::rename(&log, log.with_extension("log.1"))
+            .with_context(|| format!("rolling {}", log.display()))?;
+    }
+    Ok(())
+}
+
 pub const LAUNCHD_LABEL: &str = "dev.agent-mail.zed-wake";
 /// Overrides the launch command (space-separated argv), e.g.
 /// `AGENT_MAIL_WAKE_COMMAND="open -ga Zed"` on a rig running a different app.
@@ -285,6 +304,22 @@ mod tests {
             .compose(&to, "peer@m3", body.to_string(), None)
             .unwrap();
         room.send(&envelope).unwrap();
+    }
+
+    #[test]
+    fn roll_log_keeps_small_logs_and_rolls_big_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(dir.path());
+        roll_log(&room).unwrap();
+        fs::create_dir_all(watch_dir(&room)).unwrap();
+        let log = watch_dir(&room).join("zed-wake.log");
+        fs::write(&log, b"small").unwrap();
+        roll_log(&room).unwrap();
+        assert!(log.exists(), "a small log stays put");
+        fs::write(&log, vec![b'x'; LOG_ROLL_BYTES as usize + 1]).unwrap();
+        roll_log(&room).unwrap();
+        assert!(!log.exists());
+        assert!(watch_dir(&room).join("zed-wake.log.1").exists());
     }
 
     #[test]
