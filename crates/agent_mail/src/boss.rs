@@ -262,8 +262,8 @@ static ORIGIN_REFRESHED_AT: OnceLock<std::sync::Mutex<BTreeMap<String, Instant>>
 /// reused ([`ORIGIN_REFRESH_EVERY`]).
 fn refresh_origins(repos: &[PathBuf]) {
     // Unit tests must stay hermetic: no network, no 26-repo fetch round.
-    // The blob-reads in [`origin_or_local_text`] stay live in tests — they
-    // are local, fast, and fail back to the working tree on fixtures.
+    // [`origin_texts`] skips its read in tests too, so fixtures read the
+    // working tree.
     if cfg!(test) {
         return;
     }
@@ -278,6 +278,7 @@ fn refresh_origins(repos: &[PathBuf]) {
                 stamps
                     .get(&path.to_string_lossy().into_owned())
                     .is_none_or(|at| at.elapsed() >= ORIGIN_REFRESH_EVERY)
+                    && !fetched_recently(path)
             })
             .cloned()
             .collect()
@@ -309,19 +310,30 @@ fn refresh_origins(repos: &[PathBuf]) {
         );
 }
 
-/// sprint!326 T12: one `.plans`/`.issues` file's text as ORIGIN carries it —
-/// a stale working tree must not read as truth. Falls back to the working-
-/// tree file when origin has no such blob (local-only file, no origin ref,
-/// a fixture without git): the pre-T12 behavior, so the scan never goes
-/// blind. The mtime for ordering still comes from the working tree.
-// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
-#[allow(clippy::disallowed_methods)]
-fn origin_or_local_text(repo_path: &Path, relative: &str, local: &Path) -> Option<String> {
+/// Whether any fetch (this process, another CLI run, an agent's `git fetch`)
+/// touched `FETCH_HEAD` within [`ORIGIN_REFRESH_EVERY`]. The in-process
+/// stamps alone made every short-lived `agent-mail rig status` refetch all
+/// tracked repos (issue 126).
+fn fetched_recently(repo_path: &Path) -> bool {
+    fs::metadata(repo_path.join(".git").join("FETCH_HEAD"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < ORIGIN_REFRESH_EVERY)
+}
+
+/// sprint!326 T12: the `.plans`/`.issues` files' text as ORIGIN carries it —
+/// a stale working tree must not read as truth. One `git cat-file --batch`
+/// per repo answers every file (issue 126: a `git show` per file made the
+/// fleet-cache scan take ~90 s across the tracked repos). A file missing from
+/// the map (local-only file, no origin ref, a fixture without git, a slow
+/// repo) falls back to the working tree at the call site: the pre-T12
+/// behavior, so the scan never goes blind.
+fn origin_texts(repo_path: &Path, relatives: &[String]) -> BTreeMap<String, String> {
     // A fixture (no .git) and a test process both skip the git machinery:
-    // hundreds of `git show` spawns in one test run cost ~a minute, and a
-    // fixture has nothing to read from origin anyway.
-    if cfg!(test) || !repo_path.join(".git").exists() {
-        return fs::read_to_string(local).ok();
+    // a fixture has nothing to read from origin anyway.
+    if cfg!(test) || relatives.is_empty() || !repo_path.join(".git").exists() {
+        return BTreeMap::new();
     }
     let slow = ORIGIN_SLOW_SINCE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
     let is_slow = slow
@@ -330,20 +342,23 @@ fn origin_or_local_text(repo_path: &Path, relative: &str, local: &Path) -> Optio
         .get(repo_path)
         .is_some_and(|since| since.elapsed() < ORIGIN_REFRESH_EVERY);
     if is_slow {
-        return fs::read_to_string(local).ok();
+        return BTreeMap::new();
     }
-    let output = crate::bounded::output(
+    let input: String = relatives
+        .iter()
+        .map(|relative| format!("origin/develop:{relative}\n"))
+        .collect();
+    let output = crate::bounded::output_with_input(
         crate::command("git")
             .arg("-C")
             .arg(repo_path)
-            .args(["show", &format!("origin/develop:{relative}")]),
+            .args(["cat-file", "--batch"]),
+        input.into_bytes(),
         ORIGIN_READ_TIMEOUT,
     );
     match output {
-        Ok(output) if output.status.success() => {
-            Some(String::from_utf8_lossy(&output.stdout).into_owned())
-        }
-        Ok(_) => fs::read_to_string(local).ok(),
+        Ok(output) if output.status.success() => parse_cat_file_batch(&output.stdout, relatives),
+        Ok(_) => BTreeMap::new(),
         Err(error) => {
             eprintln!(
                 "[boss] origin read in {} gave up ({error}); its reads use the working tree for {} min",
@@ -353,16 +368,49 @@ fn origin_or_local_text(repo_path: &Path, relative: &str, local: &Path) -> Optio
             slow.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(repo_path.to_path_buf(), Instant::now());
-            fs::read_to_string(local).ok()
+            BTreeMap::new()
         }
     }
+}
+
+/// Splits `git cat-file --batch` output — per input line either
+/// `<oid> <type> <size>\n<size bytes>\n` or `<object> missing\n` (or
+/// `ambiguous`) — into `relative → text`, in input order. Malformed output
+/// stops the parse; whatever parsed so far is kept.
+fn parse_cat_file_batch(stdout: &[u8], relatives: &[String]) -> BTreeMap<String, String> {
+    let mut texts = BTreeMap::new();
+    let mut rest = stdout;
+    for relative in relatives {
+        let Some(newline) = rest.iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&rest[..newline]);
+        rest = &rest[newline + 1..];
+        let mut fields = header.split(' ');
+        let (Some(_oid), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
+        else {
+            // `<object> missing` / `<object> ambiguous`: no body follows.
+            continue;
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            break;
+        };
+        let Some(body) = rest.get(..size) else {
+            break;
+        };
+        if kind == "blob" {
+            texts.insert(relative.clone(), String::from_utf8_lossy(body).into_owned());
+        }
+        rest = rest.get(size + 1..).unwrap_or_default();
+    }
+    texts
 }
 
 /// Open, unclaimed work across the fleet's repos, newest file first. No cap —
 /// `backlog` and the boss rules each consume this at their own width.
 ///
 /// sprint!326 T12: the text of every file is read as ORIGIN carries it
-/// ([`refresh_origins`] + [`origin_or_local_text`]) — the tick scan must not
+/// ([`refresh_origins`] + [`origin_texts`]) — the tick scan must not
 /// re-fire what origin already closed because a local clone is stale.
 pub fn scan_open_work(
     roots: &[PathBuf],
@@ -400,34 +448,49 @@ pub fn scan_open_work(
                 .collect::<Vec<_>>(),
         );
         for (repo_name, repo_path) in scanned {
+            let mut files: Vec<(&'static str, fs::DirEntry, String)> = Vec::new();
             for folder in [".plans", ".issues"] {
-                let Ok(files) = fs::read_dir(repo_path.join(folder)) else {
+                let Ok(entries) = fs::read_dir(repo_path.join(folder)) else {
                     continue;
                 };
-                for file in files.flatten() {
-                    let path = file.path();
-                    if path.extension().is_none_or(|extension| extension != "md") {
+                for file in entries.flatten() {
+                    if file
+                        .path()
+                        .extension()
+                        .is_none_or(|extension| extension != "md")
+                    {
                         continue;
                     }
                     let relative = format!("{folder}/{}", file.file_name().to_string_lossy());
-                    let Some(text) = origin_or_local_text(&repo_path, &relative, &path) else {
-                        continue;
-                    };
-                    let Some(item) = open_item(&text, now) else {
-                        continue;
-                    };
-                    let modified = file
-                        .metadata()
-                        .and_then(|metadata| metadata.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    found.push(OpenWork {
-                        repo: repo_name.clone(),
-                        folder: folder.to_string(),
-                        file: file.file_name().to_string_lossy().into_owned(),
-                        item,
-                        modified,
-                    });
+                    files.push((folder, file, relative));
                 }
+            }
+            let relatives: Vec<String> = files
+                .iter()
+                .map(|(_, _, relative)| relative.clone())
+                .collect();
+            let mut origin = origin_texts(&repo_path, &relatives);
+            for (folder, file, relative) in files {
+                let Some(text) = origin
+                    .remove(&relative)
+                    .or_else(|| fs::read_to_string(file.path()).ok())
+                else {
+                    continue;
+                };
+                let Some(item) = open_item(&text, now) else {
+                    continue;
+                };
+                let modified = file
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                found.push(OpenWork {
+                    repo: repo_name.clone(),
+                    folder: folder.to_string(),
+                    file: file.file_name().to_string_lossy().into_owned(),
+                    item,
+                    modified,
+                });
             }
         }
     }
@@ -1198,14 +1261,33 @@ mod tests {
         );
         assert_eq!(work[0].file, "900_local_only.md");
         assert!(work[0].item.contains("local-only plan"));
-        // The origin arm itself: `git show` on a non-repo falls back to the
-        // same local read (the helper is what the scan calls per file).
-        let text = origin_or_local_text(
-            &repo,
-            ".plans/900_local_only.md",
-            &repo.join(".plans/900_local_only.md"),
+        // The origin arm itself answers nothing for a non-repo, so the scan
+        // falls back to the working-tree read.
+        assert!(origin_texts(&repo, &[".plans/900_local_only.md".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn cat_file_batch_parses_blobs_and_skips_missing() {
+        let relatives = [
+            ".issues/1_a.md".to_string(),
+            ".issues/2_local.md".to_string(),
+            ".plans/3_c.md".to_string(),
+        ];
+        let stdout = b"aaaa blob 5\nhe\nlo\norigin/develop:.issues/2_local.md missing\nbbbb blob 2\n\xe2\x80\n";
+        let texts = parse_cat_file_batch(stdout, &relatives);
+        assert_eq!(
+            texts.get(".issues/1_a.md").map(String::as_str),
+            Some("he\nlo")
         );
-        assert!(text.unwrap().contains("local-only plan"));
+        assert!(!texts.contains_key(".issues/2_local.md"));
+        assert_eq!(
+            texts.len(),
+            2,
+            "a multi-byte body splits by size, not by line"
+        );
+        // Truncated output keeps what parsed and never panics.
+        let truncated = parse_cat_file_batch(b"aaaa blob 50\nshort", &relatives);
+        assert!(truncated.is_empty());
     }
 
     #[test]

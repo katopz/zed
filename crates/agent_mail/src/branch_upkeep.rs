@@ -418,7 +418,9 @@ pub fn check_workspace(
                 match cached.map(|report| &report.verdict) {
                     Some(Verdict::CleanGreen) => Verdict::CleanGreen,
                     _ => Verdict::StandDown {
-                        reason: format!("tip {idle_hours}h old (<{FRESH_TIP_HOURS}h — live surface)"),
+                        reason: format!(
+                            "tip {idle_hours}h old (<{FRESH_TIP_HOURS}h — live surface)"
+                        ),
                     },
                 }
             } else {

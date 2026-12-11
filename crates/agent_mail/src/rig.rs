@@ -1423,6 +1423,21 @@ pub fn status(
     mailroom: &Mailroom,
     only: &[String],
 ) -> Result<Vec<(String, Result<RigProbe>, Duration)>> {
+    let results = probe_fleet(mailroom, only)?;
+    if only.is_empty() {
+        write_fleet_cache(mailroom, &results, &mailroom.rigs()?);
+    }
+    Ok(results)
+}
+
+/// [`status`] without the fleet-cache write. The cache carries the
+/// fleet-wide `.issues`/`.plans` scan, which costs far more than every probe
+/// together (issue 126); views that only render the probes (the rig panel,
+/// its status badge) skip it — the watchdog tick keeps the cache fresh.
+pub fn probe_fleet(
+    mailroom: &Mailroom,
+    only: &[String],
+) -> Result<Vec<(String, Result<RigProbe>, Duration)>> {
     let rigs = mailroom.rigs()?;
     for name in only {
         if *name != rigs.self_rig && !rigs.rigs.contains_key(name) {
@@ -1454,9 +1469,6 @@ pub fn status(
         .into_iter()
         .filter_map(|handle| handle.join().ok())
         .collect();
-    if only.is_empty() {
-        write_fleet_cache(mailroom, &results, &rigs);
-    }
     Ok(results)
 }
 

@@ -89,9 +89,9 @@ pub fn init(cx: &mut App) {
 
 type Fleet = Vec<(String, Result<RigProbe, String>)>;
 
-/// Everything one fleet refresh brings back, all of it read off the UI thread.
-struct Snapshot {
-    fleet: Result<Fleet, String>,
+/// This rig's own state — local file reads only, so it renders before the
+/// remote probes return (issue 126).
+struct LocalSnapshot {
     rigs: Option<Rigs>,
     mail: MailboxSummary,
     /// The watchdog's state on this rig; its heartbeat reads `NeverRan` where
@@ -99,24 +99,29 @@ struct Snapshot {
     boss: BossStatus,
 }
 
-/// Fetches every rig plus this rig's mail and watchdog state, off the UI
-/// thread.
-async fn fetch(mailroom: Arc<Mailroom>, cx: &gpui::AsyncApp) -> Snapshot {
+async fn fetch_local(mailroom: Arc<Mailroom>, cx: &gpui::AsyncApp) -> LocalSnapshot {
     cx.background_spawn(async move {
-        let fleet = rig::status(&mailroom, &[])
+        LocalSnapshot {
+            rigs: mailroom.rigs().ok(),
+            mail: mailroom.mailbox_summary(MAIL_RECENT),
+            boss: mailroom.boss_status(),
+        }
+    })
+    .await
+}
+
+/// Probes every rig off the UI thread. Probe-only: the fleet-cache write (and
+/// its repo-wide issue scan) belongs to the watchdog tick, not to a view.
+async fn fetch_fleet(mailroom: Arc<Mailroom>, cx: &gpui::AsyncApp) -> Result<Fleet, String> {
+    cx.background_spawn(async move {
+        rig::probe_fleet(&mailroom, &[])
             .map(|results| {
                 results
                     .into_iter()
                     .map(|(name, outcome, _)| (name, outcome.map_err(|error| format!("{error:#}"))))
                     .collect()
             })
-            .map_err(|error| format!("{error:#}"));
-        Snapshot {
-            fleet,
-            rigs: mailroom.rigs().ok(),
-            mail: mailroom.mailbox_summary(MAIL_RECENT),
-            boss: mailroom.boss_status(),
-        }
+            .map_err(|error| format!("{error:#}"))
     })
     .await
 }
@@ -179,13 +184,18 @@ impl RigPanel {
             let mut tick: u32 = 0;
             loop {
                 if tick.is_multiple_of(FLEET_TICKS) {
-                    let snapshot = fetch(mailroom.clone(), cx).await;
-                    let Snapshot {
-                        fleet,
-                        rigs,
-                        mail,
-                        boss,
-                    } = snapshot;
+                    let LocalSnapshot { rigs, mail, boss } =
+                        fetch_local(mailroom.clone(), cx).await;
+                    let applied = this.update(cx, |panel, cx| {
+                        panel.rigs = rigs.or(panel.rigs.take());
+                        panel.mail = mail;
+                        panel.boss = Some(boss);
+                        cx.notify();
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
+                    let fleet = fetch_fleet(mailroom.clone(), cx).await;
                     let applied = this.update(cx, |panel, cx| {
                         match fleet {
                             Ok(fleet) => {
@@ -194,9 +204,6 @@ impl RigPanel {
                             }
                             Err(error) => panel.error = Some(error),
                         }
-                        panel.rigs = rigs.or(panel.rigs.take());
-                        panel.mail = mail;
-                        panel.boss = Some(boss);
                         panel.fleet_at = Some(Instant::now());
                         cx.notify();
                     });
@@ -1160,8 +1167,10 @@ impl RigBadge {
     fn new(mailroom: Arc<Mailroom>, cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let snapshot = fetch(mailroom.clone(), cx).await;
-                let text = snapshot.fleet.ok().map(|fleet| badge_text(&fleet));
+                let text = fetch_fleet(mailroom.clone(), cx)
+                    .await
+                    .ok()
+                    .map(|fleet| badge_text(&fleet));
                 if this
                     .update(cx, |badge, cx| {
                         badge.text = text;

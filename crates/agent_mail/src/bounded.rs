@@ -23,19 +23,50 @@ const POLL: Duration = Duration::from_millis(25);
 /// Runs `command` to completion with piped stdout/stderr, or kills its
 /// process tree once `deadline` passes and returns a `TimedOut` error.
 /// stdin is closed: a bounded child must never wait on a terminal.
+pub(crate) fn output(command: &mut Command, deadline: Duration) -> std::io::Result<Output> {
+    run(command, None, deadline)
+}
+
+/// [`output`], with `input` written to the child's stdin (then closed) — for
+/// batch protocols like `git cat-file --batch` that replace one spawn per item.
+pub(crate) fn output_with_input(
+    command: &mut Command,
+    input: Vec<u8>,
+    deadline: Duration,
+) -> std::io::Result<Output> {
+    run(command, Some(input), deadline)
+}
+
 // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn output(command: &mut Command, deadline: Duration) -> std::io::Result<Output> {
+fn run(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    deadline: Duration,
+) -> std::io::Result<Output> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
+    let stdin = match input {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    // Fed on a thread: a child that fills its stdout before reading all of
+    // stdin would deadlock a synchronous write.
+    let feed = input.and_then(|input| {
+        let mut pipe = child.stdin.take()?;
+        Some(std::thread::spawn(move || {
+            use std::io::Write as _;
+            pipe.write_all(&input).ok();
+        }))
+    });
     // Drained on threads so a chatty child never blocks on a full pipe.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
@@ -64,6 +95,9 @@ pub(crate) fn output(command: &mut Command, deadline: Duration) -> std::io::Resu
         }
         std::thread::sleep(POLL);
     };
+    if let Some(feed) = feed {
+        feed.join().ok();
+    }
     Ok(Output {
         status,
         stdout: stdout.join().unwrap_or_default(),
