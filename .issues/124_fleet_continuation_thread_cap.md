@@ -85,6 +85,10 @@ census, never blind-flip everything back on.
 - [x] tests: cap fires at 3; idle unarmed not counted; zero = unlimited; snapshot roundtrip + staleness; journal lines; sweep order / no re-disable / one-at-a-time re-enable; provenance line placement + strip; config default/override
 - [-] wake DELIVERY admission (gate before a woken turn starts, not at its end): needs the mail-bridge resume path; v1 gates the turn's continuation at its end and the AGENTS.md rule stands the agent down — follow-up if the journal shows woken turns still over-drawing
 
+## Follow-up
+
+- i127 (fixed 72fc1a6db9): admission now prices ACTIVE threads only (dormant wake/job waiters listed, never priced), the census spans every window with one leader publishing + sweeping, and blocked successors are resubmitted automatically under the cap. The "Armed" definitions below are superseded by active/dormant.
+
 ## Decisions (Claude verdict, 2026-12-11, amo zed lane)
 
 - **Armed ≠ auto-prompt-enabled.** The panel default is ON for every thread, so "auto prompt enabled" alone would count all 76 idle threads and wall everything. Armed = generating, or the chain holds a pending continuation (Processing / Scheduled / WaitingForBackground with auto prompt on), or a queued fork, an armed future wake, or an awaited job.
