@@ -36,3 +36,34 @@ Snapshot at 04:52:45Z (`continuation_census.json`): 4 armed — 2 generating (`f
 - [ ] sweep convergence — exclude dormant-only threads from enable/disable pools; hold re-enables while dormant-only armed alone keeps the census at/over cap; journal a `hold-dormant` verdict so the no-op is auditable
 - [ ] blocked-fork recovery — mirror `note_cap_parked_stop` with `note_cap_blocked_fork(session, cwd, summary)` so "boss re-queue required" is an act, not prose; or arm a delayed wake on the successor at block time
 - [ ] journal the per-gate census breakdown — per-thread reasons, not just counts, plus the owning window — so a "3 armed" refusal is auditable from the journal alone
+
+## Reproduction 2 (2026-12-11 10:24Z, m3 — overflow-handoff woken thread, 10 dormant / 1 active)
+
+Second, independent occurrence at ~4x the incident scale, on the WOKEN-THREAD side of the gate rather than the fork side. An auto-prompt overflow continuation (`zed-d71e5b54`, riir-chain i191 lane) read the live census and stood down per the issue-124 AGENTS.md rule ("census >= cap excluding self -> must NOT start work"), parking owner-directed work on the false count until the owner manually challenged the stop.
+
+Census `continuation_census.json` at 10:24:14Z: **11 armed / cap 3 — 1 generating (the reader itself), 10 dormant wake/job waiters, zero spinning**. Every non-self entry verified against `agent-mail scheduled --as <inbox>` — all 10 hold real, future-dated wakes:
+
+| waiter | next wake (UTC) | signals |
+|---|---|---|
+| zed-6dec84a7 | 12-11 11:44Z | pending_wake + awaited_job |
+| zed-c178a209 | 12-11 14:15Z + 20:45Z | pending_wake |
+| zed-281e9bc5 | 12-11 14:30Z | pending_wake |
+| zed-8aa3ff09 | 12-11 14:30Z | pending_wake |
+| zed-6c995437 | 12-11 14:35Z | pending_wake |
+| zed-c3de0ded | 12-11 20:30Z | pending_wake + awaited_job |
+| zed-d7d88620 | 12-11 20:35Z | pending_wake |
+| zed-a7855352 | 12-11 20:45Z + 21:00Z | pending_wake |
+| zed-26a1411f | 12-12 08:30Z | pending_wake |
+| zed-be087680 | 12-12 09:00Z | pending_wake |
+
+Gate journal rows (m3):
+
+```
+10:23:45Z fork admitted 11 armed / cap 3 f99dd406 (manual)   <- a fork ADMITTED at 11/3
+10:23:52Z sweep switched-off 11 armed / cap 3 d71e5b54
+10:24:14Z live census read: 11 armed / cap 3 -> woken thread stands down
+```
+
+A `fork admitted` at 11/3 seven seconds before a `switched-off` at the same count is one more admission/journal inconsistency for the per-window-race and journal-breakdown fix items — "manual" admissions appear to bypass the cap entirely while the sweep is simultaneously switching off at the same count.
+
+**Cascade consequence (the woken-thread class is worse than a refused fork):** under the current pricing, every waiter that FIRES while census-excluding-self >= cap must stand down and cancel its downstream wakes. Concretely at risk on this box: `zed-c178a209`'s 14:15Z wake is the sprint!436 N=100 primary adjudication and `zed-c3de0ded`'s 20:30Z wake is the i493 verdict-collection window — a false census converts them into silent stand-downs and cancels their amendment backstops, orphaning real scheduled work until a manual/boss nudge. Waiters carrying REAL adjudication triggers are the strongest case for fix item 1: the census must distinguish "sleeping with a work trigger armed" (no budget burn) from "burning budget", and the stand-down rule needs the same distinction.
