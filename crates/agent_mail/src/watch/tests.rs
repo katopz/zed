@@ -454,6 +454,7 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
         cwd: "/Users/katopz/git/katgpt-rs".into(),
         idle_minutes: Some(25.0),
         last_paragraph: Some("Done; nothing left.".into()),
+        last_commit_age_secs: Some(9 * 60 * 60),
         wake_scheduled: false,
         auto_prompt: false,
     });
@@ -463,6 +464,7 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
         cwd: String::new(),
         idle_minutes: Some(25.0),
         last_paragraph: Some("Done; nothing left.".into()),
+        last_commit_age_secs: None,
         wake_scheduled: false,
         auto_prompt: true,
     });
@@ -472,6 +474,7 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
         cwd: String::new(),
         idle_minutes: Some(25.0),
         last_paragraph: Some("Should I proceed?".into()),
+        last_commit_age_secs: None,
         wake_scheduled: false,
         auto_prompt: false,
     });
@@ -511,6 +514,63 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
         .find(|incident| incident.fingerprint.starts_with("drift"))
         .unwrap();
     assert_eq!(drift.min_ticks, DRIFT_TICKS);
+}
+
+#[test]
+fn a_fresh_commit_refuses_the_stalled_nudge_sprint471() {
+    // sprint!471 (the Tsuki 2026-12-11 false nudge): the lane landed its
+    // recording commit minutes before the nudge fired on a stale snapshot.
+    // A commit younger than the idle window reads ACTIVE — the stalled rule
+    // refuses; an old commit (or no git repo at all) nudges as before.
+    let mut amo = probe("amo");
+    amo.agents.push(Agent {
+        name: "just-landed".into(),
+        status: "idle".into(),
+        cwd: "/Users/katopz/git/katgpt-rs".into(),
+        idle_minutes: Some(25.0),
+        last_paragraph: Some("Done; nothing left.".into()),
+        last_commit_age_secs: Some(3 * 60),
+        wake_scheduled: false,
+        auto_prompt: false,
+    });
+    amo.agents.push(Agent {
+        name: "landed-while-ago".into(),
+        status: "idle".into(),
+        cwd: "/Users/katopz/git/katgpt-rs".into(),
+        idle_minutes: Some(25.0),
+        last_paragraph: Some("Done; nothing left.".into()),
+        last_commit_age_secs: Some(2 * 60 * 60),
+        wake_scheduled: false,
+        auto_prompt: false,
+    });
+    amo.agents.push(Agent {
+        name: "no-repo".into(),
+        status: "idle".into(),
+        cwd: String::new(),
+        idle_minutes: Some(25.0),
+        last_paragraph: Some("Done; nothing left.".into()),
+        last_commit_age_secs: None,
+        wake_scheduled: false,
+        auto_prompt: false,
+    });
+    let results = vec![("amo".to_string(), Ok(amo), Duration::ZERO)];
+    let incidents = detect(&results, &rigs(), &[], 10 * 60_000);
+    let fingerprints: Vec<&str> = incidents
+        .iter()
+        .map(|incident| incident.fingerprint.as_str())
+        .collect();
+    assert!(
+        !fingerprints.contains(&"stalled:amo:just-landed"),
+        "a seconds-old commit is active work: {fingerprints:?}"
+    );
+    assert!(
+        fingerprints.contains(&"stalled:amo:landed-while-ago"),
+        "an hours-old commit still nudges: {fingerprints:?}"
+    );
+    assert!(
+        fingerprints.contains(&"stalled:amo:no-repo"),
+        "no git repo keeps the incumbent shape: {fingerprints:?}"
+    );
 }
 
 #[test]

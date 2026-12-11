@@ -58,6 +58,11 @@ const BACKLOG_ITEMS: usize = 8;
 /// A thread auto_prompt touched this recently is auto_prompt's to continue
 /// (plan 050): the orchestrator does not also nudge it.
 const AUTO_PROMPT_OWNS_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+/// sprint!471: a commit younger than this at nudge time reads ACTIVE — the
+/// status stamp lags the work (the Tsuki 2026-12-11 false nudge: the lane
+/// landed `8a62ce497` at 16:09:36Z while the nudge rode a ~16:06Z snapshot).
+/// The stalled rule refuses, never nudges, on a fresh commit.
+const COMMIT_FRESH_SECS: i64 = 15 * 60;
 const BACKLOG_ITEM_CHARS: usize = 160;
 /// Actions kept in the state file for the boss section's recent-actions feed.
 const ACTIONS_KEPT: usize = 50;
@@ -1604,9 +1609,16 @@ pub fn detect(
                 continue;
             };
             let asks_owner = agent.last_paragraph.as_deref().is_some_and(waits_on_owner);
+            // sprint!471 (the freshness floor): a commit in the agent's cwd
+            // younger than the idle window reads ACTIVE whatever the status
+            // stamp says — refuse the nudge, never act on a stale read.
+            let commit_fresh = agent
+                .last_commit_age_secs
+                .is_some_and(|age| age < COMMIT_FRESH_SECS);
             let stalled = agent.status == "idle"
                 && idle * 60_000.0 >= interval_ms as f64
                 && !asks_owner
+                && !commit_fresh
                 && !agent.wake_scheduled
                 && !agent.auto_prompt;
             if stalled {

@@ -122,6 +122,12 @@ pub struct Agent {
     /// Last paragraph of its last message (capped), read from its transcript.
     #[serde(default)]
     pub last_paragraph: Option<String>,
+    /// Seconds since the newest commit in the agent's `cwd` (`None` when the
+    /// cwd is not a git repo, the walk fails, or the cwd is empty).
+    /// sprint!471: a nudge lane reads this BEFORE calling a lane idle — a
+    /// commit seconds-to-minutes old is active work the status stamp lags.
+    #[serde(default)]
+    pub last_commit_age_secs: Option<i64>,
     /// A scheduled agent-mail wake is pending for it.
     #[serde(default)]
     pub wake_scheduled: bool,
@@ -1344,6 +1350,7 @@ fn claude_agents(mailroom: &Mailroom) -> Vec<Agent> {
                 idle_minutes: session.status_updated_at.map(|at| {
                     (chrono::Utc::now().timestamp_millis() - at).max(0) as f64 / 60_000.0
                 }),
+                last_commit_age_secs: newest_commit_age_secs(&cwd),
                 status: session.status.unwrap_or_else(|| "?".into()),
                 last_paragraph,
                 name,
@@ -1353,6 +1360,69 @@ fn claude_agents(mailroom: &Mailroom) -> Vec<Agent> {
         .collect();
     agents.sort_by(|a, b| a.name.cmp(&b.name));
     agents
+}
+
+/// Seconds since the newest commit in `cwd` (sprint!471): the nudge-time
+/// freshness half — `None` when the cwd is empty, is not a git repo, or the
+/// read fails. Reads HEAD's commit time straight from `.git` (no `git`
+/// process): the same posture as `read_head` beside it. A commit
+/// seconds-to-minutes old is active work the status stamp lags.
+fn newest_commit_age_secs(cwd: &str) -> Option<i64> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let git = Path::new(cwd).join(".git");
+    let head = if git.is_dir() {
+        git.join("HEAD")
+    } else {
+        // A worktree's `.git` is a file: `gitdir: <path>` points at the real
+        // store — still this lane's own commit surface.
+        let dot = fs::read_to_string(&git).ok()?;
+        let target = dot.trim().strip_prefix("gitdir: ")?.trim();
+        let path = PathBuf::from(target);
+        let resolved = if path.is_absolute() {
+            path.join("HEAD")
+        } else {
+            Path::new(cwd).join(path).join("HEAD")
+        };
+        resolved
+    };
+    let reference = fs::read_to_string(&head).ok()?;
+    let reference = reference.trim();
+    let commit = match reference.strip_prefix("ref: ") {
+        Some(branch) => {
+            let branch_file = head.parent()?.join(branch);
+            fs::read_to_string(branch_file).ok()?.trim().to_string()
+        }
+        None => reference.to_string(),
+    };
+    let age = commit_age_from_store(&head, &commit)?;
+    Some(age)
+}
+
+/// The git-age read's deadline: one bounded child per agent, and the probe
+/// loop must never stall on a hung git (the issue-111 posture).
+const GIT_AGE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Reads the named commit's timestamp from the store `head` lives in
+/// (`objects/??/rest` loose object or the packed sha via `git`), `None` when
+/// either read fails. Loose objects are zlib — read via `git` when packed.
+fn commit_age_from_store(head: &Path, commit: &str) -> Option<i64> {
+    let store = head.parent()?; // .git (or the worktree gitdir)
+    // Bounded (the house posture): a hung git child dies with its tree at
+    // the deadline instead of stalling the probe loop.
+    let output = crate::bounded::output(
+        crate::command("git")
+            .arg("-C")
+            .arg(store.parent().unwrap_or(store))
+            .args(["log", "-1", "--format=%ct", commit]),
+        GIT_AGE_DEADLINE,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }
 
 /// Owner-chosen drift set (plan 048): `riir-*`, `seal-*`, `katgpt-rs`.
