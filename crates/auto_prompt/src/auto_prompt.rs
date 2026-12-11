@@ -467,7 +467,7 @@ pub fn with_census_line(prompt: &str, census_line: &str) -> String {
         .find("\n\n")
         .map_or(prompt.len(), |offset| stamp_start + offset);
     format!(
-        "{}\n> **Fleet census:** {census_line} at handoff — re-check live; a woken or handed-off thread over the cap stands down (AGENTS.md).{}",
+        "{}\n> **Fleet census:** {census_line} at handoff — re-check live; only ACTIVE threads count — dormant wake/job waiters never block (AGENTS.md).{}",
         &prompt[..block_end],
         &prompt[block_end..]
     )
@@ -482,19 +482,12 @@ pub fn continuation_cap() -> u32 {
 
 /// One gate decision into the durable census journal. Never fails the
 /// caller, and never writes from a test binary.
-pub fn journal_census_gate(
-    gate: &str,
-    verdict: &str,
-    armed: usize,
-    cap: u32,
-    thread: &str,
-    note: &str,
-) {
+pub fn journal_census_gate(gate: &str, verdict: &str, census_line: &str, thread: &str, note: &str) {
     if running_in_test_binary() {
         return;
     }
     let result = agent_mail::Mailroom::from_env().and_then(|mailroom| {
-        agent_mail::census::journal(mailroom.home(), gate, verdict, armed, cap, thread, note)
+        agent_mail::census::journal(mailroom.home(), gate, verdict, census_line, thread, note)
     });
     if let Err(error) = result {
         log::warn!("[auto_prompt] census journal write failed: {error:#}");

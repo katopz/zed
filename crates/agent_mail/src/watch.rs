@@ -191,7 +191,7 @@ pub struct WorkSnapshot {
     pub stale_mail_messages: usize,
     /// Thread ends inside the false-stop window.
     pub thread_ends: usize,
-    /// This box's continuation census (issue 124): `(armed, cap)` from Zed's
+    /// This box's continuation census (issues 124/127): `(active, cap)` from Zed's
     /// fresh snapshot; `None` when no Zed published one recently.
     #[serde(default)]
     pub continuation_census: Option<(usize, u32)>,
@@ -961,7 +961,7 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
                 mailroom.home(),
                 chrono::Utc::now().timestamp(),
             )
-            .map(|census| (census.armed_count(), census.cap)),
+            .map(|census| (census.active_count(), census.cap)),
         });
     }
 
@@ -2239,10 +2239,9 @@ fn defer_refires_over_cap(mailroom: &Mailroom, wakes: Vec<Incident>) -> Vec<Inci
             mailroom.home(),
             "boss-refire",
             "deferred",
-            census.armed_count(),
-            census.cap,
+            &census.provenance_line(),
             &incident.fingerprint,
-            "fleet at continuation cap",
+            &crate::census::breakdown(&census.armed),
         ) {
             eprintln!("[watch] census journal write failed: {error:#}");
         }

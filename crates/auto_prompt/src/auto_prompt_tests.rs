@@ -4242,8 +4242,8 @@ fn census_line_rides_inside_the_provenance_block() {
         None,
         None,
     );
-    let with_census = with_census_line(&prompt, "threads: 2 armed / cap 3");
-    assert!(with_census.contains("> **Fleet census:** threads: 2 armed / cap 3 at handoff"));
+    let with_census = with_census_line(&prompt, "threads: 2 active (+5 dormant) / cap 3");
+    assert!(with_census.contains("> **Fleet census:** threads: 2 active (+5 dormant) / cap 3 at handoff"));
     let stamp = with_census
         .find(HANDOFF_PROVENANCE_MARKER)
         .expect("provenance stamp");
@@ -4257,5 +4257,5 @@ fn census_line_rides_inside_the_provenance_block() {
     let stripped = strip_handoff_provenance(section);
     assert!(!stripped.contains("Fleet census"));
     assert!(stripped.starts_with("## Summary"));
-    assert_eq!(with_census_line("no stamp here", "threads: 9 armed / cap 3"), "no stamp here");
+    assert_eq!(with_census_line("no stamp here", "threads: 9 active (+0 dormant) / cap 3"), "no stamp here");
 }

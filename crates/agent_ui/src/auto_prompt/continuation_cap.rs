@@ -1,26 +1,66 @@
-//! Issue 124: the continuation-thread admission cap.
+//! Issues 124/127: the continuation-thread admission cap.
 //!
 //! `max_concurrent_streams` bounds repaint pressure and escalates past itself
 //! after 20 minutes; this cap bounds the account-wide usage budget and never
-//! escalates. It counts continuation-ARMED threads — generating, a pending
-//! auto-prompt continuation, an armed wake, an awaited rig job or a queued
-//! fork — so idle threads, however many, are inventory rather than load.
+//! escalates. The census lists every continuation-ARMED thread, but only
+//! ACTIVE ones (generating, a pending auto-prompt continuation, a queued fork)
+//! are priced against the cap: a thread asleep on a future wake or an awaited
+//! rig job burns nothing until its trigger fires, and pricing it walled boxes
+//! at "11 armed / cap 3" with nothing spinning (issue 127).
+//!
+//! The census spans every agent panel in the process — each Zed window has
+//! its own panel, and per-panel censuses let two windows each admit under one
+//! cap and overwrite each other's snapshot. One leader panel (the first live
+//! one registered) publishes the snapshot and runs the sweep.
+//!
 //! Three gates read it: an automatic stop parks instead of deciding
 //! ([`park_stop_over_cap`]), an overflow fork's successor is created with auto
-//! prompt off ([`fork_admission`]), and the boss skips its re-fires (through
-//! the snapshot [`census_tick`] publishes). Two decisions racing can both see
-//! cap−1 and overshoot by one; accepted in v1, and the tick's sweep is the
-//! convergence act.
+//! prompt off and unsubmitted ([`fork_admission`]) — and resubmitted by the
+//! sweep once the box is under the cap — and the boss skips its re-fires
+//! (through the published snapshot). Two decisions racing can both see cap−1
+//! and overshoot by one; accepted, and the sweep converges it.
 
 use std::collections::HashSet;
 
 use agent_client_protocol::schema::v2 as acp;
 use agent_mail::census::{ArmSignals, ArmedThread, Census};
-use gpui::{App, AppContext as _, Entity, EntityId, Global};
+use gpui::{AnyWindowHandle, App, AppContext as _, Entity, EntityId, Global, WeakEntity};
 
 use super::AutoPromptState;
 use crate::conversation_view::ThreadView;
 use crate::{AgentPanel, ConversationView};
+
+/// Every agent panel in the process with the window hosting it.
+#[derive(Default)]
+struct CensusPanels(Vec<(WeakEntity<AgentPanel>, AnyWindowHandle)>);
+
+impl Global for CensusPanels {}
+
+pub(crate) fn register_panel(panel: WeakEntity<AgentPanel>, window: AnyWindowHandle, cx: &mut App) {
+    let panels = cx.default_global::<CensusPanels>();
+    panels.0.retain(|(panel, _)| panel.upgrade().is_some());
+    panels.0.push((panel, window));
+}
+
+fn live_panels(cx: &App) -> Vec<(Entity<AgentPanel>, AnyWindowHandle)> {
+    cx.try_global::<CensusPanels>()
+        .map(|panels| {
+            panels
+                .0
+                .iter()
+                .filter_map(|(panel, window)| panel.upgrade().map(|panel| (panel, *window)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The panel that publishes the snapshot and sweeps: the first live one, so
+/// exactly one window acts per tick.
+fn is_leader(panel: EntityId, cx: &App) -> bool {
+    live_panels(cx)
+        .first()
+        .is_some_and(|(leader, _)| leader.entity_id() == panel)
+}
 
 /// Sessions with an awaited rig job (issue 121), refreshed by
 /// [`census_tick`] off the main thread: the job records are files, and the
@@ -36,6 +76,18 @@ impl Global for AwaitedJobSessions {}
 pub(crate) struct CapToggledThreads(pub(crate) HashSet<acp::SessionId>);
 
 impl Global for CapToggledThreads {}
+
+/// The sweep's last hold verdict, so a steady hold is journaled once rather
+/// than every tick.
+#[derive(Default)]
+struct LastSweepHold(Option<String>);
+
+impl Global for LastSweepHold {}
+
+/// First words of the blocked-successor banner. The sweep finds blocked
+/// successors by it, and strips it before resubmitting — a successor reading
+/// "continuation blocked" would stand itself down.
+const BLOCKED_BANNER_PREFIX: &str = "> **continuation blocked:";
 
 pub(crate) fn arm_signals(thread_view: &Entity<ThreadView>, cx: &App) -> ArmSignals {
     let thread_view = thread_view.read(cx);
@@ -63,7 +115,11 @@ pub(crate) fn arm_signals(thread_view: &Entity<ThreadView>, cx: &App) -> ArmSign
     }
 }
 
-pub(crate) fn armed_thread(thread_view: &Entity<ThreadView>, cx: &App) -> Option<ArmedThread> {
+pub(crate) fn armed_thread(
+    thread_view: &Entity<ThreadView>,
+    window: u64,
+    cx: &App,
+) -> Option<ArmedThread> {
     let signals = arm_signals(thread_view, cx);
     if !signals.is_armed() {
         return None;
@@ -76,33 +132,64 @@ pub(crate) fn armed_thread(thread_view: &Entity<ThreadView>, cx: &App) -> Option
             .map(|title| title.to_string())
             .unwrap_or_default(),
         signals,
+        window,
     })
 }
 
-/// The armed threads other than `skip_view`'s (the deciding view: it is
-/// leased while it decides, and it is the one asking for admission).
+/// The armed threads across every panel in the process, minus `skip_view`'s
+/// (a deciding view is leased while it decides, and it is the one asking).
+fn process_armed(skip_view: Option<EntityId>, cx: &App) -> Vec<ArmedThread> {
+    live_panels(cx)
+        .into_iter()
+        .flat_map(|(panel, window)| {
+            panel
+                .read(cx)
+                .continuation_census(cx, skip_view, window.window_id().as_u64())
+        })
+        .collect()
+}
+
+/// [`process_armed`] for a gate, which may run before any panel registered
+/// (tests, first frame): falls back to the deciding view's own panel.
 fn others_armed(conversation_view: &ConversationView, skip_view: EntityId, cx: &App) -> Vec<ArmedThread> {
+    if cx.try_global::<CensusPanels>().is_some_and(|panels| !panels.0.is_empty()) {
+        return process_armed(Some(skip_view), cx);
+    }
     conversation_view
         .workspace()
         .upgrade()
         .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
-        .map(|panel| panel.read(cx).continuation_census(cx, Some(skip_view)))
+        .map(|panel| panel.read(cx).continuation_census(cx, Some(skip_view), 0))
         .unwrap_or_default()
 }
 
 fn journal_in_background(
     gate: &'static str,
     verdict: &'static str,
-    armed: usize,
-    cap: u32,
+    census_line: String,
     thread: String,
     note: String,
     cx: &App,
 ) {
     cx.background_spawn(async move {
-        auto_prompt::journal_census_gate(gate, verdict, armed, cap, &thread, &note);
+        auto_prompt::journal_census_gate(gate, verdict, &census_line, &thread, &note);
     })
     .detach();
+}
+
+/// The census a gate decides on: other threads, active priced, dormant shown.
+struct GateView {
+    census: Census,
+    breakdown: String,
+}
+
+fn gate_view(conversation_view: &ConversationView, skip_view: EntityId, cx: &App) -> GateView {
+    let armed = others_armed(conversation_view, skip_view, cx);
+    let breakdown = agent_mail::census::breakdown(&armed);
+    GateView {
+        census: Census::new(armed, auto_prompt::continuation_cap(), chrono::Utc::now().timestamp()),
+        breakdown,
+    }
 }
 
 /// Stop-time gate: at the cap, an automatic stop parks instead of deciding,
@@ -128,15 +215,15 @@ pub(super) fn park_stop_over_cap(
     if in_overflow {
         return false;
     }
-    let armed = others_armed(conversation_view, cx.entity().entity_id(), cx).len();
+    let view = gate_view(conversation_view, cx.entity().entity_id(), cx);
+    let census_line = view.census.provenance_line();
     let session_id = thread.read(cx).session_id().to_string();
-    if !agent_mail::census::at_or_over_cap(armed, cap) {
-        journal_in_background("stop", "admitted", armed, cap, session_id, String::new(), cx);
+    if !view.census.at_or_over_cap() {
+        journal_in_background("stop", "admitted", census_line, session_id, view.breakdown, cx);
         return false;
     }
     log::warn!(
-        "[auto_prompt] fleet at continuation cap ({}) — parking instead of continuing; the boss re-fires the open work once the census drops (session={session_id}, issue 124)",
-        agent_mail::census::provenance_line(armed, cap)
+        "[auto_prompt] fleet at continuation cap ({census_line}) — parking instead of continuing; the boss re-fires the open work once the census drops (session={session_id}, issue 124)"
     );
     let thread_ref = thread.read(cx);
     let had_summary = thread_ref
@@ -154,15 +241,7 @@ pub(super) fn park_stop_over_cap(
         })
         .detach();
     }
-    journal_in_background(
-        "stop",
-        "parked",
-        armed,
-        cap,
-        session_id,
-        "fleet at continuation cap".to_string(),
-        cx,
-    );
+    journal_in_background("stop", "parked", census_line, session_id, view.breakdown, cx);
     true
 }
 
@@ -175,37 +254,43 @@ pub(super) struct ForkAdmission {
 
 /// Fork gate: the successor is always created (refusing would strand the
 /// handoff and drop the Summary), but at the cap it is created with auto
-/// prompt off and not submitted, under a banner saying why. Manual forks are
-/// explicit human intent and bypass the gate.
+/// prompt off and not submitted, under a banner saying why; the sweep
+/// resubmits it once the box is under the cap ([`recovery_target`]). Manual
+/// forks are explicit human intent and bypass the gate.
 pub(super) fn fork_admission(
     conversation_view: &ConversationView,
     from_session_id: &acp::SessionId,
     is_manual: bool,
     cx: &mut gpui::Context<ConversationView>,
 ) -> ForkAdmission {
-    let cap = auto_prompt::continuation_cap();
-    let armed = others_armed(conversation_view, cx.entity().entity_id(), cx).len();
-    let census_line = agent_mail::census::provenance_line(armed, cap);
-    let blocked = !is_manual && agent_mail::census::at_or_over_cap(armed, cap);
+    let view = gate_view(conversation_view, cx.entity().entity_id(), cx);
+    let census_line = view.census.provenance_line();
+    let blocked = !is_manual && view.census.at_or_over_cap();
     let banner = blocked.then(|| {
         format!(
-            "> **continuation blocked: {armed} armed ≥ cap {cap} — boss re-queue required.** \
-             This successor was created with auto prompt OFF and not submitted (issue 124). \
-             Send it, or re-enable auto prompt, once the fleet is under the cap."
+            "{BLOCKED_BANNER_PREFIX} {} active ≥ cap {} — queued.** \
+             This successor was created with auto prompt OFF and not submitted \
+             (issues 124/127); Zed resubmits it automatically once the box is under the cap.",
+            view.census.active_count(),
+            view.census.cap
         )
     });
+    let verdict = match (blocked, is_manual) {
+        (true, _) => "blocked",
+        (false, true) => "admitted-manual",
+        (false, false) => "admitted",
+    };
     journal_in_background(
         "fork",
-        if blocked { "blocked" } else { "admitted" },
-        armed,
-        cap,
+        verdict,
+        census_line.clone(),
         from_session_id.to_string(),
-        if is_manual { "manual".to_string() } else { String::new() },
+        view.breakdown,
         cx,
     );
     if blocked {
         log::warn!(
-            "[auto_prompt] overflow fork from {from_session_id:?} over continuation cap ({census_line}) — successor created with auto prompt OFF (issue 124)"
+            "[auto_prompt] overflow fork from {from_session_id:?} over continuation cap ({census_line}) — successor created with auto prompt OFF, queued for resubmission (issue 127)"
         );
     }
     ForkAdmission {
@@ -228,13 +313,15 @@ pub(crate) enum SweepPlan {
     Hold,
 }
 
-/// `candidates` are the armed threads whose auto prompt is on, as
-/// `(session, generating)`; `armed` counts every armed thread, and
-/// `already_swept` how many of those the sweep switched off earlier (a
-/// generating one stays armed until its turn ends — counting it again would
-/// disable a fresh thread every tick).
+/// `active` counts ACTIVE threads only — dormant waiters can neither be
+/// toggled nor hold the count up, which is what made the issue-124 sweep
+/// limit-cycle (issue 127). `candidates` are the active threads whose auto
+/// prompt is on, as `(session, generating)`; `already_swept` counts active
+/// threads the sweep already switched off (a generating one stays active
+/// until its turn ends — counting it again would disable a fresh thread
+/// every tick).
 pub(crate) fn plan_sweep(
-    armed: usize,
+    active: usize,
     already_swept: usize,
     cap: u32,
     mut candidates: Vec<(acp::SessionId, bool)>,
@@ -244,7 +331,7 @@ pub(crate) fn plan_sweep(
         return SweepPlan::Hold;
     }
     let cap = cap as usize;
-    let still_continuing = armed.saturating_sub(already_swept);
+    let still_continuing = active.saturating_sub(already_swept);
     if still_continuing > cap {
         candidates.sort_by_key(|(_, generating)| *generating);
         let excess = still_continuing - cap;
@@ -259,7 +346,7 @@ pub(crate) fn plan_sweep(
             SweepPlan::Disable(disable)
         };
     }
-    if armed < cap {
+    if active < cap {
         let mut toggled: Vec<_> = cap_toggled.iter().cloned().collect();
         toggled.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some(session) = toggled.into_iter().next() {
@@ -269,25 +356,178 @@ pub(crate) fn plan_sweep(
     SweepPlan::Hold
 }
 
-/// One census tick (from the panel's drain loop): refreshes the awaited-job
-/// sessions, publishes the snapshot for the boss, and runs the sweep.
-pub(crate) async fn census_tick(panel: gpui::WeakEntity<AgentPanel>, cx: &mut gpui::AsyncApp) {
-    let Ok(sessions) = panel.update(cx, |panel, cx| {
-        panel
-            .conversation_views()
-            .into_iter()
-            .filter_map(|view| view.read(cx).active_thread())
-            .map(|thread_view| {
-                let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
-                let inbox = cx
-                    .try_global::<agent::MailInboxes>()
-                    .and_then(|inboxes| inboxes.live_inbox(&session_id))
-                    .map(str::to_string)
-                    .unwrap_or_else(|| agent::native_thread_mail_name(&session_id));
-                (session_id.to_string(), inbox)
-            })
-            .collect::<Vec<_>>()
-    }) else {
+/// Every thread view across the panels, with its session and window.
+fn all_thread_views(cx: &App) -> Vec<(acp::SessionId, Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
+    let mut found = Vec::new();
+    for (panel, window) in live_panels(cx) {
+        for view in panel.read(cx).conversation_views() {
+            let Some(thread_view) = view.read(cx).active_thread().cloned() else {
+                continue;
+            };
+            let session_id = thread_view.read(cx).thread.read(cx).session_id().clone();
+            found.push((session_id, thread_view, panel.clone(), window));
+        }
+    }
+    found
+}
+
+fn sweep(census: &Census, cx: &mut App) {
+    let toggled = cx.default_global::<CapToggledThreads>().0.clone();
+    let views = all_thread_views(cx);
+    let mut candidates = Vec::new();
+    let mut already_swept = 0;
+    for (session_id, thread_view, _, _) in &views {
+        let is_active = census
+            .armed
+            .iter()
+            .any(|armed| armed.session == session_id.0.as_ref() && armed.signals.is_active());
+        if !is_active {
+            continue;
+        }
+        let thread_view = thread_view.read(cx);
+        if thread_view.fork.auto_prompt_enabled {
+            let generating = matches!(
+                thread_view.thread.read(cx).status(),
+                acp_thread::ThreadStatus::Generating
+            );
+            candidates.push((session_id.clone(), generating));
+        } else if toggled.contains(session_id) {
+            already_swept += 1;
+        }
+    }
+    let census_line = census.provenance_line();
+    let (targets, enable) = match plan_sweep(
+        census.active_count(),
+        already_swept,
+        census.cap,
+        candidates,
+        &toggled,
+    ) {
+        SweepPlan::Hold => {
+            let hold = if census.dormant_count() > 0 && census.armed_count() >= census.cap as usize && census.cap > 0 {
+                Some("hold-dormant")
+            } else {
+                None
+            };
+            let previous = cx.default_global::<LastSweepHold>();
+            let changed = previous.0.as_deref() != hold;
+            previous.0 = hold.map(str::to_string);
+            if changed && let Some(hold) = hold {
+                journal_in_background(
+                    "sweep",
+                    hold,
+                    census_line,
+                    String::new(),
+                    agent_mail::census::breakdown(&census.armed),
+                    cx,
+                );
+            }
+            return;
+        }
+        SweepPlan::Disable(sessions) => (sessions, false),
+        SweepPlan::Enable(session) => (vec![session], true),
+    };
+    cx.default_global::<LastSweepHold>().0 = None;
+    for session_id in targets {
+        if let Some((_, thread_view, panel, _)) = views.iter().find(|(session, ..)| *session == session_id) {
+            thread_view.update(cx, |thread_view, cx| {
+                thread_view.fork.auto_prompt_enabled = enable;
+                if !enable
+                    && !matches!(
+                        thread_view.fork.auto_prompt_state,
+                        AutoPromptState::ForkQueued { .. }
+                    )
+                {
+                    // Drops a pending decision, delayed dispatch or
+                    // usage-limit wake before it burns. A queued fork's
+                    // retry loop sees the toggle and abandons itself.
+                    thread_view.fork._auto_prompt_task = None;
+                    thread_view.fork.auto_prompt_state = AutoPromptState::Idle;
+                }
+                cx.notify();
+            });
+            panel.update(cx, |panel, _| panel.record_auto_prompt_choice(session_id.clone(), enable));
+        }
+        let toggled = cx.default_global::<CapToggledThreads>();
+        if enable {
+            toggled.0.remove(&session_id);
+        } else {
+            toggled.0.insert(session_id.clone());
+        }
+        log::warn!(
+            "[auto_prompt] continuation cap sweep: auto prompt {} on {session_id:?} ({census_line}, issue 127)",
+            if enable { "re-enabled" } else { "switched off" },
+        );
+        journal_in_background(
+            "sweep",
+            if enable { "re-enabled" } else { "switched-off" },
+            census_line.clone(),
+            session_id.to_string(),
+            agent_mail::census::breakdown(&census.armed),
+            cx,
+        );
+    }
+}
+
+/// A blocked successor to resubmit this tick: under the cap, the oldest
+/// never-sent thread whose editor still holds the blocked banner. One per
+/// tick, so each resubmission sees a fresh census.
+fn recovery_target(census: &Census, cx: &App) -> Option<(Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
+    if census.cap > 0 && census.at_or_over_cap() {
+        return None;
+    }
+    all_thread_views(cx)
+        .into_iter()
+        .find(|(_, thread_view, _, _)| {
+            let thread_view = thread_view.read(cx);
+            !thread_view.fork.auto_prompt_enabled
+                && thread_view.thread.read(cx).entries().is_empty()
+                && thread_view
+                    .message_editor
+                    .read(cx)
+                    .text(cx)
+                    .trim_start()
+                    .starts_with(BLOCKED_BANNER_PREFIX)
+        })
+        .map(|(_, thread_view, panel, window)| (thread_view, panel, window))
+}
+
+/// The handoff with its blocked banner removed.
+fn strip_blocked_banner(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with(BLOCKED_BANNER_PREFIX) {
+        return text;
+    }
+    match trimmed.find("\n\n") {
+        Some(end) => trimmed[end..].trim_start(),
+        None => "",
+    }
+}
+
+/// One census tick (from each panel's drain loop; only the leader acts):
+/// refreshes the awaited-job sessions, publishes the process-wide snapshot,
+/// runs the sweep, and resubmits one blocked successor when under the cap.
+pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::AsyncApp) {
+    let panel_id = panel.entity_id();
+    let sessions = cx.update(|cx| {
+        if !is_leader(panel_id, cx) {
+            return None;
+        }
+        Some(
+            all_thread_views(cx)
+                .into_iter()
+                .map(|(session_id, ..)| {
+                    let inbox = cx
+                        .try_global::<agent::MailInboxes>()
+                        .and_then(|inboxes| inboxes.live_inbox(&session_id))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| agent::native_thread_mail_name(&session_id));
+                    (session_id.to_string(), inbox)
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    let Some(sessions) = sessions else {
         return;
     };
     let awaited = cx
@@ -311,18 +551,56 @@ pub(crate) async fn census_tick(panel: gpui::WeakEntity<AgentPanel>, cx: &mut gp
                 .collect::<HashSet<_>>()
         })
         .await;
-    let Ok(census) = panel.update(cx, |panel, cx| {
+    let (census, recovery) = cx.update(|cx| {
         cx.set_global(AwaitedJobSessions(awaited));
-        let census = Census {
-            armed: panel.continuation_census(cx, None),
-            cap: auto_prompt::continuation_cap(),
-            at: chrono::Utc::now().timestamp(),
-        };
-        panel.sweep_continuation_cap(&census, cx);
-        census
-    }) else {
-        return;
-    };
+        let census = Census::new(
+            process_armed(None, cx),
+            auto_prompt::continuation_cap(),
+            chrono::Utc::now().timestamp(),
+        );
+        sweep(&census, cx);
+        let recovery = recovery_target(&census, cx);
+        (census, recovery)
+    });
+    if let Some((thread_view, panel, window)) = recovery {
+        let census_line = census.provenance_line();
+        let resubmitted = cx.update_window(window, |_, window, cx| {
+            let session_id = thread_view.update(cx, |thread_view, cx| {
+                let text = thread_view.message_editor.read(cx).text(cx);
+                let handoff = strip_blocked_banner(&text).to_string();
+                thread_view.message_editor.update(cx, |editor, cx| {
+                    editor.set_message(
+                        vec![acp::ContentBlock::Text(acp::TextContent::new(handoff))],
+                        window,
+                        cx,
+                    );
+                });
+                thread_view.fork.auto_prompt_enabled = true;
+                thread_view.send(window, cx);
+                thread_view.thread.read(cx).session_id().clone()
+            });
+            panel.update(cx, |panel, _| panel.record_auto_prompt_choice(session_id.clone(), true));
+            session_id
+        });
+        match resubmitted {
+            Ok(session_id) => {
+                log::warn!(
+                    "[auto_prompt] blocked successor {session_id:?} resubmitted — box under the continuation cap ({census_line}, issue 127)"
+                );
+                cx.update(|cx| {
+                    journal_in_background(
+                        "fork",
+                        "resubmitted",
+                        census_line,
+                        session_id.to_string(),
+                        String::new(),
+                        cx,
+                    )
+                });
+            }
+            Err(error) => log::warn!("[auto_prompt] blocked successor resubmission failed: {error:#}"),
+        }
+    }
     cx.background_spawn(async move { auto_prompt::publish_census(&census) })
         .await;
 }
@@ -373,6 +651,30 @@ mod tests {
             plan_sweep(5, 2, 3, vec![(session("a"), true)], &HashSet::new()),
             SweepPlan::Hold
         );
+    }
+
+    #[test]
+    fn dormant_waiters_never_drive_the_sweep() {
+        // Issue 127: 1 active + 10 dormant waiters. The old armed-priced
+        // sweep disabled here and re-enabled next tick, forever.
+        let toggled: HashSet<_> = [session("a")].into_iter().collect();
+        assert_eq!(
+            plan_sweep(1, 0, 3, vec![(session("gen"), true)], &toggled),
+            SweepPlan::Enable(session("a"))
+        );
+        assert_eq!(
+            plan_sweep(1, 0, 3, vec![(session("gen"), true)], &HashSet::new()),
+            SweepPlan::Hold
+        );
+    }
+
+    #[test]
+    fn the_blocked_banner_is_stripped_before_resubmission() {
+        let text = format!(
+            "{BLOCKED_BANNER_PREFIX} 3 active ≥ cap 3 — queued.** more\n\n## 1. Thread Summary\n\nwork"
+        );
+        assert_eq!(strip_blocked_banner(&text), "## 1. Thread Summary\n\nwork");
+        assert_eq!(strip_blocked_banner("## 1. plain"), "## 1. plain");
     }
 
     #[test]

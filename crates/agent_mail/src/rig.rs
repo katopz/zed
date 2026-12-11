@@ -1870,8 +1870,11 @@ fn boss_line(boss: &crate::watch::BossBeat) -> String {
             snapshot.open_work.len(),
             snapshot.stale_mail_inboxes
         ));
-        if let Some((armed, cap)) = snapshot.continuation_census {
-            parts.push(crate::census::provenance_line(armed, cap));
+        if let Some((active, cap)) = snapshot.continuation_census {
+            parts.push(match cap {
+                0 => format!("threads: {active} active / cap unlimited"),
+                cap => format!("threads: {active} active / cap {cap}"),
+            });
         }
     }
     parts.join(" · ")

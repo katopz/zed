@@ -40,11 +40,22 @@ pub struct ArmSignals {
 
 impl ArmSignals {
     pub fn is_armed(&self) -> bool {
-        self.generating
-            || self.chain_pending
-            || self.pending_wake
-            || self.awaited_job
-            || self.fork_queued
+        self.is_active() || self.is_dormant()
+    }
+
+    /// Burning budget now or about to: a turn streams, the chain is deciding
+    /// or holds a dispatch, or a fork waits for a stream. Only these occupy
+    /// a cap slot (issue 127).
+    pub fn is_active(&self) -> bool {
+        self.generating || self.chain_pending || self.fork_queued
+    }
+
+    /// Asleep with a work trigger armed (a future wake, an awaited rig job):
+    /// no stream, no tokens until the trigger fires, so it is reported but
+    /// never priced against the cap (issue 127 — ten such waiters walled a
+    /// box at "11 armed / cap 3" with zero threads spinning).
+    pub fn is_dormant(&self) -> bool {
+        !self.is_active() && (self.pending_wake || self.awaited_job)
     }
 
     pub fn reasons(&self) -> Vec<&'static str> {
@@ -67,6 +78,10 @@ pub struct ArmedThread {
     #[serde(default)]
     pub title: String,
     pub signals: ArmSignals,
+    /// The Zed window whose agent panel hosts the thread (issue 127: two
+    /// windows used to publish rival partial censuses).
+    #[serde(default)]
+    pub window: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,36 +91,82 @@ pub struct Census {
     pub cap: u32,
     /// Unix seconds.
     pub at: i64,
+    /// Derived from `armed`; serialized so agents reading the snapshot see
+    /// the priced count without re-deriving it.
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub dormant: usize,
 }
 
 impl Census {
+    pub fn new(armed: Vec<ArmedThread>, cap: u32, at: i64) -> Self {
+        let active = armed.iter().filter(|thread| thread.signals.is_active()).count();
+        let dormant = armed.len() - active;
+        Self {
+            armed,
+            cap,
+            at,
+            active,
+            dormant,
+        }
+    }
+
     pub fn armed_count(&self) -> usize {
         self.armed.len()
     }
 
+    pub fn active_count(&self) -> usize {
+        self.armed
+            .iter()
+            .filter(|thread| thread.signals.is_active())
+            .count()
+    }
+
+    pub fn dormant_count(&self) -> usize {
+        self.armed_count() - self.active_count()
+    }
+
     pub fn at_or_over_cap(&self) -> bool {
-        at_or_over_cap(self.armed_count(), self.cap)
+        at_or_over_cap(self.active_count(), self.cap)
     }
 
     /// The census line a handoff carries in its provenance block.
     pub fn provenance_line(&self) -> String {
-        provenance_line(self.armed_count(), self.cap)
+        provenance_line(self.active_count(), self.dormant_count(), self.cap)
     }
 }
 
-/// Whether admitting one more continuation would exceed `cap`. `armed`
-/// counts the OTHER armed threads (the deciding thread excluded), so with
+/// Whether admitting one more continuation would exceed `cap`. `active`
+/// counts the OTHER active threads (the deciding thread excluded), so with
 /// cap 3 two others plus this one still fit. `cap == 0` is unlimited.
-pub fn at_or_over_cap(armed: usize, cap: u32) -> bool {
-    cap > 0 && armed >= cap as usize
+pub fn at_or_over_cap(active: usize, cap: u32) -> bool {
+    cap > 0 && active >= cap as usize
 }
 
-pub fn provenance_line(armed: usize, cap: u32) -> String {
-    if cap == 0 {
-        format!("threads: {armed} armed / cap unlimited")
-    } else {
-        format!("threads: {armed} armed / cap {cap}")
-    }
+pub fn provenance_line(active: usize, dormant: usize, cap: u32) -> String {
+    let cap = match cap {
+        0 => "unlimited".to_string(),
+        cap => cap.to_string(),
+    };
+    format!("threads: {active} active (+{dormant} dormant) / cap {cap}")
+}
+
+/// Per-thread reasons for the journal, so a refusal is auditable from the
+/// journal alone: `a44f4c1d[generating]@w3 84089d0c[wake+awaited-job]@w1`.
+pub fn breakdown(armed: &[ArmedThread]) -> String {
+    armed
+        .iter()
+        .map(|thread| {
+            let short: String = thread.session.chars().take(8).collect();
+            format!(
+                "{short}[{}]@w{}",
+                thread.signals.reasons().join("+"),
+                thread.window
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn snapshot_path(home: &Path) -> PathBuf {
@@ -139,15 +200,13 @@ pub fn journal(
     home: &Path,
     gate: &str,
     verdict: &str,
-    armed: usize,
-    cap: u32,
+    census_line: &str,
     thread: &str,
     note: &str,
 ) -> Result<()> {
     let line = format!(
-        "{}\t{gate}\t{verdict}\t{}\t{thread}\t{note}\n",
+        "{}\t{gate}\t{verdict}\t{census_line}\t{thread}\t{note}\n",
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        provenance_line(armed, cap),
     );
     append_journal(home, &line)
 }
@@ -175,6 +234,22 @@ mod tests {
             session: session.into(),
             title: String::new(),
             signals,
+            window: 1,
+        }
+    }
+
+    fn waiter() -> ArmSignals {
+        ArmSignals {
+            pending_wake: true,
+            awaited_job: true,
+            ..Default::default()
+        }
+    }
+
+    fn generating() -> ArmSignals {
+        ArmSignals {
+            generating: true,
+            ..Default::default()
         }
     }
 
@@ -187,31 +262,76 @@ mod tests {
             ..Default::default()
         };
         assert!(wake.is_armed());
+        assert!(wake.is_dormant());
+        assert!(!wake.is_active());
         assert_eq!(wake.reasons(), vec!["wake"]);
     }
 
     #[test]
-    fn cap_fires_at_three_and_zero_is_unlimited() {
+    fn a_generating_waiter_is_active_not_dormant() {
+        let busy = ArmSignals {
+            generating: true,
+            pending_wake: true,
+            ..Default::default()
+        };
+        assert!(busy.is_active());
+        assert!(!busy.is_dormant());
+    }
+
+    #[test]
+    fn dormant_waiters_never_reach_the_cap() {
+        // Issue 127 reproduction 2: 1 generating + 10 wake/job waiters read
+        // "11 armed / cap 3" and stood a woken thread down.
+        let mut threads = vec![armed("self", generating())];
+        for index in 0..10 {
+            threads.push(armed(&format!("waiter-{index}"), waiter()));
+        }
+        let census = Census::new(threads, 3, 0);
+        assert_eq!(census.armed_count(), 11);
+        assert_eq!(census.active_count(), 1);
+        assert_eq!((census.active, census.dormant), (1, 10));
+        assert!(!census.at_or_over_cap());
+        assert_eq!(
+            census.provenance_line(),
+            "threads: 1 active (+10 dormant) / cap 3"
+        );
+    }
+
+    #[test]
+    fn cap_fires_at_three_active_and_zero_is_unlimited() {
         assert!(!at_or_over_cap(2, 3));
         assert!(at_or_over_cap(3, 3));
         assert!(at_or_over_cap(4, 3));
         assert!(!at_or_over_cap(10_000, 0));
-        assert_eq!(provenance_line(4, 3), "threads: 4 armed / cap 3");
-        assert_eq!(provenance_line(4, 0), "threads: 4 armed / cap unlimited");
+        let census = Census::new(
+            (0..3)
+                .map(|index| armed(&format!("g{index}"), generating()))
+                .collect(),
+            3,
+            0,
+        );
+        assert!(census.at_or_over_cap());
+        assert_eq!(provenance_line(4, 0, 0), "threads: 4 active (+0 dormant) / cap unlimited");
+    }
+
+    #[test]
+    fn breakdown_names_each_thread_its_reasons_and_window() {
+        let threads = vec![
+            armed("a44f4c1d-1111", generating()),
+            armed("84089d0c-2222", waiter()),
+        ];
+        assert_eq!(
+            breakdown(&threads),
+            "a44f4c1d[generating]@w1 84089d0c[wake+awaited-job]@w1"
+        );
     }
 
     #[test]
     fn snapshot_roundtrips_and_expires() {
         let dir = tempfile::tempdir().unwrap();
-        let census = Census {
-            armed: vec![
-                armed(
-                    "a",
-                    ArmSignals {
-                        generating: true,
-                        ..Default::default()
-                    },
-                ),
+        let census = Census::new(
+            vec![
+                armed("a", generating()),
                 armed(
                     "b",
                     ArmSignals {
@@ -220,9 +340,9 @@ mod tests {
                     },
                 ),
             ],
-            cap: 3,
-            at: 1_000,
-        };
+            3,
+            1_000,
+        );
         write_snapshot(dir.path(), &census).unwrap();
         let read = read_fresh_snapshot(dir.path(), 1_000 + SNAPSHOT_MAX_AGE_SECS).unwrap();
         assert_eq!(read, census);
@@ -233,12 +353,12 @@ mod tests {
     #[test]
     fn journal_appends_one_line_per_decision() {
         let dir = tempfile::tempdir().unwrap();
-        journal(dir.path(), "fork", "blocked", 3, 3, "sess-1", "over cap").unwrap();
-        journal(dir.path(), "wake", "admitted", 1, 3, "sess-2", "").unwrap();
+        journal(dir.path(), "fork", "blocked", "threads: 3 active (+0 dormant) / cap 3", "sess-1", "over cap").unwrap();
+        journal(dir.path(), "stop", "admitted", "threads: 1 active (+0 dormant) / cap 3", "sess-2", "").unwrap();
         let text = fs::read_to_string(journal_path(dir.path())).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("\tfork\tblocked\tthreads: 3 armed / cap 3\tsess-1\tover cap"));
-        assert!(lines[1].contains("\twake\tadmitted\t"));
+        assert!(lines[0].contains("\tfork\tblocked\tthreads: 3 active (+0 dormant) / cap 3\tsess-1\tover cap"));
+        assert!(lines[1].contains("\tstop\tadmitted\t"));
     }
 }

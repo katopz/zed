@@ -349,6 +349,11 @@ impl AgentPanel {
     /// Fork tasks started once the panel exists: the verdict reviewer
     /// registration and the notification drain timer.
     pub(super) fn start_fork_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::auto_prompt::continuation_cap::register_panel(
+            cx.entity().downgrade(),
+            window.window_handle(),
+            cx,
+        );
         self.fork._mail_sessions_subscription = Some(
             cx.observe_global_in::<agent::MailInboxes>(window, |this, window, cx| {
                 this.host_view_less_mail_sessions(window, cx)
@@ -779,130 +784,29 @@ impl AgentPanel {
             .count()
     }
 
-    /// Issue 124: the continuation-armed threads across the active and
-    /// retained conversation views (idle, unarmed threads are not counted).
-    /// `skip_view` as in [`Self::generating_thread_count`].
+    /// Issue 124: the continuation-armed threads in this panel's active and
+    /// retained conversation views (idle, unarmed threads are not counted),
+    /// tagged with `window`. `skip_view` as in [`Self::generating_thread_count`].
     pub(crate) fn continuation_census(
         &self,
         cx: &App,
         skip_view: Option<gpui::EntityId>,
+        window: u64,
     ) -> Vec<agent_mail::census::ArmedThread> {
         self.conversation_views()
             .iter()
             .filter(|view| skip_view.is_none_or(|id| id != view.entity_id()))
             .filter_map(|view| view.read(cx).active_thread())
             .filter_map(|thread_view| {
-                crate::auto_prompt::continuation_cap::armed_thread(&thread_view, cx)
+                crate::auto_prompt::continuation_cap::armed_thread(&thread_view, window, cx)
             })
             .collect()
     }
 
-    /// Issue 124: converges the box onto its continuation cap. Over it, auto
-    /// prompt is switched off on the excess armed threads (pending
-    /// continuations first); under it, one thread the sweep switched off is
-    /// switched back on per tick, so every re-enable sees a fresh census.
-    pub(crate) fn sweep_continuation_cap(
-        &mut self,
-        census: &agent_mail::census::Census,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::auto_prompt::continuation_cap::{CapToggledThreads, SweepPlan, plan_sweep};
-        let toggled = cx.default_global::<CapToggledThreads>().0.clone();
-        let mut candidates = Vec::new();
-        let mut already_swept = 0;
-        let views = self.conversation_views();
-        for view in &views {
-            let Some(thread_view) = view.read(cx).active_thread() else {
-                continue;
-            };
-            let thread_view = thread_view.read(cx);
-            let session_id = thread_view.thread.read(cx).session_id().clone();
-            if !census
-                .armed
-                .iter()
-                .any(|armed| armed.session == session_id.0.as_ref())
-            {
-                continue;
-            }
-            if thread_view.fork.auto_prompt_enabled {
-                let generating = matches!(
-                    thread_view.thread.read(cx).status(),
-                    acp_thread::ThreadStatus::Generating
-                );
-                candidates.push((session_id, generating));
-            } else if toggled.contains(&session_id) {
-                already_swept += 1;
-            }
-        }
-        let (targets, enable) = match plan_sweep(
-            census.armed_count(),
-            already_swept,
-            census.cap,
-            candidates,
-            &toggled,
-        ) {
-            SweepPlan::Hold => return,
-            SweepPlan::Disable(sessions) => (sessions, false),
-            SweepPlan::Enable(session) => (vec![session], true),
-        };
-        for session_id in targets {
-            let mut target = None;
-            for view in &views {
-                let Some(thread_view) = view.read(cx).active_thread() else {
-                    continue;
-                };
-                if thread_view.read(cx).thread.read(cx).session_id() == &session_id {
-                    target = Some(thread_view.clone());
-                    break;
-                }
-            }
-            if let Some(thread_view) = target {
-                thread_view.update(cx, |thread_view, cx| {
-                    thread_view.fork.auto_prompt_enabled = enable;
-                    if !enable
-                        && !matches!(
-                            thread_view.fork.auto_prompt_state,
-                            crate::auto_prompt::AutoPromptState::ForkQueued { .. }
-                        )
-                    {
-                        // Drops a pending decision, delayed dispatch or
-                        // usage-limit wake before it burns. A queued fork's
-                        // retry loop sees the toggle and abandons itself.
-                        thread_view.fork._auto_prompt_task = None;
-                        thread_view.fork.auto_prompt_state =
-                            crate::auto_prompt::AutoPromptState::Idle;
-                    }
-                    cx.notify();
-                });
-            }
-            self.fork
-                .per_thread_auto_prompt
-                .insert(session_id.clone(), enable);
-            let toggled = cx.default_global::<CapToggledThreads>();
-            if enable {
-                toggled.0.remove(&session_id);
-            } else {
-                toggled.0.insert(session_id.clone());
-            }
-            log::warn!(
-                "[auto_prompt] continuation cap sweep: auto prompt {} on {session_id:?} ({}, issue 124)",
-                if enable { "re-enabled" } else { "switched off" },
-                census.provenance_line()
-            );
-            let (armed, cap) = (census.armed_count(), census.cap);
-            let session = session_id.to_string();
-            cx.background_spawn(async move {
-                auto_prompt::journal_census_gate(
-                    "sweep",
-                    if enable { "re-enabled" } else { "switched-off" },
-                    armed,
-                    cap,
-                    &session,
-                    "",
-                );
-            })
-            .detach();
-        }
+    /// Records an auto-prompt choice against the session so it survives the
+    /// view being recreated (issue 106) — used by the continuation-cap sweep.
+    pub(crate) fn record_auto_prompt_choice(&mut self, session_id: acp_v2::SessionId, enabled: bool) {
+        self.fork.per_thread_auto_prompt.insert(session_id, enabled);
     }
 
     /// Number of `Generating` threads whose session satisfies `matches`

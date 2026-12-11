@@ -1,6 +1,6 @@
 # 127 — continuation cap false block: fork refused at "3 armed / cap 3" with ~1 thread actually generating; dormant waiters priced as armed; per-window census races a shared snapshot; sweep limit-cycles; no boss recovery for blocked forks
 
-**Status:** OPEN (incident filed 2026-12-11, amo, owner-reported; fix not implemented in this filing)
+**Status:** FIX IN PROGRESS — amo zed lane, owner asked asap + swap amo and m3 (2026-12-11)
 
 ## Incident (2026-12-11 ~04:47Z)
 
@@ -31,11 +31,11 @@ Snapshot at 04:52:45Z (`continuation_census.json`): 4 armed — 2 generating (`f
 
 ## Fix direction
 
-- [ ] admission prices active signals only — `generating || chain_pending || fork_queued`; keep `pending_wake`/`awaited_job` in the published census for boss visibility, out of `at_or_over_cap`; amend the AGENTS.md issue-124 census definition in the same change
-- [ ] make the census fleet-wide — a session-keyed merge of per-window views (or one shared count) so two windows cannot each admit under one cap, and cannot overwrite each other's snapshot
-- [ ] sweep convergence — exclude dormant-only threads from enable/disable pools; hold re-enables while dormant-only armed alone keeps the census at/over cap; journal a `hold-dormant` verdict so the no-op is auditable
-- [ ] blocked-fork recovery — mirror `note_cap_parked_stop` with `note_cap_blocked_fork(session, cwd, summary)` so "boss re-queue required" is an act, not prose; or arm a delayed wake on the successor at block time
-- [ ] journal the per-gate census breakdown — per-thread reasons, not just counts, plus the owning window — so a "3 armed" refusal is auditable from the journal alone
+- [x] admission prices active signals only — `ArmSignals::is_active` (generating ∨ chain_pending ∨ fork_queued) / `is_dormant` (only wake/awaited-job); `Census::at_or_over_cap` and every gate use the active count; snapshot carries `active`/`dormant`; provenance line `threads: N active (+K dormant) / cap M`; AGENTS.md rule amended (amo + m3): stand down only on `active`, keep real wakes
+- [x] census spans every window — `continuation_cap::CensusPanels` registry (panel + window handle); gates read all panels; one leader panel (first live) publishes the snapshot and sweeps, so windows no longer overwrite each other
+- [x] sweep convergence — candidates and the over/under test use active threads only, so dormant waiters can neither be toggled nor keep the count up; a steady hold journals `hold-dormant` once (on change), not per tick
+- [x] blocked-fork recovery — Verdict: recover in Zed, not via the boss (a boss `*@rig` re-fire would duplicate the successor's work). Under the cap the leader sweep finds the oldest never-sent successor whose editor holds the blocked banner, strips the banner, turns auto prompt on and sends it (one per tick; journal `fork resubmitted`). Also picks up successors blocked by the i124 build (same banner prefix)
+- [x] journal breakdown — every gate/sweep line's note is `session8[reasons]@w<window>` per armed thread; manual forks journal as `admitted-manual` (the 10:23:45Z "admitted 11/3" row was the intended manual bypass, now labelled)
 
 ## Reproduction 2 (2026-12-11 10:24Z, m3 — overflow-handoff woken thread, 10 dormant / 1 active)
 
