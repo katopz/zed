@@ -1,6 +1,6 @@
 # 067 — s341 tmp-reclaim lane state (QDA closure follow-up + s343/s390 mirror teardown pending)
 
-Status: UPDATED 2026-12-11T18:4xZ — i739 lane landed the covenant fix `dbc5f0ae6` (DRY arm: consume `optimizer_adamw::adamw_step_slice_bc`, decay=false; NO pin — the update shape is gone from the file; loud-refusal contract kept as pre/post finiteness checks; gates 10/10 + 8/8 + census GREEN both postures, diff-verified). r4 RE-QUEUED bmo `01a26659` (est 6h).
+Status: CLOSED 2026-12-11T22:5xZ — full floors read r4 **ALL 20 ROWS GREEN** (bmo `01a26659`, job b461b078, exit 0, wall 15062s / 4 lanes; coverage line confirms every row exactly once). Every floor held, min margin +67 (hnet_probe 2291≥2082), max +492 (default 1979≥1487). Both parser fixes + the covenant fix held in production. Lane complete.
 
 ## Where this lane stands (2026-12-11T02:18Z, amo)
 
@@ -39,6 +39,7 @@ Also landed this lane: riir-train AGENTS.md doc-sync hunk (20-row ROWS block is 
 
 - bmo full-read verdict — mail-gated to `zed-c64a8474@amo` (job `01a262f6`, est 6h); adjudicate per-row floors when it lands.
 - Serial-gate open question — owned by the `zed-e2956020@amo` lane (mailed); nothing for this lane.
+- r4 verdict — GREEN: 20/20 rows, every floor held (receipt: default 1979≥1487 · cplm_cp_head 2319≥2252 · kimi_k3_train 2302≥1992 · concept_geometry+kimi 2317≥2209 · hnet_probe 2291≥2082 · orthogonal_nextlat 2297≥1941 · gemma_lora 2130≥1832 · late_state_loop 2107≥1749 · cleanba_loop 2157≥1749 · deltanet_ternary+laprop+adam_atan2 2104≥1729 · laprop+ciacot 2135≥1698 · ahla_teaching 1990≥1627 · embedding_translator 1983≥1627 · slice_telemetry 1992≥1635 · train_drives 1985≥1672 · remax_ppo 2065≥1619 · flashmemory_indexer_train 2001≥1656 · opsd_bounded_target 2030≥1702 · set_diffusion 2001≥1704 · npc_memory 2007≥1746). LANES CLOSED — the gate arc (parser ×2, covenant, floors read) is complete.
 - Covenant fix — LANDED `dbc5f0ae6` (diff-verified: adamw_step_slice_bc consumed, loop gone); r4 re-queued `01a26659`, verdict mails here.
 - r3 verdict — ADJUDICATED: parser GREEN (the mission of this lane's fixes — phantom class dead), content RED by the single covenant test; routed to the i739 lane (fix = pin or refactor, their call per the covenant's own message). Re-queue the floors read only after that lands.
 - Serial fix — DONE: `962ef381b` landed + pushed by the e2956020 lane, diff-verified from this lane. Nothing open.
