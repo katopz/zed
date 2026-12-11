@@ -47,12 +47,14 @@ USAGE:
                 [--mem GB] [--gpu-mem GB] [--needs cuda,metal] [--timeout 2h]
                 [--est 30m] [--urgent] [--worktree repo@sha] [--mirror lib@sha2,...]
                 [--allow-big-mirror] [--cwd DIR]
-                [--notify name@rig] [--notify-mode M] [--verify-manifest FILE]
+                [--notify name@rig[,name@rig...]] [--notify-mode M] [--verify-manifest FILE]
                 [--movable|--pin] [--tenant NAME] -- <command>
                                    queue a job: shared jobs run when resources fit, an
                                    exclusive one waits for a quiet empty rig; mail on
                                    start/poison/end (pass --notify — without it nobody
-                                   is mailed); same --key twice = one run (amo referees).
+                                   is mailed; comma-separate several name@rig targets,
+                                   every one is mailed, sprint!463 T2); same --key
+                                   twice = one run (amo referees).
                                    --est is the proposer's wall-clock estimate: the queue
                                    runs in tiers (minutes < hours < days), shortest first
                                    inside a tier — always estimate. --urgent jumps every
@@ -457,7 +459,27 @@ fn run(args: Vec<String>) -> Result<i32> {
                 Ok(0)
             }
             Some("cancel-local") => {
-                println!("{}", room.cancel_job(&args.next().context("job id")?)?);
+                let id = args.next().context("job id")?;
+                // sprint!463 T1: `--actor name@rig` is the cross-rig
+                // caller's identity, forwarded by `job_on_rig` — the target
+                // rig's own whoami cannot see who typed the cancel. An old
+                // caller without the flag still cancels: the actor falls
+                // back to this process's identity (or `unknown`).
+                let mut actor = None;
+                while let Some(arg) = args.next() {
+                    match arg.as_str() {
+                        "--actor" => {
+                            let name = args.next().context("--actor needs name@rig")?;
+                            actor = Some(agent_mail::jobs::CancelActor {
+                                name,
+                                how: "cli".into(),
+                                at: Some(chrono::Utc::now().to_rfc3339()),
+                            });
+                        }
+                        other => bail!("unexpected argument {other:?}"),
+                    }
+                }
+                println!("{}", room.cancel_job_with_actor(&id, actor)?);
                 println!("{END_MARKER}");
                 Ok(0)
             }
@@ -1078,6 +1100,11 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         if let Some(key) = spec.referee_key() {
             room.release_key_after_failed_enqueue(&key);
         }
+        // sprint!463 T3: the spawn-dead silence. The 01a25edd class died
+        // exactly here — the enqueue never landed on the rig, no record
+        // existed anywhere, and the booking side sat on the exit-1 stderr
+        // nobody was watching (+9 h). The submitter's inbox learns now.
+        room.notify_spawn_failure(&spec, &format!("could not queue: {error:#}"));
         return Err(error.context(format!("could not queue on {rig_name}")));
     }
     // Issue 121: a local notify inbox now awaits this job's end mail, so a

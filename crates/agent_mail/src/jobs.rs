@@ -304,6 +304,34 @@ impl JobSpec {
     }
 }
 
+impl JobSpec {
+    /// sprint!463 T2 — every address the lifecycle mail fans out to. The
+    /// comma form is the multi-target booking (`--notify a@x,b@x`), which
+    /// the pre-463 runner silently collapsed to its first element: a
+    /// two-target booking's record carried ONE target and incident #1's
+    /// failure mail reached neither lane. A single address stays a
+    /// one-element list; an unparseable element is dropped LOUDLY (the
+    /// issue's second remedy — the schema must never collapse silently).
+    pub fn notify_targets(&self) -> Vec<Address> {
+        let Some(notify) = self.notify.as_deref() else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        for element in notify.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match Address::parse(element) {
+                Ok(address) => targets.push(address),
+                Err(error) => {
+                    eprintln!(
+                        "[jobs] notify target {element:?} did not parse ({error:#}) — \
+                         dropped from the fan-out (sprint!463 T2)"
+                    );
+                }
+            }
+        }
+        targets
+    }
+}
+
 /// Chars of a user key kept ahead of a mirror suffix: `key_file_name` keeps
 /// 120 and the suffix (`|mirror:` + 16 hex) is 24.
 const REFEREE_KEY_CHARS: usize = 96;
@@ -325,6 +353,33 @@ pub struct Poison {
     pub ancestry: Option<String>,
 }
 
+/// sprint!463 T1 — WHO cancelled, recorded on the cancel marker and
+/// folded into the finished record. A `cancelled` outcome with no actor
+/// is indistinguishable from an unattributed kill: the 01a262ea arc (a
+/// 9.2 h-clean exclusive cancelled with three lanes categorically
+/// excluded) stayed unresolvable because the schema could not name the
+/// canceller. `name` carries the full identity (`inbox@rig`, `unknown`
+/// when no identity is bound — the bare-shell console class).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelActor {
+    /// `inbox@rig` of the canceller, or `unknown`.
+    pub name: String,
+    /// Which surface issued it: `cli` (a `rig cancel` from a lane or a
+    /// human) or a runner-side reason (`runner: poison policy — ...`,
+    /// `runner-side: ...` for markers with no actor row).
+    pub how: String,
+    /// When the cancel was issued (RFC 3339). Absent on the fallback row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+impl CancelActor {
+    /// The end-mail rendering: `name (how)`.
+    pub fn display(&self) -> String {
+        format!("{} ({})", self.name, self.how)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobRecord {
     pub spec: JobSpec,
@@ -341,6 +396,11 @@ pub struct JobRecord {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub poisoned: Vec<Poison>,
+    /// sprint!463 T1 — who cancelled a `cancelled` run (None on every
+    /// other outcome; records written before the field existed decode
+    /// with None, and the wire skips it while unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_actor: Option<CancelActor>,
     /// sprint!326 T5: when the FIRST poison was mailed — the notified
     /// agent's decide window opens here and expires into an auto-cancel.
     #[serde(default)]
@@ -755,6 +815,18 @@ fn resolve_job_id(jobs_root: &Path, id: &str) -> Result<String> {
             many.iter().map(|m| short(m)).collect::<Vec<_>>().join(", ")
         ),
     }
+}
+
+/// sprint!463 T1 — the running cancel marker for `id`, written by
+/// [`Mailroom::cancel_job_with_actor`].
+fn cancel_marker(running_dir: &Path, id: &str) -> PathBuf {
+    running_dir.join(format!("{id}.cancel"))
+}
+
+/// sprint!463 T1 — the actor sidecar beside the cancel marker: one JSON
+/// [`CancelActor`], folded into the record by `finish` and removed there.
+fn cancel_actor_path(running_dir: &Path, id: &str) -> PathBuf {
+    running_dir.join(format!("{id}.cancel.actor"))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -1689,6 +1761,7 @@ impl Mailroom {
             outcome: None,
             exit_code: None,
             poisoned: Vec::new(),
+            cancel_actor: None,
             poison_last_seen: None,
             poison_first_at: None,
             decide_kept: false,
@@ -1865,7 +1938,13 @@ impl Mailroom {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                fs::write(&log_path, format!("could not start: {error}\n")).ok();
+                let mut line = format!("could not start: {error}\n");
+                if let Some(reason) = spawn_failure_reason(&record.spec.argv) {
+                    // sprint!463 T3: the terminal FAILED mail's log tail
+                    // then carries the class, not a bare ENOENT.
+                    line.push_str(&format!("# class: {reason}\n"));
+                }
+                fs::write(&log_path, line).ok();
                 self.cleanup_worktree(checkout.as_ref());
                 self.finish(record, "failed", None, &record_path);
                 return Ok(());
@@ -1941,6 +2020,11 @@ impl Mailroom {
                 child.wait().ok();
                 fs::remove_file(&cancel_path).ok();
                 if let Some(reason) = auto_cancel {
+                    // sprint!463 T1: a poison-policy cancel is runner-side;
+                    // the record names the policy and the reason, never a
+                    // bare `cancelled`.
+                    record.cancel_actor =
+                        Some(self.cancel_actor(&format!("runner: poison policy — {reason}")));
                     let _ = writeln!(log_write, "# auto-cancel: {reason} (sprint!326 T5)");
                     self.job_mail_kind(
                         NoticeKind::Progress,
@@ -2128,6 +2212,31 @@ impl Mailroom {
                 self.record_verify_ledger(&record, &verify_outcome, &outcome);
             }
         }
+        // sprint!463 T1 — attribute a cancelled run. The cancel command
+        // stamped the actor beside the marker; a record reaching finish
+        // without one was cancelled by a marker no actor row explains
+        // (a hand-written marker, or a pre-sprint!463 runner) — named,
+        // never silent. The 01a262ea arc died exactly here.
+        if outcome == "cancelled" && record.cancel_actor.is_none() {
+            let sidecar = running_path
+                .parent()
+                .map(|dir| cancel_actor_path(dir, &record.spec.id));
+            record.cancel_actor = Some(
+                sidecar
+                    .and_then(|path| {
+                        let actor = read_json::<CancelActor>(&path);
+                        fs::remove_file(&path).ok();
+                        actor
+                    })
+                    .unwrap_or_else(|| CancelActor {
+                        name: "unknown".into(),
+                        how: "runner-side: a cancel marker with no actor row (hand-written, \
+                              or a pre-sprint!463 runner issued it)"
+                            .into(),
+                        at: None,
+                    }),
+            );
+        }
         record.outcome = Some(outcome.clone());
         record.exit_code = exit_code;
         record.ended_at = Some(now());
@@ -2235,8 +2344,12 @@ impl Mailroom {
                 lines.join("\n")
             }
         };
+        let cancel = match record.cancel_actor.as_ref() {
+            None => String::new(),
+            Some(actor) => format!("\nCANCELLED BY: {}", actor.display()),
+        };
         let summary = format!(
-            "job {} {} on {rig_name} (exit {}){}: {}{poison}{vm_shared}{tolerated}{verify}\nlog: {}\n--- log tail ---\n{}",
+            "job {} {} on {rig_name} (exit {}){}: {}{poison}{cancel}{vm_shared}{tolerated}{verify}\nlog: {}\n--- log tail ---\n{}",
             short(&id),
             outcome.to_uppercase(),
             exit_code.map_or("-".into(), |code| code.to_string()),
@@ -2386,12 +2499,33 @@ impl Mailroom {
     }
 
     fn job_mail_with_mode(&self, mode: MailMode, spec: &JobSpec, body: String) {
-        let Some(notify) = &spec.notify else {
-            return;
-        };
-        let Ok(to) = Address::parse(notify) else {
-            return;
-        };
+        // sprint!463 T2 — deliver to EVERY listed target. The envelope id
+        // is derived per copy downstream (compose mints one), so each
+        // target holds its own row; on a multi-target booking every copy
+        // names its position so a silently-dropped lane is visible in the
+        // mail itself, not only in a schema diff.
+        let targets = spec.notify_targets();
+        let multi = targets.len() > 1;
+        let self_rig = self.rigs().map(|rigs| rigs.self_rig).unwrap_or_default();
+        for (index, to) in targets.iter().enumerate() {
+            let body = match multi {
+                false => body.clone(),
+                true => format!(
+                    "{}\n(notify {} of {} for this job's booking)",
+                    body,
+                    index + 1,
+                    targets.len()
+                ),
+            };
+            self.job_mail_one(mode, to, &self_rig, body);
+        }
+    }
+
+    /// One fan-out leg: the pre-463 body of `job_mail_with_mode`, per
+    /// target (issue 061's dead-inbox fallback included).
+    fn job_mail_one(&self, mode: MailMode, to: &Address, self_rig: &str, body: String) {
+        let notify = to.display_with(self_rig);
+        let to = to.clone();
         // Issue 061 — the delivery fallback: a job end-mail addressed to an
         // inbox that has NEVER existed on the target rig dies unseen (the
         // 6a300a3e class — 26 h of work, no notification). Rewrite those to
@@ -2400,7 +2534,7 @@ impl Mailroom {
         // reachability. An existing inbox delivers as addressed even when
         // its session is dead: that is the boss sweep's known food, and a
         // real addressee's history must not be silently rerouted.
-        let (to, body) = match self.notify_target_lives(notify) {
+        let (to, body) = match self.notify_target_lives(&notify) {
             Some(false) => {
                 let rig = to
                     .rig
@@ -2707,10 +2841,44 @@ impl Mailroom {
         .map(|_| ())
     }
 
+    /// sprint!463 T1 — the actor row for THIS process's cancel: the
+    /// inbox identity (`whoami`) as `name@rig`, `unknown` when none is
+    /// bound (the bare-shell console class the 01a262ea arc could not
+    /// exclude). `how` distinguishes a `rig cancel` from the runner-side
+    /// paths, which pass their own reason.
+    pub fn cancel_actor(&self, how: &str) -> CancelActor {
+        let self_rig = self.rigs().map(|rigs| rigs.self_rig).unwrap_or_default();
+        let name = self
+            .whoami()
+            .map(|name| format!("{name}@{self_rig}"))
+            .unwrap_or_else(|_| "unknown".to_string());
+        CancelActor {
+            name,
+            how: how.to_string(),
+            at: Some(now()),
+        }
+    }
+
+    /// Records the actor beside a cancel marker. Best-effort: a failed
+    /// sidecar write must never fail the cancel itself — `finish` then
+    /// names the row honestly as actor-less instead of inventing one.
+    fn stamp_cancel_actor(&self, running_dir: &Path, id: &str, actor: &CancelActor) {
+        write_json(&cancel_actor_path(running_dir, id), actor).ok();
+    }
+
     /// Cancels a queued or running job on this rig.
     pub fn cancel_job(&self, id: &str) -> Result<String> {
+        self.cancel_job_with_actor(id, None)
+    }
+
+    /// sprint!463 T1 — the cancel with an explicit actor: the `rig
+    /// cancel-local --actor` arm passes the CALLER's identity across the
+    /// ssh hop (the target rig's own `whoami` cannot see it); None falls
+    /// back to this process's own identity.
+    pub fn cancel_job_with_actor(&self, id: &str, actor: Option<CancelActor>) -> Result<String> {
         validate_name(id)?;
         let id = &resolve_job_id(&self.jobs_dir(""), id)?;
+        let actor = actor.unwrap_or_else(|| self.cancel_actor("cli"));
         let queued = self.jobs_dir("queue").join(format!("{id}.json"));
         if let Some(spec) = read_json::<JobSpec>(&queued) {
             fs::remove_file(&queued)?;
@@ -2721,7 +2889,10 @@ impl Mailroom {
                 )
                 .ok();
             }
-            return Ok(format!("cancelled queued job {id}"));
+            return Ok(format!(
+                "cancelled queued job {id} (by {} — it never started, no record exists)",
+                actor.display()
+            ));
         }
         let running_dir = self.jobs_dir("running");
         let running = running_dir.join(format!("{id}.json"));
@@ -2760,12 +2931,17 @@ impl Mailroom {
                 .ok();
             }
             return Ok(format!(
-                "cancelled stranded job {id} (its executor never started)"
+                "cancelled stranded job {id} (its executor never started; by {})",
+                actor.display()
             ));
         }
         anyhow::ensure!(running.exists(), "no queued or running job {id} here");
-        fs::write(running_dir.join(format!("{id}.cancel")), now())?;
-        Ok(format!("cancelling running job {id}"))
+        self.stamp_cancel_actor(&running_dir, id, &actor);
+        fs::write(cancel_marker(&running_dir, id), now())?;
+        Ok(format!(
+            "cancelling running job {id} (by {})",
+            actor.display()
+        ))
     }
 
     /// sprint!326 T5: the notified agent's keep answer — the decide window
@@ -2820,7 +2996,15 @@ impl Mailroom {
             .with_context(|| format!("unknown rig {rig_name:?}"))?;
         let remote = match action {
             JobAction::Log(lines) => format!("rig log-local {id} {lines}"),
-            JobAction::Cancel => format!("rig cancel-local {id}"),
+            // sprint!463 T1: the target rig's whoami cannot see the
+            // caller — forward this process's identity. An older target
+            // ignores the extra flag (its parser reads only the id), so a
+            // mixed fleet cancels everywhere and attributes wherever the
+            // new runner runs.
+            JobAction::Cancel => format!(
+                "rig cancel-local {id} --actor {}",
+                self.cancel_actor("cli").name
+            ),
             JobAction::Keep => format!("rig keep-local {id}"),
             JobAction::Set { est_secs, urgent } => {
                 let mut parts = vec!["rig".to_string(), "set-local".into(), id.to_string()];
@@ -3542,6 +3726,48 @@ fn prune_done(dir: &Path) {
     }
 }
 
+/// sprint!463 T3 — the recorded spawn-failure signatures, named at the
+/// moment they fire. The 01a25edd class: a Windows staging path whose
+/// backslashes were stripped in transit (`C:Userskatopi727_rebook.cmd`)
+/// never spawned; the fleet's standing failure-class note (riir-train
+/// plan 734) is that forward slashes survive. `None` = no known
+/// signature; the failure still mails, just without a class hint.
+pub fn spawn_failure_reason(argv: &[String]) -> Option<&'static str> {
+    if argv.iter().any(|arg| arg.contains('\\')) {
+        return Some(
+            "backslash path in the command \u{2014} the fleet's recorded mangle class \
+             (forward slashes survive; stage batches via scp, never inline the path)",
+        );
+    }
+    None
+}
+
+impl Mailroom {
+    /// sprint!463 T3 — the spawn-dead notice: the booking side's inbox
+    /// learns the job never queued. The enqueue-failure arm in `rig run`
+    /// calls this; a job that died INSIDE its executor already gets the
+    /// terminal FAILED mail from `finish`, so this is deliberately only
+    /// for the no-record-at-all class.
+    pub fn notify_spawn_failure(&self, spec: &JobSpec, error: &str) {
+        let hint = match spawn_failure_reason(&spec.argv) {
+            Some(reason) => format!("\nCLASS: {reason}"),
+            None => String::new(),
+        };
+        self.job_mail_kind(
+            NoticeKind::SpawnFailure,
+            spec,
+            format!(
+                "job {} NEVER QUEUED on {}: {error:#}{}\nthe booking died before any job \
+                 existed — rebook (sprint!463 T3); title: {}",
+                short(&spec.id),
+                self.rigs().map(|rigs| rigs.self_rig).unwrap_or_default(),
+                hint,
+                spec.title
+            ),
+        );
+    }
+}
+
 pub fn encode_spec(spec: &JobSpec) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(spec)?))
 }
@@ -3567,12 +3793,17 @@ enum NoticeKind {
     Decision,
     /// DONE / FAILED / CANCELLED / TIMEOUT — the owner's decision point.
     Terminal,
+    /// sprint!463 T3 — the booking died before any job existed (the
+    /// enqueue never landed: the 01a25edd backslash-mangle class sat on a
+    /// +9 h silence because exit-1 stderr scrolls away). Wakes like a
+    /// decision: the booking side must rebook.
+    SpawnFailure,
 }
 
 fn notice_mode(kind: NoticeKind, configured: MailMode) -> MailMode {
     match kind {
         NoticeKind::Progress => MailMode::Fyi,
-        NoticeKind::Decision => MailMode::Urgent,
+        NoticeKind::Decision | NoticeKind::SpawnFailure => MailMode::Urgent,
         NoticeKind::Terminal => configured,
     }
 }

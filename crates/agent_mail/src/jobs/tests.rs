@@ -1,4 +1,307 @@
 #[test]
+fn a_spawn_failure_wakes_its_owner_like_a_decision() {
+    use super::{NoticeKind, notice_mode};
+    // sprint!463 T3: a dead booking needs a rebook — the notice wakes
+    // (urgent) whatever the booking configured, like the decide window.
+    for configured in [
+        MailMode::Urgent,
+        MailMode::Steering,
+        MailMode::Fyi,
+        MailMode::Queued,
+    ] {
+        assert_eq!(
+            notice_mode(NoticeKind::SpawnFailure, configured),
+            MailMode::Urgent
+        );
+    }
+}
+
+#[test]
+fn the_spawn_failure_class_names_the_backslash_mangle() {
+    // sprint!463 T3: the 01a25edd signature is recognizable at SUBMIT
+    // time — what the booking wrote. The post-mangle remnant (the
+    // transport already ate the backslashes) is honestly invisible:
+    // the MAIL is the fix there, the class hint is best-effort.
+    let backslash = char::from_u32(92).unwrap();
+    let pre_mangle = format!("C:{backslash}Users{backslash}katop{backslash}i727_rebook.cmd");
+    assert!(
+        super::spawn_failure_reason(&["bash".into(), pre_mangle]).is_some(),
+        "a real Windows path names the mangle class"
+    );
+    // The recorded post-mangle shape from the incident record.
+    assert!(
+        super::spawn_failure_reason(&["bash".into(), "C:Userskatopi727_rebook.cmd".into()])
+            .is_none(),
+        "the stripped remnant carries no backslash to detect"
+    );
+    assert!(super::spawn_failure_reason(&["bash".into(), "/e/git/i727.sh".into()]).is_none());
+    assert!(super::spawn_failure_reason(&["true".into()]).is_none());
+}
+
+#[test]
+fn notify_targets_split_the_comma_form_and_drop_garbage_loudly() {
+    // The loud half of a dropped target is the eprintln on the runner's
+    // stderr; this test pins the parse half (split, trim, drop, keep).
+    let mut spec = job("01ntg000000000000000000000000001", Lane::Shared, 1.0);
+    spec.notify = Some("zed-a@amo, zed-b@amo ,zed-c@bmo".into());
+    let targets = spec.notify_targets();
+    assert_eq!(targets.len(), 3, "three well-formed targets");
+    assert_eq!(targets[0].name, "zed-a");
+    assert_eq!(targets[0].rig.as_deref(), Some("amo"));
+    assert_eq!(targets[2].rig.as_deref(), Some("bmo"));
+    spec.notify = Some("zed-a@amo".into());
+    assert_eq!(spec.notify_targets().len(), 1, "single stays single");
+    spec.notify = None;
+    assert!(spec.notify_targets().is_empty());
+    // An unparseable element is dropped and LOUD about it (T2's second
+    // remedy — never a silent collapse).
+    spec.notify = Some("zed-a@amo,not an address".into());
+    assert_eq!(
+        spec.notify_targets().len(),
+        1,
+        "the garbage element is dropped, the good one stays"
+    );
+}
+
+#[test]
+fn job_mail_fans_out_to_every_listed_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    // Real bookings' targets have routed mail before (the inbox dir is
+    // the registry): pre-create both, or deliver's dead-inbox fallback
+    // (issue 061) would reroute the copies to the catch-all.
+    for name in ["zed-fan1", "zed-fan2", "zed-fan3", "zed-booker"] {
+        fs::create_dir_all(room.inbox(name)).unwrap();
+    }
+    let mut spec = job("01fan000000000000000000000000001", Lane::Shared, 1.0);
+    spec.notify = Some("zed-fan1@amo,zed-fan2@amo".into());
+    // Terminal kind so the mode is the configured one; the fan-out must
+    // not care.
+    room.job_mail_kind(super::NoticeKind::Terminal, &spec, "job 01fan DONE".into());
+    for name in ["zed-fan1", "zed-fan2"] {
+        let inbox = room.peek(&[name.to_string()]);
+        assert_eq!(inbox.len(), 1, "{name} holds exactly one copy");
+        assert!(
+            inbox[0].body.contains("notify 1 of 2") || inbox[0].body.contains("notify 2 of 2"),
+            "the copy names its fan-out position: {}",
+            inbox[0].body
+        );
+    }
+    // The two copies are distinct envelopes (distinct ids, not one shared).
+    let a = room.peek(&["zed-fan1".to_string()]).remove(0);
+    let b = room.peek(&["zed-fan2".to_string()]).remove(0);
+    assert_ne!(a.id, b.id, "each target holds its own envelope");
+    // A single-target booking stays byte-identical to the pre-463 shape:
+    // no fan-out position line.
+    let mut single = job("01fan000000000000000000000000002", Lane::Shared, 1.0);
+    single.notify = Some("zed-fan3@amo".into());
+    room.job_mail_kind(
+        super::NoticeKind::Terminal,
+        &single,
+        "job 01fan DONE".into(),
+    );
+    let only = room.peek(&["zed-fan3".to_string()]);
+    assert_eq!(only.len(), 1);
+    assert!(
+        !only[0].body.contains("notify 1 of 1"),
+        "a one-target booking carries no fan-out suffix: {}",
+        only[0].body
+    );
+}
+
+#[test]
+fn a_cancelled_record_names_its_canceller() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    let done = dir.path().join("jobs/done");
+    fs::create_dir_all(&running).unwrap();
+    let mut spec = job("01cac000000000000000000000000001", Lane::Exclusive, 0.0);
+    fs::create_dir_all(room.inbox("zed-cac")).unwrap();
+    spec.notify = Some("zed-cac@amo".into());
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: std::process::id(),
+        child_pid: None,
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        cancel_actor: None,
+        poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    let path = running.join(format!("{}.json", spec.id));
+    write_json(&path, &record).unwrap();
+    // The actor sidecar exactly what `cancel_job_with_actor` writes.
+    let actor = super::CancelActor {
+        name: "zed-canceller@bmo".into(),
+        how: "cli".into(),
+        at: Some(now()),
+    };
+    room.stamp_cancel_actor(&running, &spec.id, &actor);
+    room.finish(record, "cancelled", None, &path);
+    let done_record: JobRecord = read_json(&done.join(format!("{}.json", spec.id))).unwrap();
+    let recorded = done_record
+        .cancel_actor
+        .as_ref()
+        .expect("a cancelled record carries its actor");
+    assert_eq!(recorded.name, "zed-canceller@bmo");
+    assert_eq!(recorded.how, "cli");
+    // The end mail names the canceller too (the fleet reads mail, not JSON).
+    let mail = room.peek(&["zed-cac".to_string()]);
+    assert_eq!(mail.len(), 1);
+    assert!(
+        mail[0]
+            .body
+            .contains("CANCELLED BY: zed-canceller@bmo (cli)"),
+        "{}",
+        mail[0].body
+    );
+    // The sidecar is consumed with the record — a stale row must never
+    // attribute a later job.
+    assert!(!running.join(format!("{}.cancel.actor", spec.id)).exists());
+}
+
+#[test]
+fn an_actorless_cancel_marker_is_named_not_invented() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    let spec = job("01cax000000000000000000000000001", Lane::Exclusive, 0.0);
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: std::process::id(),
+        child_pid: None,
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        cancel_actor: None,
+        poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    let path = running.join(format!("{}.json", spec.id));
+    write_json(&path, &record).unwrap();
+    // A marker with NO sidecar: the hand-written / pre-463 class. The
+    // record must say so, never attribute a phantom lane.
+    fs::write(running.join(format!("{}.cancel", spec.id)), "").unwrap();
+    room.finish(record, "cancelled", None, &path);
+    let done_record: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
+    let actor = done_record.cancel_actor.as_ref().unwrap();
+    assert_eq!(actor.name, "unknown");
+    assert!(
+        actor.how.contains("no actor row"),
+        "the fallback names the class: {}",
+        actor.how
+    );
+}
+
+#[test]
+fn cancel_job_stamps_the_actor_beside_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    let spec = job("01cas000000000000000000000000001", Lane::Exclusive, 0.0);
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: std::process::id(),
+        child_pid: None,
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        cancel_actor: None,
+        poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    write_json(&running.join(format!("{}.json", spec.id)), &record).unwrap();
+    let actor = super::CancelActor {
+        name: "zed-caller@amo".into(),
+        how: "cli".into(),
+        at: Some(now()),
+    };
+    let verdict = room
+        .cancel_job_with_actor(&spec.id, Some(actor))
+        .expect("a running job cancels");
+    assert!(verdict.contains("zed-caller@amo"), "{verdict}");
+    let sidecar: super::CancelActor = read_json(&running.join(format!("{}.cancel.actor", spec.id)))
+        .expect("the actor sidecar exists beside the marker");
+    assert_eq!(sidecar.name, "zed-caller@amo");
+    assert_eq!(sidecar.how, "cli");
+}
+
+#[test]
+fn a_spawn_failure_notice_reaches_the_booking_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    // The inbox dir is the registry — a real booking target has routed
+    // mail before (else deliver's dead-inbox fallback reroutes).
+    fs::create_dir_all(room.inbox("zed-booker")).unwrap();
+    let mut spec = job("01spf000000000000000000000000001", Lane::Shared, 1.0);
+    spec.notify = Some("zed-booker@amo".into());
+    room.notify_spawn_failure(&spec, "could not queue: rig unreachable");
+    let mail = room.peek(&["zed-booker".to_string()]);
+    assert_eq!(mail.len(), 1, "the booking side is told");
+    assert!(mail[0].body.contains("NEVER QUEUED"), "{}", mail[0].body);
+    // The backslash class names itself in the same notice.
+    let mut mangled = job("01spf000000000000000000000000002", Lane::Shared, 1.0);
+    mangled.notify = Some("zed-booker@amo".into());
+    let backslash = char::from_u32(92).unwrap();
+    mangled.argv = vec![
+        "bash".into(),
+        format!("C:{backslash}Userskatopi727_rebook.cmd"),
+    ];
+    room.notify_spawn_failure(&mangled, "could not queue: refused");
+    let mail = room.peek(&["zed-booker".to_string()]);
+    assert_eq!(mail.len(), 2);
+    assert!(
+        mail.iter().any(|m| m.body.contains("backslash path")),
+        "the mangle class is named: {:?}",
+        mail.iter().map(|m| &m.body).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn progress_notices_never_wake_terminal_keeps_configured_mode() {
     use super::{NoticeKind, notice_mode};
     for configured in [MailMode::Urgent, MailMode::Steering, MailMode::Fyi] {
@@ -1673,6 +1976,7 @@ fn an_orphaned_job_group_holds_the_reservation_until_it_exits() {
         outcome: None,
         exit_code: None,
         poisoned: Vec::new(),
+        cancel_actor: None,
         poison_last_seen: None,
         poison_first_at: None,
         decide_kept: false,
@@ -1732,6 +2036,7 @@ fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
         outcome: None,
         exit_code: None,
         poisoned: Vec::new(),
+        cancel_actor: None,
         poison_last_seen: None,
         poison_first_at: None,
         decide_kept: false,
@@ -1788,6 +2093,7 @@ fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
         outcome: None,
         exit_code: None,
         poisoned: Vec::new(),
+        cancel_actor: None,
         poison_last_seen: None,
         poison_first_at: None,
         decide_kept: false,
@@ -2794,6 +3100,7 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
             outcome: None,
             exit_code: None,
             poisoned: Vec::new(),
+            cancel_actor: None,
             poison_last_seen: None,
             poison_first_at: None,
             decide_kept: false,
