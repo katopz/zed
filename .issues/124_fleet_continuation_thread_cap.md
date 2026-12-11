@@ -1,6 +1,7 @@
 # 124 — fleet continuation-thread admission cap: per-lane fan-out is fixed (i122), the fleet-level gate is missing, so N armed chains burn the 5-hour window overnight
 
-**Status:** OPEN — filed 2026-12-11 by zed-6724bda9@m3 on owner ask; UNCLAIMED (do not auto-pick: the owner wants the zed lane to plan it, not fix it inline)
+**Status:** IN PROGRESS — owner asked the amo zed lane to fix it (2026-12-11); filed by zed-6724bda9@m3
+**Claimed:** amo zed lane 2026-12-11T09:30Z until 2026-12-11T15:30Z
 
 ## Symptom (owner report, 2026-12-11 morning)
 
