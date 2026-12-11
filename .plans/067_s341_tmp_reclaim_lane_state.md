@@ -1,26 +1,18 @@
 # 067 — s341 tmp-reclaim lane state (QDA closure follow-up + s343/s390 mirror teardown pending)
 
-Status: TEARDOWN-PENDING-VERIFY — wake `01a25fc9-e3f0` fired 2026-12-11T02:18Z; checks (a)+(b) PASS, check (c) lease-fold UNVERIFIED (workspace scope: this lane now runs inside the `zed` workspace, sibling repos unread); NO deletion performed; successor executes teardown after verifying (c) in `seal-sprints`.
+Status: HOUSEKEEPING PASS EXECUTED 2026-12-11T03:0xZ — mirrors found ABSENT (already swept by another lane; sweep_guard ledger proves the window); sr343-mirror/abba (754M) swept CLEAR by this lane; gate fix LANDED `39dc3bc68` + full-read re-queued bmo `01a262f6`; boundary-guard zed clean; 067 committed+pushed `5548bd565e`.
 
 ## Where this lane stands (2026-12-11T02:18Z, amo)
 
 QDA-Q6 custody chain: **CLOSED** earlier (verdict d4431458 → DEFER ×2 → explicit holder receipt → release of `/tmp/QDA-Qwen3.8-27B-Q6.gguf` + `/tmp/i1300_corpus.txt`). Disk tripwire re-assessed twice: 83–85G avail, **nothing approved-deletable** — the floor is fleet load (`.seal-lane-0/1` 295G engine warm lanes, live lane `/tmp` trees, two gate-mirror trees).
 
-## s343/s390 gate-mirror teardown — the one pending reclaim (~106G)
+## s343/s390 gate-mirror teardown — RESOLVED: found already-gone
 
-Targets (verified sizes):
-- `/Users/katopz/git/gate-s343-dump-ground-names` — 97G, `gate_mirror.py` tree (`.gate_mirror.json` pins 11 repo worktrees: seal-game-editor, katgpt-rs, riir-ai, riir-auth, riir-game-sdk, riir-grams, riir-llm, riir-neuron-db, riir-shader, seal-render, seal-std)
-- `/Users/katopz/git/gate-390-ink-residues` — 9.3G, pins 4 (seal-render, seal-game-editor, seal-remake, seal-std)
+Targets (verified sizes 2026-12-10): `gate-s343-dump-ground-names` 97G (11 repo pins), `gate-390-ink-residues` 9.3G (4 pins).
 
-Wake precondition results at fire time (02:18Z, lease exp 2026-12-11T00:30Z passed):
-- **(a) no live session: PASS** — `lsof +D` clean on BOTH mirrors; `ps` has zero s343/s390/gate_mirror entries.
-- **(b) owning lanes done: PASS** — newest lane log `/tmp/s390-land.log` mtime Dec 10 19:31 (~6.8 h stale > 2 h gate); `/tmp/s343-*.log` stale since 17:11–17:16; no cargo/rsync processes for either lane.
-- **(c) lease lines folded: NOT VERIFIED** — `seal-sprints` is outside this workspace's roots; do not skip it.
+At this pass (2026-12-11T02:24Z) sweep_guard `assess` returned **ABSENT for both** — deleted by another lane in the 12-10T12:09Z → 12-11T02:24Z window (the 12:09Z assessment REFUSED 390 as FRESH + leased; the plan-375 old-folder sweep is the likely executor). Nothing to tear down; mailed `katgpt-rs-14@amo` (`01a262f6-f7df`) so the plan-375 ledger row can note the amo half done.
 
-Successor procedure (execute only when (c) verifies, or a fresh full re-check of (a)+(b) passes):
-1. `python3 /Users/katopz/git/riir-ai/scripts/gate_mirror.py teardown gate-s343-dump-ground-names` then same for `gate-390-ink-residues`.
-2. Fallback if the verb refuses: `rm -rf` each mirror dir + `git worktree prune` in every repo listed in its `.gate_mirror.json`.
-3. Report `df -h /` delta (expect ~+106G from the 83G floor). `.seal-lane-0/1` (295G) are engine-managed warm lanes — **flag only, never delete** (owner/engine-policy call).
+This lane's actual sweep (sweep_guard-gated, ledger-recorded): `/private/tmp/sr343-mirror` (679M) + `/private/tmp/sr343-abba` (75M) — stale Dec-7 detached-HEAD mirror of the landed s343 posture, both CLEAR; worktree registrations pruned in seal-render, seal-remake, seal-std, seal-game-editor, riir-viewbridge. `.seal-lane-0/1` REFUSED (FRESH + LIVE processes) and untouched — engine-managed, owner/engine-policy call. Disk: 83G → 121G free (net +38G from the sr343 sweep + sibling churn).
 
 ## Side finding — riir-train gate tooling bug (root-caused, FIX NOT YET COMMITTED)
 
@@ -29,11 +21,7 @@ bmo job `1a294fb0` (`test_gate_parallel.sh --lanes 4`) refused at startup, exit 
 
 Root cause (verified by repro, `scripts/test_gate_parallel.sh` ~line 174+): the ROWS-block parse loop skips only EMPTY lines. `scripts/test_gate.sh`'s `ROWS="…"` block now carries 9 `#` comment lines inside the block (landed with issue-729 commit `73dad434f`). A comment line has no `|`, so the parser derives a phantom full-line row name → `N_ROWS = 20 real + 9 phantom = 29`; the lane-deal coverage loop then word-splits the comma-joined groups, exploding the 9 multi-word phantom names into 122 tokens (`DEALT_COUNT=122`) — both halves of the error reproduced exactly in an isolated `sh` repro. The coverage assert did its designed job (refused loud, no verdict over unridden rows).
 
-Fix (one point): in the parse loop, add before name derivation:
-```sh
-case $row in \#*) continue ;; esac
-```
-Comment lines then never enter `ALL_ROWS`/`ALL_NAMES`; deal + coverage see exactly the 20 real rows.
+Fix LANDED: riir-train commit **`39dc3bc68`** (pushed origin/develop) — the one-line comment filter at the parse-loop heredoc boundary; validated sh -n + a live `--rows default --lanes 1` driver run (parsed exactly the named rows). Serial question ROUTED to `zed-e2956020@amo` (mail `01a262f6-bc0c`). Full 20-row read RE-QUEUED: bmo job **`01a262f6`** (shared, est 6h, notifies this inbox).
 
 OPEN QUESTION (do not hand-wave): the **serial** `test_gate.sh` ran clean on bmo (job `01a25fc9-f818`: rows 1–6 headers/floors printed correctly, zero phantom rows) despite `for row in $ROWS` word-splitting that my minimal repro shows breaking on the same comment lines (phantom rows → `integer expression expected` noise / false FAILs). Something in the real file differs from the repro — re-derive against the actual script (suspect: an IFS narrowing or a comment-filter step not yet located) before trusting or changing it. Do NOT "fix" the serial script until that repro explains the clean bmo run.
 
@@ -49,5 +37,6 @@ Also landed this lane: riir-train AGENTS.md doc-sync hunk (20-row ROWS block is 
 
 ## Suggested next actions
 
-- Verify (c) lease lines in `seal-sprints` (from a workspace that can read it — m3/amo shell outside zed roots, or the boss sweep), then run the teardown procedure and report the df delta.
-- Commit the one-line comment-skip fix to `riir-train/scripts/test_gate_parallel.sh` + settle the serial-script open question, then re-queue the full 20-row parallel read on bmo (`--est 5h --timeout 8h`, notify `zed-c64a8474@amo`).
+- bmo full-read verdict — mail-gated to `zed-c64a8474@amo` (job `01a262f6`, est 6h); adjudicate per-row floors when it lands.
+- Serial-gate open question — owned by the `zed-e2956020@amo` lane (mailed); nothing for this lane.
+- Fleet sweep listing (this pass, read-only): 8 unclaimed-open units in riir-train (467/618/682/706/737 issues + 342/373/389 plans — all GPU-window-gated or waiting on their stated routes, none box-actionable here) + ~200 more unclaimed-ish files fleet-wide (most are standing records or route-declared; the boss counts remain the authority — backstop re-fire owns them). No unclaimed, unblocked, box-actionable unit found from this lane's scope.
