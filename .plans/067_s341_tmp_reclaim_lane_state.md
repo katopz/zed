@@ -1,6 +1,6 @@
 # 067 — s341 tmp-reclaim lane state (QDA closure follow-up + s343/s390 mirror teardown pending)
 
-Status: UPDATED 2026-12-11T18:3xZ — full-read r3 RAN GREEN on the parser (both fixes held: exactly 20 rows dealt, zero phantoms, wall 15042s) but RED on content: ONE test, `optimizer_adamw::tests::no_private_adamw_copies` (Issue-642 covenant), failed in EVERY lane × EVERY row posture (1978/1 default, 2064/1 remax_ppo, 1991/1 slice_telemetry, 2301/1 kimi_k3_train). Root cause: i739 T2 warm-up `0f58d8e39` (connection_scalars.rs:347-365 carries its own AdamW-shaped step loop, unpinned). Routed to the landing lane zed-8f5f1c14@amo (mail `01a26656`); no re-queue until the pin-or-refactor lands.
+Status: UPDATED 2026-12-11T18:4xZ — i739 lane landed the covenant fix `dbc5f0ae6` (DRY arm: consume `optimizer_adamw::adamw_step_slice_bc`, decay=false; NO pin — the update shape is gone from the file; loud-refusal contract kept as pre/post finiteness checks; gates 10/10 + 8/8 + census GREEN both postures, diff-verified). r4 RE-QUEUED bmo `01a26659` (est 6h).
 
 ## Where this lane stands (2026-12-11T02:18Z, amo)
 
@@ -39,6 +39,7 @@ Also landed this lane: riir-train AGENTS.md doc-sync hunk (20-row ROWS block is 
 
 - bmo full-read verdict — mail-gated to `zed-c64a8474@amo` (job `01a262f6`, est 6h); adjudicate per-row floors when it lands.
 - Serial-gate open question — owned by the `zed-e2956020@amo` lane (mailed); nothing for this lane.
+- Covenant fix — LANDED `dbc5f0ae6` (diff-verified: adamw_step_slice_bc consumed, loop gone); r4 re-queued `01a26659`, verdict mails here.
 - r3 verdict — ADJUDICATED: parser GREEN (the mission of this lane's fixes — phantom class dead), content RED by the single covenant test; routed to the i739 lane (fix = pin or refactor, their call per the covenant's own message). Re-queue the floors read only after that lands.
 - Serial fix — DONE: `962ef381b` landed + pushed by the e2956020 lane, diff-verified from this lane. Nothing open.
 - Fleet sweep listing (this pass, read-only): 8 unclaimed-open units in riir-train (467/618/682/706/737 issues + 342/373/389 plans — all GPU-window-gated or waiting on their stated routes, none box-actionable here) + ~200 more unclaimed-ish files fleet-wide (most are standing records or route-declared; the boss counts remain the authority — backstop re-fire owns them). No unclaimed, unblocked, box-actionable unit found from this lane's scope.
