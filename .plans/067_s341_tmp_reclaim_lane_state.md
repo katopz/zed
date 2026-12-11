@@ -1,6 +1,6 @@
 # 067 — s341 tmp-reclaim lane state (QDA closure follow-up + s343/s390 mirror teardown pending)
 
-Status: HOUSEKEEPING PASS EXECUTED 2026-12-11T03:0xZ — mirrors found ABSENT (already swept by another lane; sweep_guard ledger proves the window); sr343-mirror/abba (754M) swept CLEAR by this lane; gate fix LANDED `39dc3bc68` + full-read re-queued bmo `01a262f6`; boundary-guard zed clean; 067 committed+pushed `5548bd565e`.
+Status: HOUSEKEEPING PASS EXECUTED 2026-12-11T03:0xZ, updated 12-11T14:1xZ — mirrors ABSENT (swept elsewhere, ledger-proven); sr343 tmp swept CLEAR; both gate parser fixes LANDED (`39dc3bc68` parallel + `962ef381b` serial); full-read r2 FAILED on a bmo checkout untracked-collision (i705 capture jsonl, byte-identical to origin — git-ignored cleanup, zero loss), r3 RE-QUEUED bmo `01a2656f` (est 6h); boundary-guard zed clean; 067 pushed through `8819b54eef`.
 
 ## Where this lane stands (2026-12-11T02:18Z, amo)
 
