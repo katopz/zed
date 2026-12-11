@@ -1,5 +1,7 @@
 # 126 — Rigs panel takes too long to load: decouple local sections, cap to 7 days, prune
-**Status:** open — filed 2026-12-11, unclaimed
+**Status:** in progress — root cause found: fleet-cache issue scan (one `git show` per .issues/.plans file across all repos) takes ~92 s inside `rig::status`; probes alone are <0.4 s
+**Claimed:** claude-zed@amo, 1765430000, expires 2026-12-11T12:00:00Z
+Scope: issue 126 rig panel load + agent_mail scan batching
 
 ## Symptom
 Rigs panel sits on `loading…` for Rigs, Boss (`loading… lane on this rig`) and its
@@ -10,6 +12,11 @@ list for a long time after open. Mail renders `nothing pending` meanwhile.
 - `~/.agent-mail/inbox`: 1432 inbox dirs, 10 910 files (43 MB); 1045 dirs and
   4663 files older than 7 days.
 - `~/.agent-mail/watch`: 31 MB, of which `zed-wake.log` is 30 MB (unrotated).
+
+- `agent-mail rig status <rig>` per rig: 0.2–0.33 s. Full `agent-mail rig status`: 92 s.
+  The gap is `write_fleet_cache` → `boss::actionable_issue_counts` → `scan_open_work`,
+  which spawns one `git show origin/develop:<file>` per `.plans`/`.issues` md file in
+  every tracked repo (riir-train alone has 160+ open issues).
 
 ## Cause (from code)
 - `crates/rig_panel/src/rig_panel.rs` `fetch()` (:103) builds ONE `Snapshot` from
