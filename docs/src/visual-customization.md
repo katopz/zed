@@ -520,6 +520,8 @@ TBD: Centered layout related settings
     // Whether to hide the root entry when only one folder is open in the window;
     // this also affects how file paths appear in the file finder history.
     "hide_root": false,
+    // Whether folder roots start collapsed when more than one folder is open.
+    "collapse_roots": true,
     // Whether to hide the hidden entries in the project panel.
     "hide_hidden": false
   }

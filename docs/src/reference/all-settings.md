@@ -5705,6 +5705,7 @@ Available variables:
     },
     "sort_mode": "directories_first",
     "hide_root": false,
+    "collapse_roots": true,
     "hide_hidden": false,
     "starts_open": true,
     "auto_open": {
@@ -5837,6 +5838,16 @@ Available variables:
   }
 }
 ```
+
+### Collapse Roots
+
+- Description: Whether folder roots start collapsed when more than one folder is open in the window. A single open folder always starts expanded.
+- Setting: `collapse_roots`
+- Default: `true`
+
+**Options**
+
+`boolean` values
 
 ### Auto Fold Dirs
 
