@@ -134,6 +134,19 @@ pub(super) fn init(cx: &mut App) {
                             // toggle survives switching away and the view being
                             // recreated — the panel-level bool is only the
                             // default for brand-new threads.
+                            // Issue 124: a human choice supersedes the cap
+                            // sweep's — never re-enable a thread the user
+                            // switched off, nor keep tracking one they
+                            // switched back on.
+                            if cx.has_global::<
+                                crate::auto_prompt::continuation_cap::CapToggledThreads,
+                            >() {
+                                cx.global_mut::<
+                                    crate::auto_prompt::continuation_cap::CapToggledThreads,
+                                >()
+                                .0
+                                .remove(&session_id);
+                            }
                             panel
                                 .fork
                                 .per_thread_auto_prompt
@@ -370,7 +383,11 @@ impl AgentPanel {
     /// so TTL-expired external reviewer sessions are closed without needing
     /// an `App` handle inside `prune_expired`.
     pub(super) fn start_notification_drain(&mut self, cx: &mut Context<Self>) {
+        // ~1 min: the boss reads the snapshot every 10 min and rejects one
+        // older than 5, and the sweep need not be faster than a turn.
+        const CENSUS_TICK_EVERY: u32 = 6;
         let timer = cx.spawn(async move |this, cx| {
+            let mut census_ticks: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(10))
@@ -466,6 +483,13 @@ impl AgentPanel {
                 // 4. Verdict ping-pong: close TTL-expired external reviewer
                 //    sessions deferred by `verdict::prune_expired`.
                 cx.update(acp_thread::verdict::drain_pending_closes);
+
+                // 5. Issue 124: continuation census + cap sweep, every
+                //    CENSUS_TICK_EVERY drains (~1 min).
+                census_ticks += 1;
+                if census_ticks.is_multiple_of(CENSUS_TICK_EVERY) {
+                    crate::auto_prompt::continuation_cap::census_tick(this.clone(), cx).await;
+                }
             }
         });
         self.fork._notification_drain_task = Some(timer);
@@ -753,6 +777,132 @@ impl AgentPanel {
                 })
             })
             .count()
+    }
+
+    /// Issue 124: the continuation-armed threads across the active and
+    /// retained conversation views (idle, unarmed threads are not counted).
+    /// `skip_view` as in [`Self::generating_thread_count`].
+    pub(crate) fn continuation_census(
+        &self,
+        cx: &App,
+        skip_view: Option<gpui::EntityId>,
+    ) -> Vec<agent_mail::census::ArmedThread> {
+        self.conversation_views()
+            .iter()
+            .filter(|view| skip_view.is_none_or(|id| id != view.entity_id()))
+            .filter_map(|view| view.read(cx).active_thread())
+            .filter_map(|thread_view| {
+                crate::auto_prompt::continuation_cap::armed_thread(&thread_view, cx)
+            })
+            .collect()
+    }
+
+    /// Issue 124: converges the box onto its continuation cap. Over it, auto
+    /// prompt is switched off on the excess armed threads (pending
+    /// continuations first); under it, one thread the sweep switched off is
+    /// switched back on per tick, so every re-enable sees a fresh census.
+    pub(crate) fn sweep_continuation_cap(
+        &mut self,
+        census: &agent_mail::census::Census,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::auto_prompt::continuation_cap::{CapToggledThreads, SweepPlan, plan_sweep};
+        let toggled = cx.default_global::<CapToggledThreads>().0.clone();
+        let mut candidates = Vec::new();
+        let mut already_swept = 0;
+        let views = self.conversation_views();
+        for view in &views {
+            let Some(thread_view) = view.read(cx).active_thread() else {
+                continue;
+            };
+            let thread_view = thread_view.read(cx);
+            let session_id = thread_view.thread.read(cx).session_id().clone();
+            if !census
+                .armed
+                .iter()
+                .any(|armed| armed.session == session_id.0.as_ref())
+            {
+                continue;
+            }
+            if thread_view.fork.auto_prompt_enabled {
+                let generating = matches!(
+                    thread_view.thread.read(cx).status(),
+                    acp_thread::ThreadStatus::Generating
+                );
+                candidates.push((session_id, generating));
+            } else if toggled.contains(&session_id) {
+                already_swept += 1;
+            }
+        }
+        let (targets, enable) = match plan_sweep(
+            census.armed_count(),
+            already_swept,
+            census.cap,
+            candidates,
+            &toggled,
+        ) {
+            SweepPlan::Hold => return,
+            SweepPlan::Disable(sessions) => (sessions, false),
+            SweepPlan::Enable(session) => (vec![session], true),
+        };
+        for session_id in targets {
+            let mut target = None;
+            for view in &views {
+                let Some(thread_view) = view.read(cx).active_thread() else {
+                    continue;
+                };
+                if thread_view.read(cx).thread.read(cx).session_id() == &session_id {
+                    target = Some(thread_view.clone());
+                    break;
+                }
+            }
+            if let Some(thread_view) = target {
+                thread_view.update(cx, |thread_view, cx| {
+                    thread_view.fork.auto_prompt_enabled = enable;
+                    if !enable
+                        && !matches!(
+                            thread_view.fork.auto_prompt_state,
+                            crate::auto_prompt::AutoPromptState::ForkQueued { .. }
+                        )
+                    {
+                        // Drops a pending decision, delayed dispatch or
+                        // usage-limit wake before it burns. A queued fork's
+                        // retry loop sees the toggle and abandons itself.
+                        thread_view.fork._auto_prompt_task = None;
+                        thread_view.fork.auto_prompt_state =
+                            crate::auto_prompt::AutoPromptState::Idle;
+                    }
+                    cx.notify();
+                });
+            }
+            self.fork
+                .per_thread_auto_prompt
+                .insert(session_id.clone(), enable);
+            let toggled = cx.default_global::<CapToggledThreads>();
+            if enable {
+                toggled.0.remove(&session_id);
+            } else {
+                toggled.0.insert(session_id.clone());
+            }
+            log::warn!(
+                "[auto_prompt] continuation cap sweep: auto prompt {} on {session_id:?} ({}, issue 124)",
+                if enable { "re-enabled" } else { "switched off" },
+                census.provenance_line()
+            );
+            let (armed, cap) = (census.armed_count(), census.cap);
+            let session = session_id.to_string();
+            cx.background_spawn(async move {
+                auto_prompt::journal_census_gate(
+                    "sweep",
+                    if enable { "re-enabled" } else { "switched-off" },
+                    armed,
+                    cap,
+                    &session,
+                    "",
+                );
+            })
+            .detach();
+        }
     }
 
     /// Number of `Generating` threads whose session satisfies `matches`

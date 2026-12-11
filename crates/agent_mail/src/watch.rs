@@ -191,6 +191,10 @@ pub struct WorkSnapshot {
     pub stale_mail_messages: usize,
     /// Thread ends inside the false-stop window.
     pub thread_ends: usize,
+    /// This box's continuation census (issue 124): `(armed, cap)` from Zed's
+    /// fresh snapshot; `None` when no Zed published one recently.
+    #[serde(default)]
+    pub continuation_census: Option<(usize, u32)>,
 }
 
 impl WorkSnapshot {
@@ -953,6 +957,11 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             stale_mail_inboxes: mail.len(),
             stale_mail_messages: mail.iter().map(|stale| stale.pending).sum(),
             thread_ends: ends.len(),
+            continuation_census: crate::census::read_fresh_snapshot(
+                mailroom.home(),
+                chrono::Utc::now().timestamp(),
+            )
+            .map(|census| (census.armed_count(), census.cap)),
         });
     }
 
@@ -1033,6 +1042,7 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
     let (boss_wake, llm_wake): (Vec<Incident>, Vec<Incident>) = to_wake
         .into_iter()
         .partition(|incident| incident.fingerprint.starts_with("boss:"));
+    let boss_wake = defer_refires_over_cap(mailroom, boss_wake);
     if !boss_wake.is_empty() {
         let woken = deliver_boss(mailroom, &rigs, &results, &boss_wake);
         report.woke = woken.len();
@@ -2201,6 +2211,44 @@ fn deliver_digest(
 /// regrown queue (new items landed) at most every 20 minutes.
 const BOSS_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 const BOSS_REGROW_COOLDOWN_MS: i64 = 20 * 60 * 1000;
+
+/// Issue 124: a `*@rig` re-fire starts a new agent turn, so it is skipped
+/// while this box's Zed reports its continuation census at the cap. Skipped,
+/// not cancelled: the incident stays tracked and fires again on a later round
+/// once the census drops. Starved-queue notices go to their submitters and
+/// stay ungated. No fresh snapshot (no Zed running here) admits everything.
+fn defer_refires_over_cap(mailroom: &Mailroom, wakes: Vec<Incident>) -> Vec<Incident> {
+    let Some(census) =
+        crate::census::read_fresh_snapshot(mailroom.home(), chrono::Utc::now().timestamp())
+    else {
+        return wakes;
+    };
+    if !census.at_or_over_cap() {
+        return wakes;
+    }
+    let (starved, refires): (Vec<Incident>, Vec<Incident>) = wakes
+        .into_iter()
+        .partition(|incident| incident.fingerprint.starts_with("boss:starved:"));
+    for incident in &refires {
+        eprintln!(
+            "[watch] {}: deferred — continuation census at cap ({})",
+            incident.fingerprint,
+            census.provenance_line()
+        );
+        if let Err(error) = crate::census::journal(
+            mailroom.home(),
+            "boss-refire",
+            "deferred",
+            census.armed_count(),
+            census.cap,
+            &incident.fingerprint,
+            "fleet at continuation cap",
+        ) {
+            eprintln!("[watch] census journal write failed: {error:#}");
+        }
+    }
+    starved
+}
 
 /// Boss incidents skip the LLM orchestrator: their fix is deterministic —
 /// wake the first free agent on a quiet rig with the bounded housekeeping

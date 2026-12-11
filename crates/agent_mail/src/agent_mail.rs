@@ -8,6 +8,7 @@
 
 pub mod awaited_jobs;
 pub mod boss;
+pub mod census;
 mod bounded;
 pub mod branch_upkeep;
 mod handoff;

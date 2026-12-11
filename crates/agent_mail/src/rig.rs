@@ -1858,6 +1858,9 @@ fn boss_line(boss: &crate::watch::BossBeat) -> String {
             snapshot.open_work.len(),
             snapshot.stale_mail_inboxes
         ));
+        if let Some((armed, cap)) = snapshot.continuation_census {
+            parts.push(crate::census::provenance_line(armed, cap));
+        }
     }
     parts.join(" · ")
 }

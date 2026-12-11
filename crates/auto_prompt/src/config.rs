@@ -137,6 +137,17 @@ pub struct AutoPromptConfig {
     /// saturated agent farm can never starve a chain forever (issue 018).
     #[serde(default = "default_max_concurrent_streams")]
     pub max_concurrent_streams: usize,
+
+    /// Cap on continuation-ARMED threads on this box (issue 124): generating,
+    /// a pending auto-prompt continuation, an armed wake, an awaited rig job
+    /// or a queued fork. Unlike `max_concurrent_streams` (a repaint-pressure
+    /// cap that escalates past itself), this is a usage-budget gate and never
+    /// escalates: at the cap an overflow fork's successor is created with
+    /// auto prompt OFF, an automatic stop parks instead of deciding, and the
+    /// boss skips its re-fires. `0` = unlimited. Env equivalent:
+    /// ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS.
+    #[serde(default = "default_max_active_continuation_threads")]
+    pub max_active_continuation_threads: u32,
 }
 
 fn default_max_iterations() -> u32 {
@@ -206,6 +217,10 @@ fn default_max_concurrent_streams() -> usize {
     DEFAULT_MAX_CONCURRENT_STREAMS
 }
 
+fn default_max_active_continuation_threads() -> u32 {
+    agent_mail::census::DEFAULT_MAX_ACTIVE_CONTINUATION_THREADS
+}
+
 fn default_elicitation_auto_answer_enabled() -> bool {
     true
 }
@@ -233,6 +248,7 @@ impl Default for AutoPromptConfig {
             elicitation_countdown_secs: default_elicitation_countdown_secs(),
             paused: default_paused(),
             max_concurrent_streams: default_max_concurrent_streams(),
+            max_active_continuation_threads: default_max_active_continuation_threads(),
         }
     }
 }
@@ -263,7 +279,15 @@ impl AutoPromptConfig {
         if path.exists() {
             log::info!("[auto_prompt::config] Config file exists, loading from file");
             let content = std::fs::read_to_string(&path)?;
-            let config: Self = serde_json::from_str(&content)?;
+            let mut config: Self = serde_json::from_str(&content)?;
+            // The cap is the one key an operator turns down in a hurry (the
+            // overnight burn); the env wins over the file so that needs no edit.
+            if let Some(cap) = std::env::var("ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                config.max_active_continuation_threads = cap;
+            }
             log::info!(
                 "[auto_prompt::config] Loaded from file: max_iterations={}",
                 config.max_iterations
@@ -368,6 +392,12 @@ impl AutoPromptConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(default_max_concurrent_streams);
 
+        let max_active_continuation_threads =
+            std::env::var("ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(default_max_active_continuation_threads);
+
         Self {
             system_prompt,
             max_iterations,
@@ -385,6 +415,7 @@ impl AutoPromptConfig {
             elicitation_countdown_secs,
             paused,
             max_concurrent_streams,
+            max_active_continuation_threads,
         }
     }
 
@@ -521,5 +552,16 @@ mod tests {
         let config: AutoPromptConfig =
             serde_json::from_str(r#"{"max_concurrent_streams": 0}"#).unwrap();
         assert_eq!(config.max_concurrent_streams, 0);
+    }
+
+    #[test]
+    fn max_active_continuation_threads_defaults_to_three_and_overrides() {
+        // Issue 124: the owner's "3 should be a const that can adjust later".
+        assert_eq!(AutoPromptConfig::default().max_active_continuation_threads, 3);
+        let config: AutoPromptConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.max_active_continuation_threads, 3);
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"max_active_continuation_threads": 5}"#).unwrap();
+        assert_eq!(config.max_active_continuation_threads, 5);
     }
 }

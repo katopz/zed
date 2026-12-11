@@ -4231,3 +4231,31 @@ async fn bare_mail_turn_over_the_gate_owes_the_overflow_summary(cx: &mut gpui::T
         assert!(!overflow_owes_summary(thread, GATE, cx));
     });
 }
+
+#[test]
+fn census_line_rides_inside_the_provenance_block() {
+    // Issue 124: the successor sees the census at handoff, and the next hop's
+    // strip drops it with the stamp instead of accumulating old censuses.
+    let prompt = with_first_prompt_context(
+        "continue".to_string(),
+        Some("## Summary\n\nwork"),
+        None,
+        None,
+    );
+    let with_census = with_census_line(&prompt, "threads: 2 armed / cap 3");
+    assert!(with_census.contains("> **Fleet census:** threads: 2 armed / cap 3 at handoff"));
+    let stamp = with_census
+        .find(HANDOFF_PROVENANCE_MARKER)
+        .expect("provenance stamp");
+    let census = with_census.find("> **Fleet census:**").expect("census line");
+    let block_end = stamp + with_census[stamp..].find("\n\n").expect("block end");
+    assert!(stamp < census && census < block_end);
+    let section = with_census
+        .split("## 1. Thread Summary")
+        .nth(1)
+        .expect("section 1");
+    let stripped = strip_handoff_provenance(section);
+    assert!(!stripped.contains("Fleet census"));
+    assert!(stripped.starts_with("## Summary"));
+    assert_eq!(with_census_line("no stamp here", "threads: 9 armed / cap 3"), "no stamp here");
+}

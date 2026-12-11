@@ -63,6 +63,10 @@ pub const END_REPEATED: &str = "stop-keyword-repeated";
 pub const END_WAKE_TERMINAL: &str = "wake-armed-terminal";
 /// An armed wake parked a turn that ended without a Summary.
 pub const END_WAKE_UNSUMMARIZED: &str = "wake-armed-no-summary";
+/// The box was at its continuation cap (issue 124), so an automatic stop
+/// parked instead of continuing. Its open work is re-queued to the boss,
+/// which re-fires it once the census drops under the cap.
+pub const END_FLEET_CAP: &str = "fleet-at-continuation-cap";
 
 /// How a managed chain stopped, recorded by auto_prompt for false-stop
 /// forensics.
@@ -194,9 +198,10 @@ pub fn recent_thread_ends(
 }
 
 /// Only the terminal/all-deferred stop hides work from the worker by design;
-/// the final and repeated stops ran (or had) their housekeeping pass.
+/// the final and repeated stops ran (or had) their housekeeping pass. A
+/// cap-parked stop left its work open on purpose and needs the re-fire.
 pub fn is_false_stop(end: &ThreadEnd) -> bool {
-    end.ended_by == END_TERMINAL
+    end.ended_by == END_TERMINAL || end.ended_by == END_FLEET_CAP
 }
 
 /// The fleet's queue repos (`~/git/<repo>` everywhere, `E:\git` on Windows).

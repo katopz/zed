@@ -74,20 +74,25 @@ census, never blind-flip everything back on.
 
 ## Tasks
 
-- [ ] `AutoPromptConfig.max_active_continuation_threads` (default 3) + env override + docs
-- [ ] census function: armed-thread count over sidebar_threads/session records (generating ∨
-      auto-prompt armed ∨ pending wake ∨ awaited job ∨ queued fork), exposed to auto_prompt
-      decisions, the boss scan and the provenance line
-- [ ] gate at overflow Phase-2 fork: successor created with auto prompt OFF + banner at/over cap
-- [ ] gate at boss re-fire dispatch: skip + log at/over cap
-- [ ] wake-gate park reason `fleet at continuation cap`
-- [ ] boss census row + programmatic auto-prompt toggle + re-enable re-checks census
-- [ ] provenance line: append `threads: N armed / cap M` at handoff
-- [ ] `~/.config/zed/AGENTS.md`: the stand-down rule above
-- [ ] gate journal: one durable log line per gate decision (time, thread, census, verdict) — the
-      morning post-mortem grep (`agent-mail rig log` purges completed logs; this needs a durable file)
-- [ ] tests: cap fires at 3; unarmed-idle threads not counted; cap+1 race disclosed in the log;
-      toggled-off successor never self-continues; constant respected from config + env
+- [x] `AutoPromptConfig.max_active_continuation_threads` (default 3 = `agent_mail::census::DEFAULT_MAX_ACTIVE_CONTINUATION_THREADS`, 0 = unlimited) + env `ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS` (wins over the file too, for the hurry case) + docs
+- [x] census: `agent_mail::census::ArmSignals` (generating ∨ chain-pending ∨ wake ∨ awaited-job ∨ fork-queued) per thread view (`AgentPanel::continuation_census`); awaited jobs refreshed off-thread each census tick; snapshot `~/.agent-mail/continuation_census.json` (~1 min, stale after 5 min)
+- [x] gate at the overflow fork (`dispatch_action` new-thread path, after the stream cap): over cap → successor still created, auto prompt OFF, NOT submitted, banner `continuation blocked: N armed ≥ cap M — boss re-queue required`; manual forks bypass
+- [x] gate at boss re-fire (`watch::defer_refires_over_cap`): `*@rig` re-fires skipped + logged + journaled while the local snapshot is at cap; starved-queue notices ungated; no fresh snapshot admits
+- [x] stop-time park (the wake-gate neighbour, covers wakes/mail/awaited-job turns at their END): at cap an automatic stop parks before decide, tagged `fleet-at-continuation-cap` (a false-stop class → boss re-fires once under cap); overflowing threads (MaxTokens or past the fork gate) exempt so the Summary/fork still happen
+- [x] boss census row (`rig status` boss line: `threads: N armed / cap M`) + Zed-side sweep: over cap → auto prompt OFF on the excess (pending continuations first, then generating); under cap → re-enable ONE sweep-toggled thread per tick (fresh census each time); a human toggle removes the thread from the sweep's set
+- [x] provenance line: `> **Fleet census:** threads: N armed / cap M at handoff` inside the provenance block (stripped with it on the next hop)
+- [x] `~/.config/zed/AGENTS.md` stand-down rule (amo + m3)
+- [x] gate journal `~/.agent-mail/continuation_census.log` (tab-separated: time, gate, verdict, census, thread, note; rotates at 4 MiB)
+- [x] tests: cap fires at 3; idle unarmed not counted; zero = unlimited; snapshot roundtrip + staleness; journal lines; sweep order / no re-disable / one-at-a-time re-enable; provenance line placement + strip; config default/override
+- [-] wake DELIVERY admission (gate before a woken turn starts, not at its end): needs the mail-bridge resume path; v1 gates the turn's continuation at its end and the AGENTS.md rule stands the agent down — follow-up if the journal shows woken turns still over-drawing
+
+## Decisions (Claude verdict, 2026-12-11, amo zed lane)
+
+- **Armed ≠ auto-prompt-enabled.** The panel default is ON for every thread, so "auto prompt enabled" alone would count all 76 idle threads and wall everything. Armed = generating, or the chain holds a pending continuation (Processing / Scheduled / WaitingForBackground with auto prompt on), or a queued fork, an armed future wake, or an awaited job.
+- **Blocked successor is not submitted.** Created with the full handoff (Summary intact) + banner, but `auto_submit: false`: submitting would burn the very turn the gate exists to prevent. Sending it (or re-enabling) is the re-admission.
+- **Sweep lives in Zed, not the boss.** Only Zed holds the toggle; the boss reads the snapshot, shows the row and gates its re-fires. The two converge on the same census file.
+- **Race:** ±1 overshoot accepted (no lock); the sweep converges.
+- **Open questions answered for v1:** cap scope = per-box (the boss gate uses its own box's snapshot as the fleet proxy; fleet-wide summing via `RigProbe` is follow-up); subagent streams are NOT counted (only top-level conversation views, i122 governs per-parent fan-out); idle auto-archive = not in this issue (idle threads cost nothing in the census now).
 
 ## Open questions (owner)
 

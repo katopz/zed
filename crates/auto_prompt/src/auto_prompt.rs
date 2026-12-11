@@ -454,6 +454,81 @@ fn format_handoff_age(age: chrono::Duration) -> String {
     }
 }
 
+/// Issue 124: appends the box's continuation census (`threads: N armed /
+/// cap M`) as the last line of the handoff provenance block, so the successor
+/// can compare it with its own fresh view. Stays inside the block, so
+/// [`strip_handoff_provenance`] drops it with the stamp on the next hop.
+/// Prompts without a provenance block come back unchanged.
+pub fn with_census_line(prompt: &str, census_line: &str) -> String {
+    let Some(stamp_start) = prompt.find(HANDOFF_PROVENANCE_MARKER) else {
+        return prompt.to_string();
+    };
+    let block_end = prompt[stamp_start..]
+        .find("\n\n")
+        .map_or(prompt.len(), |offset| stamp_start + offset);
+    format!(
+        "{}\n> **Fleet census:** {census_line} at handoff — re-check live; a woken or handed-off thread over the cap stands down (AGENTS.md).{}",
+        &prompt[..block_end],
+        &prompt[block_end..]
+    )
+}
+
+/// Configured continuation cap (issue 124), `0` = unlimited.
+pub fn continuation_cap() -> u32 {
+    load_config_cached()
+        .map(|config| config.max_active_continuation_threads)
+        .unwrap_or(agent_mail::census::DEFAULT_MAX_ACTIVE_CONTINUATION_THREADS)
+}
+
+/// One gate decision into the durable census journal. Never fails the
+/// caller, and never writes from a test binary.
+pub fn journal_census_gate(
+    gate: &str,
+    verdict: &str,
+    armed: usize,
+    cap: u32,
+    thread: &str,
+    note: &str,
+) {
+    if running_in_test_binary() {
+        return;
+    }
+    let result = agent_mail::Mailroom::from_env().and_then(|mailroom| {
+        agent_mail::census::journal(mailroom.home(), gate, verdict, armed, cap, thread, note)
+    });
+    if let Err(error) = result {
+        log::warn!("[auto_prompt] census journal write failed: {error:#}");
+    }
+}
+
+/// Publishes this box's census for the boss. Never fails the caller, and
+/// never writes from a test binary.
+pub fn publish_census(census: &agent_mail::census::Census) {
+    if running_in_test_binary() {
+        return;
+    }
+    let result = agent_mail::Mailroom::from_env()
+        .and_then(|mailroom| agent_mail::census::write_snapshot(mailroom.home(), census));
+    if let Err(error) = result {
+        log::warn!("[auto_prompt] census snapshot write failed: {error:#}");
+    }
+}
+
+/// Issue 124: an automatic stop parked because the box was at its
+/// continuation cap. Recorded as a false stop so the boss re-fires the open
+/// work once the census drops.
+pub fn note_cap_parked_stop(session_id: &str, cwd: Option<&str>, had_summary: bool) {
+    if running_in_test_binary() {
+        return;
+    }
+    agent_mail::boss::note_stop(
+        session_id,
+        cwd,
+        agent_mail::boss::END_FLEET_CAP,
+        had_summary,
+    );
+}
+
 pub fn with_first_prompt_context(
     next_prompt: String,
     prompt_summary: Option<&str>,

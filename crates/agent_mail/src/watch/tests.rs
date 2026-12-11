@@ -948,6 +948,7 @@ fn boss_status_reports_the_lane_switch_and_its_queue() {
             stale_mail_inboxes: 2,
             stale_mail_messages: 9,
             thread_ends: 1,
+            continuation_census: None,
         }),
         ..WatchState::default()
     };

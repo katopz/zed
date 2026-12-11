@@ -14,6 +14,7 @@ use workspace::PathList;
 
 use crate::thread_metadata_store::ThreadMetadataStore;
 
+pub(crate) mod continuation_cap;
 pub(crate) mod elicitation_auto_answer;
 
 // ── Plan 023 registries ───────────────────────────────────────────────────
@@ -889,6 +890,15 @@ pub(crate) fn dispatch_action_with_attempts(
         }
     }
 
+    // Issue 124: the continuation cap. Past the stream cap (which only
+    // delays), this gate decides whether the successor may run at all.
+    let admission = continuation_cap::fork_admission(
+        conversation_view,
+        &action.from_session_id,
+        action.focus_new_thread,
+        cx,
+    );
+
     let decision_prompt = auto_prompt::extract_decision_prompt(&action.next_prompt);
 
     // Plan 023 B3 (req 2.1): carry the user's input-box draft into the new
@@ -1000,15 +1010,22 @@ pub(crate) fn dispatch_action_with_attempts(
                     full_prompt.push_str("\n\n---\n\n");
                     full_prompt.push_str(&mail);
                 }
+                full_prompt = auto_prompt::with_census_line(&full_prompt, &admission.census_line);
+                if let Some(banner) = &admission.banner {
+                    full_prompt = format!("{banner}\n\n{full_prompt}");
+                }
                 log::info!(
-                    "[auto_prompt] dispatch_action: new thread via ContentBlock ({} chars, draft={})",
+                    "[auto_prompt] dispatch_action: new thread via ContentBlock ({} chars, draft={}, cap_blocked={})",
                     full_prompt.len(),
-                    draft.is_some()
+                    draft.is_some(),
+                    admission.blocked
                 );
+                // At the cap the successor still exists (the handoff and its
+                // Summary survive) but neither runs a turn nor chains.
                 crate::AgentInitialContent::ContentBlock {
                     blocks: vec![acp::ContentBlock::Text(acp::TextContent::new(full_prompt))],
-                    auto_submit: true,
-                    auto_prompt_enabled: Some(true),
+                    auto_submit: !admission.blocked,
+                    auto_prompt_enabled: Some(!admission.blocked),
                     profile_id: action.profile_id.clone(),
                 }
             };
@@ -1642,6 +1659,27 @@ fn run_auto_prompt(
             gate.session_id
         );
         armed_wake_due = Some(due.to_string());
+    }
+
+    // Issue 124: at the continuation cap an automatic stop parks instead of
+    // deciding (saving the decide call too); the boss re-fires its open work
+    // once the census drops. Overflowing threads pass to their Summary/fork.
+    if !is_manual {
+        let config = auto_prompt::load_config_cached().unwrap_or_default();
+        let overflow_gate_tokens = if is_claude_agent_thread(thread.read(cx)) {
+            config.effective_claude_context_overflow_tokens()
+        } else {
+            config.max_context_tokens
+        };
+        if continuation_cap::park_stop_over_cap(
+            conversation_view,
+            thread,
+            stop_reason,
+            overflow_gate_tokens,
+            cx,
+        ) {
+            return None;
+        }
     }
 
     if matches!(stop_reason, acp::StopReason::MaxTokens) {
