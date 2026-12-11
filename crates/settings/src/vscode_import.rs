@@ -864,6 +864,7 @@ impl VsCodeSettings {
             hide_gitignore: self.read_bool("explorer.excludeGitIgnore"),
             hide_hidden: None,
             hide_root: None,
+            collapse_roots: None,
             indent_guides: None,
             indent_size: None,
             scrollbar: self.read_bool("workbench.list.horizontalScrolling").map(

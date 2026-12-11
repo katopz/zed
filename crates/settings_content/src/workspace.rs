@@ -888,6 +888,11 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub hide_root: Option<bool>,
+    /// Whether folder roots start collapsed when more than one folder is open
+    /// in the window. A single open folder always starts expanded.
+    ///
+    /// Default: true
+    pub collapse_roots: Option<bool>,
     /// Whether to hide the hidden entries in the project panel.
     ///
     /// Default: false

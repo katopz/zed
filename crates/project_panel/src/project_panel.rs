@@ -4675,6 +4675,7 @@ impl ProjectPanel {
             .map(|worktree| worktree.read(cx).snapshot())
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
+        let expand_new_roots = !settings.collapse_roots || visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
@@ -4873,9 +4874,14 @@ impl ProjectPanel {
                                     hash_map::Entry::Occupied(e) => e.into_mut(),
                                     hash_map::Entry::Vacant(e) => {
                                         // The first time a worktree's root entry becomes available,
-                                        // mark that root entry as expanded.
+                                        // mark that root entry as expanded — unless several folders
+                                        // are open and `collapse_roots` keeps them collapsed.
                                         if let Some(entry) = worktree_snapshot.root_entry() {
-                                            e.insert(vec![entry.id]).as_slice()
+                                            let expanded = match expand_new_roots {
+                                                true => vec![entry.id],
+                                                false => Vec::new(),
+                                            };
+                                            e.insert(expanded).as_slice()
                                         } else {
                                             &[]
                                         }
