@@ -1,5 +1,7 @@
 # 125 — Project panel: folders should start collapsed
-**Status:** open — filed 2026-12-11, unclaimed
+**Status:** in progress — cause: `update_visible_entries` expands every worktree root on first sight; the owner's multi-root workspace (katgpt-rs, riir-ai, riir-chain, … in one window) opens with every repo expanded. Decision: new `project_panel.collapse_roots` (default true) — roots start collapsed when >1 folder is open; a single root stays expanded (else the panel shows one bare row)
+**Claimed:** claude-zed@amo, 1765431000, expires 2026-12-11T12:30:00Z
+Scope: issue 125 project panel collapsed roots
 
 ## Problem
 Opening a project shows folders expanded instead of collapsed. Owner expects every
