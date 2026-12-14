@@ -102,6 +102,14 @@ USAGE:
                                    jobs, max_queued share), ranks in the queue by how long its
                                    tenant has waited, shows on `rig status`, and may join a
                                    `--key` run its own tenant owns — never another tenant's.
+  agent-mail rig reconcile [RIG] [--grace 15m]
+                                   sprint!474 phantom-booking sweep: every awaited
+                                   job (a booking an inbox here still waits on) older
+                                   than the grace window with NO queue/running record
+                                   on its target rig is named and its awaiting inbox
+                                   mailed a loud warning — a start mail can never
+                                   arrive for a booking the rig never registered.
+                                   Booking lanes run this on their first wake.
   agent-mail rig cancel <RIG> <ID> | rig keep <RIG> <ID> | rig log <RIG> <ID> [LINES]
                                    keep answers a POISON mail's decide window: the runner
                                    never auto-cancels the run (sprint!326 T5); cancel re-runs.
@@ -380,6 +388,7 @@ fn run(args: Vec<String>) -> Result<i32> {
                 room.kick_until_drained()?;
                 Ok(0)
             }
+            Some("reconcile") => rig_reconcile(&room, args.collect()),
             Some("verify-ledger") => {
                 let row: agent_mail::verify::VerifyLedgerRow = agent_mail::jobs::decode(
                     &args.next().context("verify-ledger needs a payload")?,
@@ -761,6 +770,127 @@ fn ensure_urgent_title(urgent: bool, title: &str) -> Result<()> {
     }
 }
 
+/// sprint!474 — the phantom-booking sweep. Every awaited job (a booking an
+/// inbox on this rig still waits on, recorded by `rig run --notify`) older
+/// than the grace window whose id has NO queue/running record on its target
+/// rig is a stall in the making: the start mail can never arrive and every
+/// lease/wake armed against the id watches nothing. The sweep names each one
+/// on stdout and mails the awaiting inbox a loud warning, so the booking
+/// lane's first wake sees the phantom instead of silence. One-shot per
+/// invocation — it never re-fires on its own, so it cannot spam.
+fn rig_reconcile(room: &Mailroom, args: Vec<String>) -> Result<i32> {
+    const DEFAULT_GRACE_SECS: u64 = 15 * 60;
+    let mut grace_secs = DEFAULT_GRACE_SECS;
+    let mut only: Option<String> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--grace" => {
+                grace_secs = agent_mail::jobs::parse_duration(
+                    &args.next().context("--grace needs a duration")?,
+                )?
+                .as_secs();
+            }
+            other => {
+                if only.is_some() {
+                    bail!(
+                        "unexpected argument {other:?}; usage: rig reconcile [RIG] [--grace 15m]"
+                    );
+                }
+                only = Some(other.to_string());
+            }
+        }
+    }
+    let now = chrono::Utc::now();
+    let rows = agent_mail::awaited_jobs::pending_with_inboxes(room.home(), now);
+    let grace = chrono::Duration::seconds(grace_secs.max(1) as i64);
+    // One probe per target rig, not per job: the queue/running ids of a
+    // single probe cover every registration a live job can have there (a
+    // settled job would no longer sit in the awaited registry).
+    let mut probe_targets: Vec<String> = rows
+        .iter()
+        .filter(|(_, job)| {
+            only.as_ref().is_none_or(|only| job.rig == *only) && now - job.submitted_at >= grace
+        })
+        .map(|(_, job)| job.rig.clone())
+        .collect();
+    probe_targets.sort();
+    probe_targets.dedup();
+    let mut registered_on: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for rig_name in &probe_targets {
+        let results = agent_mail::rig::status(room, std::slice::from_ref(rig_name))?;
+        match results.into_iter().next() {
+            Some((_, Ok(probe), _)) => {
+                let ids = probe
+                    .running
+                    .iter()
+                    .chain(&probe.queued)
+                    .map(|line| line.id.clone())
+                    .collect();
+                registered_on.insert(rig_name.clone(), ids);
+            }
+            Some((_, Err(error), _)) => {
+                eprintln!(
+                    "reconcile: rig {rig_name} unreachable ({error:#}) — its bookings are unchecked this pass"
+                );
+            }
+            None => {}
+        }
+    }
+    let mut checked = 0usize;
+    let mut phantoms = 0usize;
+    for (inbox, job) in rows {
+        if let Some(only) = &only
+            && job.rig != *only
+        {
+            continue;
+        }
+        if now - job.submitted_at < grace {
+            continue;
+        }
+        let Some(ids) = registered_on.get(&job.rig) else {
+            continue;
+        };
+        checked += 1;
+        // Full id equality first; ends-with on the short form keeps an older
+        // target build whose probe lines carry short ids from false-firing.
+        let short = job
+            .id
+            .get(job.id.len().saturating_sub(8)..)
+            .unwrap_or(&job.id);
+        let registered = ids.iter().any(|id| id == &job.id || id.ends_with(short));
+        if registered {
+            continue;
+        }
+        phantoms += 1;
+        let age = (now - job.submitted_at).num_minutes().max(0);
+        let body = format!(
+            "PHANTOM BOOKING? (sprint!474 reconcile) job {job_id} ({title}) booked on {rig} {age}m ago has no queue or running record there. Its start mail can never arrive and anything watching the id watches nothing. Re-check with `agent-mail rig status {rig}`; re-book if the rig never took it. This booking was awaited by inbox {inbox}.",
+            job_id = job.id,
+            title = job.title,
+            rig = job.rig,
+            inbox = inbox,
+        );
+        match room
+            .compose(&Address::parse(&inbox)?, "reconcile", body, None)
+            .and_then(|envelope| room.send(&envelope))
+        {
+            Ok(_) => println!(
+                "PHANTOM? job {} ({} on {}, booked {}m ago) has no record on its rig — warning mailed to {}",
+                short, job.title, job.rig, age, inbox
+            ),
+            Err(error) => eprintln!(
+                "reconcile: warning mail for job {} to {inbox} failed: {error:#}",
+                short
+            ),
+        }
+    }
+    println!(
+        "reconcile: {checked} awaited booking(s) past the grace window checked, {phantoms} phantom(s) named"
+    );
+    Ok(0)
+}
+
 fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     use agent_mail::jobs::{JobSpec, KeyClaim, KeyOutcome, Lane, Needs};
     let mut args = args.into_iter();
@@ -1088,7 +1218,16 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             );
             let mut result = Err(anyhow::anyhow!("rig {rig_name} has no ssh route"));
             for route in &rig.ssh {
-                result = room.ssh_lines(route, &command, "queued ").map(|_| ());
+                // sprint!474: success is the rig confirming THIS spec id (the
+                // remote `rig enqueue` answers `queued <id>` for the record it
+                // just wrote), not any line starting with `queued ` and not
+                // the ssh exit status. Booking on a weaker signal returned an
+                // id for a job the rig never registered — the phantom class:
+                // no start/end mail can ever arrive and every lease watching
+                // the id stalls silently.
+                result = room
+                    .ssh_lines(route, &command, &format!("queued {}", spec.id))
+                    .map(|_| ());
                 if result.is_ok() {
                     break;
                 }
@@ -1129,7 +1268,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         }
     }
     println!(
-        "queued job {} on {rig_name} ({:?} lane). Mail to {} when it starts and ends; \
+        "queued job {} on {rig_name} ({:?} lane, registration verified on the rig). Mail to {} when it starts and ends; \
          `agent-mail rig status {rig_name}` shows it.",
         spec.id,
         spec.lane,

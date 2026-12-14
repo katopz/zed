@@ -132,6 +132,36 @@ pub fn pending(home: &Path, inboxes: &[String], now: DateTime<Utc>) -> Vec<Await
     pending
 }
 
+/// Every pending awaited job on this rig with the inbox that holds it, soonest
+/// deadline first (sprint!474 reconcile). The same job awaited by two inboxes
+/// reports once, under the inbox that will receive its end mail first;
+/// deadline-past records are dropped like [`pending`] does.
+pub fn pending_with_inboxes(home: &Path, now: DateTime<Utc>) -> Vec<(String, AwaitedJob)> {
+    let mut rows: Vec<(String, AwaitedJob)> = Vec::new();
+    let Ok(entries) = fs::read_dir(home.join(DIR)) else {
+        return rows;
+    };
+    let mut inboxes: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| crate::validate_name(name).is_ok())
+        .collect();
+    inboxes.sort();
+    for inbox in inboxes {
+        for job in read(home, &inbox) {
+            if job.deadline <= now {
+                fs::remove_file(inbox_dir(home, &inbox).join(format!("{}.json", job.id))).ok();
+                continue;
+            }
+            if !rows.iter().any(|(_, known)| known.id == job.id) {
+                rows.push((inbox.clone(), job));
+            }
+        }
+    }
+    rows.sort_by_key(|(_, job)| job.deadline);
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +230,40 @@ mod tests {
         assert!(
             pending(home.path(), &inboxes, now).is_empty(),
             "an expired record is removed, not just hidden"
+        );
+    }
+
+    #[test]
+    fn pending_with_inboxes_lists_once_names_the_holder_and_drops_expired() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let now = Utc::now();
+        let shared = job("01a25f51-0000-7000-8000-000000000003", now);
+        let lone = job("01a25f51-0000-7000-8000-000000000004", now);
+        record(home.path(), "alpha", &shared).expect("record");
+        // The same job awaited by a second inbox reports once.
+        record(home.path(), "beta", &shared).expect("record");
+        record(home.path(), "beta", &lone).expect("record");
+        let mut expired_job = job("01a25f51-0000-7000-8000-000000000006", now);
+        expired_job.deadline = now - Duration::seconds(1);
+        record(home.path(), "alpha", &expired_job).expect("record");
+
+        let rows = pending_with_inboxes(home.path(), now);
+        assert_eq!(rows.len(), 2, "deduped and expired dropped: {rows:?}");
+        let shared_row = rows
+            .iter()
+            .find(|(_, job)| job.id == shared.id)
+            .expect("the shared job is listed");
+        assert_eq!(
+            shared_row.0, "alpha",
+            "named by the first sorted inbox that holds it"
+        );
+        assert!(
+            !home
+                .path()
+                .join("awaited-jobs/alpha")
+                .join(format!("{}.json", expired_job.id))
+                .exists(),
+            "an expired record is removed on read"
         );
     }
 

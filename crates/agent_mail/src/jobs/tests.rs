@@ -813,6 +813,28 @@ fn queue_runs_a_job_end_to_end_with_its_log() {
 }
 
 #[allow(clippy::disallowed_methods)]
+#[test]
+fn a_missing_log_names_the_phantom_when_no_record_exists_and_purged_when_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let phantom = "01job0000-0000-7000-8000-000000000101";
+    // No record anywhere: the registry knows nothing — the answer must name
+    // the phantom class (sprint!474), never suggest a purged log.
+    let error = room.job_log(phantom, 5).unwrap_err().to_string();
+    assert!(error.contains("PHANTOM"), "{error}");
+    assert!(!error.contains("purged"), "{error}");
+    // A done record with a purged log IS the purged case — the hint stays.
+    let done = "01job0000-0000-7000-8000-000000000102";
+    let done_dir = dir.path().join("jobs/done");
+    fs::create_dir_all(&done_dir).unwrap();
+    fs::write(done_dir.join(format!("{done}.json")), b"{}" as &[u8]).unwrap();
+    let error = room.job_log(done, 5).unwrap_err().to_string();
+    assert!(!error.contains("PHANTOM"), "{error}");
+    assert!(error.contains("purged"), "{error}");
+}
+
+#[allow(clippy::disallowed_methods)]
 pub(super) fn git(repo: &std::path::Path, args: &[&str]) -> String {
     let output = crate::command("git")
         .arg("-C")

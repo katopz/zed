@@ -2760,7 +2760,12 @@ impl Mailroom {
         );
         let mut result = Err(anyhow::anyhow!("rig {rig_name} has no ssh route"));
         for route in &rig.ssh {
-            result = self.ssh_lines(route, &command, "queued ").map(|_| ());
+            // sprint!474: the re-home enqueue confirms the exact spec id, the
+            // same verify-first discipline `rig run` uses — a weaker marker
+            // can answer for a job the target never registered.
+            result = self
+                .ssh_lines(route, &command, &format!("queued {}", spec.id))
+                .map(|_| ());
             if result.is_ok() {
                 break;
             }
@@ -2935,7 +2940,16 @@ impl Mailroom {
                 actor.display()
             ));
         }
-        anyhow::ensure!(running.exists(), "no queued or running job {id} here");
+        anyhow::ensure!(
+            running.exists(),
+            if self.job_has_record(id) {
+                format!("no queued or running job {id} here")
+            } else {
+                format!(
+                    "no queued or running job {id} here — and no done record either: PHANTOM booking (sprint!474), nothing ever registered on this rig; verify with `agent-mail rig status` before re-booking"
+                )
+            }
+        );
         self.stamp_cancel_actor(&running_dir, id, &actor);
         fs::write(cancel_marker(&running_dir, id), now())?;
         Ok(format!(
@@ -2962,15 +2976,42 @@ impl Mailroom {
         ))
     }
 
+    /// Whether ANY registration record for the exact id exists in this
+    /// rig's job dirs (queue, running — including its claim and cancel
+    /// markers — or done). sprint!474: the distinction between "a job whose
+    /// log was purged" and "a booking that never registered here" — the
+    /// phantom class — must be answerable from the registry alone.
+    fn job_has_record(&self, id: &str) -> bool {
+        [
+            ("queue", format!("{id}.json")),
+            ("running", format!("{id}.json")),
+            ("running", format!("{id}.starting")),
+            ("running", format!("{id}.cancel")),
+            ("done", format!("{id}.json")),
+        ]
+        .iter()
+        .any(|(sub, file)| self.jobs_dir(sub).join(file).exists())
+    }
+
     pub fn job_log(&self, id: &str, lines: usize) -> Result<String> {
         validate_name(id)?;
         let id = resolve_job_id(&self.jobs_dir(""), id)?;
         let log_path = self.jobs_dir("logs").join(format!("{id}.log"));
         let text = fs::read_to_string(&log_path).with_context(|| {
-            format!(
-                "job {id} is known but has no log at {} (purged? pass the full uuid from the end mail)",
-                log_path.display()
-            )
+            if self.job_has_record(&id) {
+                format!(
+                    "job {id} is known but has no log at {} (purged? pass the full uuid from the end mail)",
+                    log_path.display()
+                )
+            } else {
+                // sprint!474: a full id skips the short-id resolution, so a
+                // booking that never registered used to reach this arm and
+                // take the "purged?" hint — wrong advice for a phantom. The
+                // registry says what it is: there is no record at all.
+                format!(
+                    "PHANTOM: job {id} has no record on this rig — nothing in queue, running, or done, and no log. It never registered (the sprint!474 phantom-booking class): check `agent-mail rig status <rig>` and re-book if the rig never took it."
+                )
+            }
         })?;
         let all: Vec<&str> = text.lines().collect();
         Ok(all[all.len().saturating_sub(lines)..].join("\n"))
