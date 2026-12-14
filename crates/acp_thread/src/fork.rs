@@ -143,6 +143,14 @@ impl AcpThread {
                 continue;
             }
             let generating_for = subagent.activity_duration();
+            // i129: the wedged flag reads the real stream-alive signal — time
+            // since the subagent last received data. A thread that has never
+            // been stamped (restored history, or nothing arrived yet) falls
+            // back to the total generating duration, the pre-129 heuristic.
+            let wedged = match subagent.activity_idle_for() {
+                Some(idle_for) => idle_for >= WEDGED_SUBAGENT_WINDOW,
+                None => generating_for.is_some_and(|duration| duration >= WEDGED_SUBAGENT_WINDOW),
+            };
             work.push(BackgroundWork {
                 kind: BackgroundWorkKind::Subagent,
                 label: subagent
@@ -150,7 +158,7 @@ impl AcpThread {
                     .map(|title| title.to_string())
                     .unwrap_or_else(|| short_session_id(subagent.session_id())),
                 generating_for,
-                wedged: generating_for.is_some_and(|duration| duration >= WEDGED_SUBAGENT_WINDOW),
+                wedged,
             });
         }
         for entry in &self.entries {

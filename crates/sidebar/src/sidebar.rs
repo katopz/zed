@@ -9094,9 +9094,10 @@ fn idle_thread_row_status(
 }
 
 /// The same mapping for a session no panel view owns, from what its poller
-/// published (nothing observes a view-less `AcpThread` directly). The
-/// snapshot carries only the work count, not its names, so the reason names
-/// the count (issue 129).
+/// published (nothing observes a view-less `AcpThread` directly). The poller
+/// publishes the work summary (`background_work_summary`), so the reason names
+/// the work; the count is the fallback for snapshots from an older poller
+/// (issue 129).
 fn snapshot_thread_status(
     snapshot: &agent::MailSessionSnapshot,
     wake_armed: bool,
@@ -9112,13 +9113,15 @@ fn snapshot_thread_status(
             running_detail: None,
         }
     } else {
-        let count = snapshot.background_work;
-        let running_detail = (count > 0).then(|| {
-            if count == 1 {
-                "1 background task still running".into()
-            } else {
-                format!("{count} background tasks still running").into()
-            }
+        let running_detail = snapshot.background_work_summary.clone().or_else(|| {
+            let count = snapshot.background_work;
+            (count > 0).then(|| {
+                if count == 1 {
+                    "1 background task still running".into()
+                } else {
+                    format!("{count} background tasks still running").into()
+                }
+            })
         });
         idle_thread_row_status(
             wake_armed,

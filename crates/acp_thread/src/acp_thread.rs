@@ -3626,6 +3626,13 @@ pub struct AcpThread {
     /// A cursor over retained source, rather than a second text store, lets the UI
     /// reveal text gradually without changing the authoritative message.
     streaming_text_buffer: Option<StreamingTextBuffer>,
+    /// i129: the last time this thread received data from the agent — a new
+    /// entry, a streamed message chunk, or a tool-call patch. This is the
+    /// stream-alive signal the wedged-subagent flag needs: a subagent that is
+    /// `Generating` but has been silent for minutes is wedged, while one whose
+    /// chunks keep arriving is working. `None` until the first inbound update
+    /// (a thread restored from history has no stamp yet).
+    last_activity_at: Option<Instant>,
     idle_sleep_prevention: IdleSleepPrevention,
 }
 
@@ -3995,6 +4002,7 @@ impl AcpThread {
             draft_prompt_revision: 0,
             ui_scroll_position: None,
             streaming_text_buffer: None,
+            last_activity_at: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
         }
     }
@@ -4285,6 +4293,15 @@ impl AcpThread {
 
     pub fn activity_duration(&self) -> Option<Duration> {
         self.activity.duration()
+    }
+
+    /// i129: how long since this thread last received data from the agent —
+    /// `None` when nothing has arrived yet (no stamp), so callers can fall
+    /// back to duration-based heuristics. A `Generating` thread that has been
+    /// silent for minutes is the wedged-stream class; one whose chunks keep
+    /// arriving is genuinely working.
+    pub fn activity_idle_for(&self) -> Option<Duration> {
+        self.last_activity_at.map(|last| last.elapsed())
     }
 
     pub fn had_error(&self) -> bool {
@@ -5494,6 +5511,9 @@ impl AcpThread {
         previous_entry_count: usize,
         cx: &mut Context<Self>,
     ) {
+        // i129: every message append/replace — streamed chunks included — is
+        // inbound data, so the wedged-subagent clock resets here.
+        self.last_activity_at = Some(Instant::now());
         if self.submissions.receipt_transport().is_some()
             && let Some(AgentThreadEntry::UserMessage(message)) =
                 self.entries.get(location.entry_index())
@@ -5880,6 +5900,7 @@ impl AcpThread {
 
     fn push_entry(&mut self, entry: AgentThreadEntry, cx: &mut Context<Self>) {
         self.flush_streaming_text(cx);
+        self.last_activity_at = Some(Instant::now());
         self.entries.push(entry);
         cx.emit(AcpThreadEvent::NewEntry);
     }
@@ -6147,6 +6168,9 @@ impl AcpThread {
         update: impl Into<ToolCallUpdate>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // i129: tool-call patches are inbound data — a running terminal's
+        // streamed output lands here too.
+        self.last_activity_at = Some(Instant::now());
         match update.into() {
             ToolCallUpdate::V1(update) => {
                 let id = acp_v2::ToolCallId::new(update.tool_call_id.0);
@@ -6227,6 +6251,7 @@ impl AcpThread {
         content: ToolCallContent,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.last_activity_at = Some(Instant::now());
         let Some(index) = self.tool_call_index_for_update(&id, cx)? else {
             return Ok(());
         };
@@ -8595,6 +8620,63 @@ mod tests {
         });
         previous_markdown.read_with(cx, |markdown, _| {
             assert_eq!(markdown.source(), "before buffered late");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_last_activity_stamps_on_inbound_data(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, PathList::new(&[Path::new(path!("/test"))]), cx)
+            })
+            .await
+            .expect("session should be created");
+
+        // Nothing has arrived yet: no stamp, no idle reading.
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.last_activity_at.is_none());
+            assert!(thread.activity_idle_for().is_none());
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread.push_user_content_block(None, "prompt".into(), cx);
+        });
+        let entry_stamp = thread.read_with(cx, |thread, _| thread.last_activity_at);
+        assert!(entry_stamp.is_some(), "an entry stamps the clock");
+        assert!(
+            thread
+                .read_with(cx, |thread, _| thread.activity_idle_for())
+                .is_some()
+        );
+
+        // A streamed message chunk re-stamps — the stream-alive signal the
+        // wedged-subagent flag reads (issue 129). Bracket the transition with
+        // wall-clock Instants: the stamp must move from before the chunk to
+        // after it (Instant::elapsed is not simulated in tests, so ordering
+        // is the deterministic check, not elapsed durations).
+        let before_chunk = Instant::now();
+        thread.update(cx, |thread, cx| {
+            thread
+                .append_message_chunk(
+                    MessageKind::Assistant,
+                    acp_v2::ContentChunk::new("chunk".into(), "chunked"),
+                    cx,
+                )
+                .expect("chunk");
+        });
+        thread.read_with(cx, |thread, _| {
+            let stamp = thread.last_activity_at.expect("chunk re-stamps the clock");
+            assert!(
+                stamp >= before_chunk,
+                "the chunk's stamp is a fresh Instant"
+            );
+            assert!(
+                entry_stamp.is_none_or(|stamp| stamp <= before_chunk),
+                "the entry's stamp predates the chunk"
+            );
         });
     }
 

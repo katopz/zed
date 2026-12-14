@@ -6952,6 +6952,7 @@ fn idle_snapshot() -> agent::MailSessionSnapshot {
         turn_failed: false,
         waiting_for_mail: false,
         background_work: 0,
+        background_work_summary: None,
     }
 }
 
@@ -6975,6 +6976,19 @@ fn background_work_keeps_an_idle_thread_running() {
     let status = snapshot_thread_status(&busy, false);
     assert_eq!(status.status, AgentThreadStatus::Running);
     assert!(status.running_detail.is_some());
+    // When the poller publishes the work summary, the row names the work
+    // instead of the count (i129 census-side).
+    let named = agent::MailSessionSnapshot {
+        background_work: 1,
+        background_work_summary: Some("subagent 'Plan 391 T7' generating 19m (wedged?)".into()),
+        ..idle_snapshot()
+    };
+    let status = snapshot_thread_status(&named, true);
+    assert_eq!(status.status, AgentThreadStatus::Waiting);
+    assert_eq!(
+        status.running_detail.as_deref(),
+        Some("subagent 'Plan 391 T7' generating 19m (wedged?)")
+    );
     assert_eq!(
         snapshot_thread_status(&idle_snapshot(), true).status,
         AgentThreadStatus::Waiting

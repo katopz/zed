@@ -101,6 +101,10 @@ pub struct MailSessionSnapshot {
     pub waiting_for_mail: bool,
     /// [`acp_thread::AcpThread::background_work_count`] at publish time.
     pub background_work: usize,
+    /// i129: [`acp_thread::AcpThread::background_work_summary`] at publish
+    /// time — the work named, so a view-less row can say what runs instead of
+    /// a bare count. `None` when there is no background work.
+    pub background_work_summary: Option<SharedString>,
 }
 
 /// One agent's view of agent-mail: the inboxes its live sessions claim, and
@@ -1704,6 +1708,9 @@ impl NativeAgent {
                     turn_failed: acp_thread.turn_failed(),
                     waiting_for_mail: acp_thread.is_waiting_for_mail(),
                     background_work: acp_thread.background_work_count(cx),
+                    background_work_summary: acp_thread
+                        .background_work_summary(cx)
+                        .map(SharedString::from),
                 },
             );
         }
