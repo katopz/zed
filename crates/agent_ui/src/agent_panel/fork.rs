@@ -43,7 +43,15 @@ pub(super) fn init(cx: &mut App) {
                     // LLM call even though the summary is already the last
                     // assistant message. `set_continued_from` below
                     // preserves the sidebar link.
-                    let initial_content = {
+                    //
+                    // i130: the summary block is built inside `panel.update`
+                    // so the parent's live profile can be resolved from the
+                    // panel when the action carries none — auto_prompt has no
+                    // native-Thread reach, so every action it mints carries
+                    // `profile_id: None`, and a successor spawned on that
+                    // None got the default profile (downgraded to the
+                    // tool-less minimal profile in restricted workspaces).
+                    panel.update(cx, |panel, cx| {
                         let decision = action
                             .decision_prompt
                             .clone()
@@ -66,17 +74,26 @@ pub(super) fn init(cx: &mut App) {
                             "[auto_prompt] AutoPromptNewThread action: new thread via ContentBlock ({} chars)",
                             full_prompt.len()
                         );
-                        AgentInitialContent::ContentBlock {
+                        let profile_id = match action.profile_id.clone() {
+                            Some(profile_id) => Some(profile_id),
+                            None => panel
+                                .continuation_profile_for_session(&from_session_id, cx)
+                                .map(|profile| profile.as_str().to_string()),
+                        };
+                        if profile_id.is_none() {
+                            log::warn!(
+                                "[auto_prompt] AutoPromptNewThread: no profile resolved for source session {} — the successor falls back to the default profile, which is TOOL-LESS in restricted workspaces (i130)",
+                                from_session_id
+                            );
+                        }
+                        let initial_content = AgentInitialContent::ContentBlock {
                             blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                                 full_prompt,
                             ))],
                             auto_submit: true,
                             auto_prompt_enabled: Some(true),
-                            profile_id: action.profile_id.clone(),
-                        }
-                    };
-
-                    panel.update(cx, |panel, cx| {
+                            profile_id,
+                        };
                         // Plan 023 B4: track continued-from from the action
                         // directly (no longer derived from ThreadSummary).
                         let continued_from = Some(from_session_id.clone());
@@ -250,6 +267,10 @@ pub(super) struct ForkAgentPanelState {
     /// catches in-place growth and re-sends the entry (the worker upserts by
     /// `seq`, making re-sends idempotent).
     pub(super) thread_broadcast_tails: HashMap<acp_v2::SessionId, (usize, u64)>,
+    /// i129: sessions already warned about for missing thread metadata. The
+    /// hosting sweep runs on a subscription that can fire repeatedly for the
+    /// same session, and the warning is per-session noise after the first.
+    pub(super) warned_missing_metadata: HashMap<acp_v2::SessionId, ()>,
 }
 
 impl Default for ForkAgentPanelState {
@@ -260,6 +281,7 @@ impl Default for ForkAgentPanelState {
             _notification_drain_task: None,
             _mail_sessions_subscription: None,
             thread_broadcast_tails: HashMap::default(),
+            warned_missing_metadata: HashMap::default(),
         }
     }
 }
@@ -675,11 +697,21 @@ impl AgentPanel {
                     )
                 })
             else {
-                log::warn!(
-                    "[agent_panel] mail-driven session {session_id} has no thread metadata — its stop cannot reach auto_prompt"
-                );
+                // i129: the sweep re-fires for the same session until its
+                // metadata lands; warn once per session, not every sweep.
+                if self
+                    .fork
+                    .warned_missing_metadata
+                    .insert(session_id.clone(), ())
+                    .is_none()
+                {
+                    log::warn!(
+                        "[agent_panel] mail-driven session {session_id} has no thread metadata — its stop cannot reach auto_prompt"
+                    );
+                }
                 continue;
             };
+            self.fork.warned_missing_metadata.remove(&session_id);
             log::info!(
                 "[agent_panel] hosting view-less mail-driven session {session_id} so its stop reaches auto_prompt (i118)"
             );
@@ -805,7 +837,11 @@ impl AgentPanel {
 
     /// Records an auto-prompt choice against the session so it survives the
     /// view being recreated (issue 106) — used by the continuation-cap sweep.
-    pub(crate) fn record_auto_prompt_choice(&mut self, session_id: acp_v2::SessionId, enabled: bool) {
+    pub(crate) fn record_auto_prompt_choice(
+        &mut self,
+        session_id: acp_v2::SessionId,
+        enabled: bool,
+    ) {
         self.fork.per_thread_auto_prompt.insert(session_id, enabled);
     }
 

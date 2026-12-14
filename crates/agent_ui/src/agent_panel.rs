@@ -58,7 +58,7 @@ use crate::{
     },
     ui::{AgentNotification, AgentNotificationEvent, EndTrialUpsell},
 };
-use agent_settings::AgentSettings;
+use agent_settings::{AgentProfileId, AgentSettings};
 use ai_onboarding::AgentPanelOnboarding;
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
@@ -3561,6 +3561,29 @@ impl AgentPanel {
             title: Some(thread.title),
             follow_up: None,
             auto_submit: false,
+        })
+    }
+
+    /// i130: the profile a continuation successor should inherit from the
+    /// source session, resolved from its live view in this panel. auto_prompt
+    /// mints actions without profile reach (its thread handle is an
+    /// `AcpThread`, which carries no profile), so this is the only place the
+    /// parent's actual tool profile can be recovered at spawn time. Returns
+    /// `None` for sessions with no live view here (the source thread was
+    /// closed) and for non-native sessions, where profiles do not apply.
+    pub(super) fn continuation_profile_for_session(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<AgentProfileId> {
+        self.conversation_views().into_iter().find_map(|view| {
+            let view = view.read(cx);
+            let thread = view.root_thread(cx)?;
+            if thread.read(cx).session_id() != session_id {
+                return None;
+            }
+            view.as_native_thread(cx)
+                .map(|native_thread| native_thread.read(cx).profile().clone())
         })
     }
 

@@ -1151,6 +1151,13 @@ impl ThreadView {
                                     native_thread.update(cx, |t, cx| {
                                         t.set_profile(AgentProfileId(id.clone().into()), cx);
                                     });
+                                } else {
+                                    // i130: a profile that cannot attach is a
+                                    // decide-only successor in the making —
+                                    // fail loud instead of the silent skip.
+                                    log::warn!(
+                                        "[thread_view] profile {id:?} could not attach to session {session_id}: no native thread for it yet — the thread keeps the default profile, which is TOOL-LESS in restricted workspaces (i130)"
+                                    );
                                 }
                             }
                         }
