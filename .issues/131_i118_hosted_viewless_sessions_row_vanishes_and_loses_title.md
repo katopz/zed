@@ -41,4 +41,4 @@ git checkout 2dd6751e26 && cargo test -p sidebar --lib test_view_less   # green
 git checkout 2420a8b1ef && cargo test -p sidebar --lib test_view_less   # red — the break
 ```
 
-**Claimed:** —
+**Claimed:** zed-9df24eb6@amo, 1797213800, expires 2026-12-16 — the filing lane bisected it to 2420a8b1ef and owns the i129 sidebar-status family this defect sits in; fixing now.
