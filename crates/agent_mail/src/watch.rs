@@ -2038,6 +2038,15 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     if !opens && tokens.iter().take(4).any(|token| finished.contains(token)) {
         return None;
     }
+    // Issue 128: a BLOCKED/GATED/DORMANT lead is a hard external wait — a
+    // 4090 window, an owner GO, a wired consumer — no lane can pull it by
+    // working the repo, so it is not boss work either (84 riir-train files
+    // alone re-fired housekeeping for it). OPEN still wins over these later
+    // in the line, same as the finished words above.
+    const HARD_WAIT: [&str; 3] = ["BLOCKED", "GATED", "DORMANT"];
+    if !opens && tokens.iter().take(4).any(|token| HARD_WAIT.contains(token)) {
+        return None;
+    }
     // LANDED is position-gated (issue 064): the fleet convention writes it as
     // the token right after `Status` ("Status: LANDED (...)"), so a prose
     // mention in an open file ("Status: OPEN — R1 landed: ...") can never
@@ -2050,6 +2059,8 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     // re-raise condition) — re-firing it burned a turn per boss tick for a
     // re-adjudication that wrote "DEFER stands" again. Position-gated like
     // LANDED, so "Status: OPEN — deferred design lane" stays actionable.
+    // (i730's "TRIGGER-GATED" tokenizes as TRIGGER + GATED — the compound
+    // form carries no lead token of its own, the HARD_WAIT leg above reads it.)
     const PARKED: [&str; 3] = ["PARKED", "INTEL", "DEFERRED"];
     if tokens.get(1).is_some_and(|token| PARKED.contains(token)) {
         return None;

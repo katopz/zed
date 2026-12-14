@@ -736,6 +736,11 @@ fn backlog_skips_done_and_claimed_items() {
         "Status: DEFERRED on plan 494",
         "**Status:** DONE — 9df",
         "**Status:** LANDED — the first full green",
+        // Issue 128: hard external waits — a 4090 window, an owner GO, a
+        // wired consumer. TRIGGER-GATED tokenizes as TRIGGER + GATED.
+        "Status: BLOCKED — needs a 4090 window",
+        "**Status:** TRIGGER-GATED — DORMANT until a consumer is wired",
+        "Status: Owner-gated DEFERRED",
     ] {
         assert_eq!(
             open_item(&format!("# P\n{parked}\n- [ ] later\n"), now),
@@ -747,6 +752,15 @@ fn backlog_skips_done_and_claimed_items() {
         open_item("# P\n**Status:** OPEN — T1 CLOSED\n- [ ] t2\n", now).as_deref(),
         Some("t2"),
         "an OPEN lead beats a later finished word"
+    );
+    assert_eq!(
+        open_item(
+            "# P\nStatus: OPEN — T3 waits on the dark 4090\n- [ ] t4\n",
+            now
+        )
+        .as_deref(),
+        Some("t4"),
+        "an OPEN lead beats a later blocked word (i128)"
     );
     assert_eq!(
         open_item(
