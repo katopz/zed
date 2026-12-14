@@ -11,8 +11,9 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use util::ResultExt;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::SandboxFallbackDecision;
@@ -23,6 +24,16 @@ use crate::sandboxing::{
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
 const COMMAND_OUTPUT_LIMIT: u64 = 16 * 1024;
+
+// When the model passes no `timeout_ms`, a command that has produced zero
+// output since spawn and is still running after this period is killed: in a
+// non-interactive terminal that pattern is almost always a block on an
+// interactive prompt (which reads /dev/tty directly, so neither the stdin
+// redirect nor the prompt-disabling env can stop it), and would otherwise hang
+// until a human notices and kills it.
+const NO_OUTPUT_WATCHDOG_PERIOD: Duration = Duration::from_secs(30);
+
+const NO_OUTPUT_WATCHDOG_VERDICT: &str = "Command killed: no output for 30s and still running — almost certainly blocked on an interactive prompt (password/input()). The agent terminal refuses interactive prompts; use non-interactive forms (ssh -o BatchMode=yes, GIT_TERMINAL_PROMPT=0) or pass an explicit timeout_ms to wait longer.";
 
 /// Executes a shell one-liner and returns the combined output.
 ///
@@ -48,6 +59,8 @@ const COMMAND_OUTPUT_LIMIT: u64 = 16 * 1024;
 /// - Prefer Git flags that avoid optional metadata writes when possible, such as `git --no-optional-locks status` instead of `git status`.
 /// - Always prepend `GIT_EDITOR=true ` to any git command that may invoke an editor, including `git rebase`, `git commit`, `git merge`, and `git tag`. Example: `GIT_EDITOR=true git rebase origin/main` (NOT `git rebase origin/main`).
 /// - For other commands that may open a pager or editor, set `PAGER=cat` and/or `EDITOR=true` similarly.
+///
+/// This terminal is non-interactive: git and ssh credential prompts are disabled, so they fail fast instead of prompting (git exits 128; ssh fails with `Permission denied`), and a command that produces no output for 30 seconds is killed as almost certainly blocked on an interactive prompt. Use non-interactive forms (e.g. `ssh -o BatchMode=yes`, `GIT_TERMINAL_PROMPT=0`), and pass an explicit `timeout_ms` when a legitimately silent command may run longer than 30 seconds.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalToolInput {
     /// The one-liner command to execute. Do not include shell substitutions or interpolations such as `$VAR`, `${VAR}`, `$(...)`, backticks, `$((...))`, `<(...)`, or `>(...)`; resolve those values first or ask the user for the literal value to use.
@@ -58,8 +71,9 @@ pub struct TerminalToolInput {
     #[serde(default)]
     pub cd: String,
     /// Optional maximum runtime (in milliseconds). If exceeded, the running terminal task is killed.
-    /// If not provided, the command runs until it exits or is cancelled by the user; commands that
-    /// block waiting for input will hang until cancelled.
+    /// If not provided, the command runs until it exits or is cancelled by the user; a command that
+    /// produces no output for 30 seconds is killed as a suspected interactive prompt (see the
+    /// tool description).
     pub timeout_ms: Option<u64>,
     /// Return only the first N lines of terminal output to the model after the command finishes. Do not pipe output to `head`; use this parameter instead so the user can still see live output. Avoid requesting too many lines, or the response may waste tokens or exceed the context window.
     #[serde(default)]
@@ -93,6 +107,8 @@ pub struct TerminalToolInput {
 /// - Prefer Git flags that avoid optional metadata writes when possible, such as `git --no-optional-locks status` instead of `git status`.
 /// - Always prepend `GIT_EDITOR=true ` to any git command that may invoke an editor, including `git rebase`, `git commit`, `git merge`, and `git tag`. Example: `GIT_EDITOR=true git rebase origin/main` (NOT `git rebase origin/main`).
 /// - For other commands that may open a pager or editor, set `PAGER=cat` and/or `EDITOR=true` similarly.
+///
+/// This terminal is non-interactive: git and ssh credential prompts are disabled, so they fail fast instead of prompting (git exits 128; ssh fails with `Permission denied`), and a command that produces no output for 30 seconds is killed as almost certainly blocked on an interactive prompt. Use non-interactive forms (e.g. `ssh -o BatchMode=yes`, `GIT_TERMINAL_PROMPT=0`), and pass an explicit `timeout_ms` when a legitimately silent command may run longer than 30 seconds.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SandboxedTerminalToolInput {
     /// The one-liner command to execute. Do not include shell substitutions or interpolations such as `$VAR`, `${VAR}`, `$(...)`, backticks, `$((...))`, `<(...)`, or `>(...)`; resolve those values first or ask the user for the literal value to use.
@@ -947,6 +963,10 @@ async fn run_terminal_tool(
         .await
         .map_err(|e| format!("{e:#}"))?;
 
+    // Reference point for the no-output watchdog: the moment the process is
+    // spawned (as close as this layer can observe it).
+    let spawned_at = Instant::now();
+
     // When sandboxing was active but the command ran without a sandbox (a
     // settings opt-out, a thread grant, or a sandbox-creation failure the user
     // chose to run through), tell the agent so it can account for the weaker
@@ -1003,6 +1023,7 @@ async fn run_terminal_tool(
     let timeout = input.timeout_ms.map(Duration::from_millis);
 
     let mut timed_out = false;
+    let mut killed_no_output = false;
     let mut user_stopped_via_signal = false;
     let wait_for_exit = terminal.wait_for_exit(cx).map_err(|e| e.to_string())?;
 
@@ -1046,8 +1067,36 @@ async fn run_terminal_tool(
             }
         }
         None => {
+            // No explicit timeout was requested, but a fully-silent command is
+            // still not allowed to run forever: an interactive prompt reads
+            // /dev/tty directly, so a process silent since spawn is treated as
+            // blocked on one after `NO_OUTPUT_WATCHDOG_PERIOD` and killed with
+            // a loud verdict naming the class.
+            let no_output_watchdog = cx.background_executor().timer(NO_OUTPUT_WATCHDOG_PERIOD);
+            let mut watchdog_spared_command = false;
             futures::select! {
                 _ = wait_for_exit.clone().fuse() => {},
+                _ = no_output_watchdog.fuse() => {
+                    let output = terminal.current_output(cx).map_err(|e| e.to_string())?;
+                    if no_output_watchdog_should_kill(
+                        spawned_at.elapsed(),
+                        output.output.len(),
+                        output.exit_status.is_some(),
+                    ) {
+                        killed_no_output = true;
+                        terminal.kill(cx).log_err();
+                        futures::select! {
+                            _ = wait_for_exit.clone().fuse() => {},
+                            _ = kill_grace.clone().fuse() => {
+                                log::warn!("terminal process did not exit within {KILL_GRACE_PERIOD:?} after kill (no-output watchdog path)");
+                            },
+                        }
+                    } else {
+                        // The command already produced output: a legitimately
+                        // quiet build is none of the watchdog's business.
+                        watchdog_spared_command = true;
+                    }
+                }
                 _ = event_stream.cancelled_by_user().fuse() => {
                     user_stopped_via_signal = true;
                     let _ = terminal.kill(cx);
@@ -1056,6 +1105,21 @@ async fn run_terminal_tool(
                         _ = kill_grace.clone().fuse() => {
                             log::warn!("terminal process did not exit within {KILL_GRACE_PERIOD:?} after kill (no-timeout user-cancel path)");
                         },
+                    }
+                }
+            }
+            if watchdog_spared_command {
+                futures::select! {
+                    _ = wait_for_exit.clone().fuse() => {},
+                    _ = event_stream.cancelled_by_user().fuse() => {
+                        user_stopped_via_signal = true;
+                        let _ = terminal.kill(cx);
+                        futures::select! {
+                            _ = wait_for_exit.clone().fuse() => {},
+                            _ = kill_grace.clone().fuse() => {
+                                log::warn!("terminal process did not exit within {KILL_GRACE_PERIOD:?} after kill (no-timeout user-cancel path)");
+                            },
+                        }
                     }
                 }
             }
@@ -1068,13 +1132,32 @@ async fn run_terminal_tool(
 
     let output = terminal.current_output(cx).map_err(|e| e.to_string())?;
 
-    let result = process_content(output, &input.command, timed_out, user_stopped, selection);
+    let result = if killed_no_output {
+        // The watchdog only fires for commands that produced zero output, so
+        // there is nothing to show from `process_content`; name the class
+        // outright instead.
+        NO_OUTPUT_WATCHDOG_VERDICT.to_string()
+    } else {
+        process_content(output, &input.command, timed_out, user_stopped, selection)
+    };
     let notes = sandbox_note.into_iter().collect::<Vec<_>>();
     Ok(if notes.is_empty() {
         result
     } else {
         format!("{}\n\n{result}", notes.join("\n\n"))
     })
+}
+
+/// Kill decision for the implicit no-output watchdog. Only *total* zero output
+/// counts: a command that has already produced output is legitimately quiet
+/// (e.g. a long build) and must never be killed, and a command that already
+/// exited is `wait_for_exit`'s business.
+fn no_output_watchdog_should_kill(
+    elapsed_since_spawn: Duration,
+    output_byte_count: usize,
+    process_exited: bool,
+) -> bool {
+    !process_exited && elapsed_since_spawn >= NO_OUTPUT_WATCHDOG_PERIOD && output_byte_count == 0
 }
 
 /// Resolve model-requested write paths into absolute paths.
@@ -1454,6 +1537,42 @@ fn resolve_cd_in_worktrees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_output_watchdog_spares_command_before_deadline() {
+        assert!(!no_output_watchdog_should_kill(
+            NO_OUTPUT_WATCHDOG_PERIOD - Duration::from_secs(1),
+            0,
+            false,
+        ));
+    }
+
+    #[test]
+    fn no_output_watchdog_kills_silent_running_command_at_deadline() {
+        assert!(no_output_watchdog_should_kill(
+            NO_OUTPUT_WATCHDOG_PERIOD,
+            0,
+            false,
+        ));
+    }
+
+    #[test]
+    fn no_output_watchdog_spares_command_that_produced_output() {
+        assert!(!no_output_watchdog_should_kill(
+            NO_OUTPUT_WATCHDOG_PERIOD + Duration::from_secs(30),
+            1,
+            false,
+        ));
+    }
+
+    #[test]
+    fn no_output_watchdog_spares_exited_command() {
+        assert!(!no_output_watchdog_should_kill(
+            NO_OUTPUT_WATCHDOG_PERIOD + Duration::from_secs(30),
+            0,
+            true,
+        ));
+    }
 
     #[test]
     fn test_resolve_cd_uses_project_path_style() {

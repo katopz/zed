@@ -997,11 +997,96 @@ pub async fn create_terminal_entity(
         .await
 }
 
-// Disable pagers so agent/terminal commands don't hang behind interactive UIs
+// Disable pagers so agent/terminal commands don't hang behind interactive UIs,
+// and disable credential prompts for the same class of reason (see
+// `disable_credential_prompts_through_env`).
 pub(crate) fn disable_pagers_through_env(env: &mut collections::HashMap<String, String>) {
     env.insert("PAGER".into(), "".into());
     // Override user core.pager (e.g. delta) which Git prefers over PAGER
     env.insert("GIT_PAGER".into(), "cat".into());
+    disable_credential_prompts_through_env(env);
+}
+
+// Make credential prompts fail fast instead of hanging: ssh's `password:`
+// prompt reads /dev/tty directly, so redirecting stdin to /dev/null (see
+// `create_terminal_entity`) cannot prevent it, and an agent command would hang
+// forever waiting for a human. A failing askpass converts that hang into a
+// fast, loud auth failure; `GIT_TERMINAL_PROMPT=0` is git's canonical
+// non-interactive switch (exits 128 instead of prompting).
+fn disable_credential_prompts_through_env(env: &mut collections::HashMap<String, String>) {
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    // Askpass helpers are exec'd with the prompt text appended, so only the
+    // program can be chosen here. A helper that exits nonzero immediately
+    // reads as "no credential entered": ssh proceeds with an empty password
+    // and fails with `Permission denied` instead of prompting.
+    let failing_helper = failing_credential_helper();
+    env.insert("GIT_ASKPASS".into(), failing_helper.into());
+    env.insert("SSH_ASKPASS".into(), failing_helper.into());
+    // OpenSSH >= 8.4: use SSH_ASKPASS even though these terminals run behind
+    // a pty (without it the askpass is only consulted when no tty exists).
+    env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+}
+
+#[cfg(windows)]
+fn failing_credential_helper() -> &'static str {
+    // cmd.exe treats the appended prompt argument as a command name and exits
+    // nonzero without prompting.
+    "cmd.exe"
+}
+
+#[cfg(not(windows))]
+fn failing_credential_helper() -> &'static str {
+    "/usr/bin/false"
+}
+
+#[cfg(test)]
+mod credential_prompt_env_tests {
+    use super::*;
+
+    #[test]
+    fn disable_pagers_through_env_disables_credential_prompts() {
+        let mut env = collections::HashMap::default();
+
+        disable_pagers_through_env(&mut env);
+
+        assert_eq!(env.get("PAGER").map(String::as_str), Some(""));
+        assert_eq!(env.get("GIT_PAGER").map(String::as_str), Some("cat"));
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        let failing_helper = failing_credential_helper();
+        assert_eq!(
+            env.get("GIT_ASKPASS").map(String::as_str),
+            Some(failing_helper)
+        );
+        assert_eq!(
+            env.get("SSH_ASKPASS").map(String::as_str),
+            Some(failing_helper)
+        );
+        assert_eq!(
+            env.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
+            Some("force")
+        );
+    }
+
+    #[test]
+    fn disable_pagers_through_env_overrides_prior_values() {
+        let mut env = collections::HashMap::default();
+        env.insert("GIT_TERMINAL_PROMPT".into(), "1".into());
+        env.insert("SSH_ASKPASS_REQUIRE".into(), "never".into());
+
+        disable_pagers_through_env(&mut env);
+
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
+            Some("force")
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
