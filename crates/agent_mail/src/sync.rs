@@ -294,6 +294,37 @@ pub fn sync_workspace(root: &Path, dry_run: bool) -> Result<Vec<Outcome>> {
         .collect())
 }
 
+/// Verdict for a workspace whose target rig holds a running Exclusive job:
+/// the cycle is deferred whole, never partial (sprint!509 — the sync must be
+/// exclusive-window-aware; the 2026-12-14 15:17Z incident class).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowVerdict {
+    /// No running Exclusive job: sync proceeds.
+    Clear,
+    /// A running Exclusive job holds the clones: the whole cycle defers.
+    Held(&'static str),
+}
+
+/// Reads THIS rig's job table directly (the same source `rig status` renders):
+/// any RUNNING job in the Exclusive lane holds the window. The queued-but-not-
+/// started tail does not — those wait behind the window themselves, and the
+/// watchdog's `sync_due_rigs` already refuses to queue a sync under one.
+pub fn window_verdict(mailroom: &crate::Mailroom) -> WindowVerdict {
+    let jobs = mailroom.job_summary();
+    let held = jobs.running.iter().find(|job| job.lane.as_deref() == Some("Exclusive"));
+    match held {
+        None => WindowVerdict::Clear,
+        Some(job) => {
+            let title = job.title.clone().unwrap_or_else(|| job.text.clone());
+            let mut short = title.as_str();
+            if short.floor_char_boundary(60) != short.len() || short.len() > 60 {
+                short = &short[..short.floor_char_boundary(60)];
+            }
+            WindowVerdict::Held(Box::leak(short.to_string().into_boxed_str()))
+        }
+    }
+}
+
 /// One line per clone, then a totals line. Residue first, so a truncated
 /// job log still shows what needs a hand.
 pub fn report(outcomes: &[Outcome]) -> String {

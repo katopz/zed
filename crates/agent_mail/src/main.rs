@@ -588,6 +588,20 @@ fn run(args: Vec<String>) -> Result<i32> {
                     Some(root) => root,
                     None => Path::new(&std::env::var("HOME").context("HOME unset")?).join("git"),
                 };
+                // sprint!509: an Exclusive window on THIS rig holds the clones
+                // (a gate or an exclusive cell reads siblings as-is) — defer
+                // the whole cycle, logged, never silent. The watchdog's
+                // next tick re-queues the sync once the window closes.
+                if !dry_run {
+                    match agent_mail::sync::window_verdict(&room) {
+                        agent_mail::sync::WindowVerdict::Held(title) => {
+                            println!("DEFERRED — an Exclusive job holds this rig's window: {title}");
+                            println!("(sprint!509: the sync never moves clones under an exclusive run; the watchdog re-queues after it closes)");
+                            return Ok(0);
+                        }
+                        agent_mail::sync::WindowVerdict::Clear => {}
+                    }
+                }
                 let outcomes = agent_mail::sync::sync_workspace(&root, dry_run)?;
                 println!("{}", agent_mail::sync::report(&outcomes));
                 Ok(0)
