@@ -1645,12 +1645,31 @@ impl ThreadMetadataStore {
         let is_draft = thread_ref.is_draft_thread();
         let existing_thread = self.entry(thread_id);
 
+        // i131: an empty AcpThread is classified as a draft, but i118's
+        // hosting sweep parks a view for a session that already has a
+        // metadata row — the just-resumed empty thread misclassifies, and
+        // recomputing identity from it cut the row's session link (routing
+        // fell to the host project and the persisted title was lost; the
+        // row vanished from its own group). An existing row that already
+        // binds this thread to a session is the truth; a genuine composer
+        // draft never has one, so this only ever preserves hosted sessions.
+        let is_known_session = is_draft
+            && existing_thread
+                .as_ref()
+                .is_some_and(|t| t.session_id.is_some());
+
         // Draft session IDs may change on reload, so let's not save them until they're valid
-        let session_id = if is_draft {
+        let session_id = if is_known_session {
+            existing_thread.as_ref().and_then(|t| t.session_id.clone())
+        } else if is_draft {
             None
         } else {
             Some(thread_ref.session_id().clone())
         };
+        // The live title always wins, even when it clears a cached one (the
+        // restored-title contract); view-less rows get their title from the
+        // mail registry snapshot instead, so a wiped store title never
+        // reaches them (i131).
         let title = thread_ref.title();
         let title_override = existing_thread.and_then(|t| t.title_override.clone());
 
@@ -1680,9 +1699,12 @@ impl ThreadMetadataStore {
         // The worktree may already have been removed from the
         // project as part of the archive flow, so re-evaluating
         // these from the current project state would yield
-        // empty/incorrect results.
+        // empty/incorrect results. Same for a known hosted session
+        // (i131): the hosting view's project is whatever workspace
+        // happened to host it, and recomputing would migrate the
+        // row's home folders there.
         let (worktree_paths, remote_connection) =
-            if let Some(existing) = existing_thread.filter(|t| t.archived) {
+            if let Some(existing) = existing_thread.filter(|t| t.archived || is_known_session) {
                 (
                     existing.worktree_paths.clone(),
                     existing.remote_connection.clone(),

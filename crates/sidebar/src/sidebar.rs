@@ -1666,11 +1666,25 @@ impl Sidebar {
                 )
             })
             .collect();
-        let mut viewless_by_group = route_viewless_infos(
-            &groups,
-            viewless_thread_infos(&workspaces, &mail_inboxes, cx),
-            cx,
-        );
+        // i131: a hosted view-less session reaches the rebuild through both
+        // paths — a live info under its host workspace (untitled, grouped by
+        // the host) and a snapshot info routed by its metadata. The routed
+        // info is authoritative for group placement and title (the metadata
+        // is the persisted truth, and i092 made the mail registry the status
+        // truth for view-less rows); the host-workspace live copy is dropped,
+        // or the row renders twice — and the untitled idle copy is the one
+        // that wins.
+        let viewless = viewless_thread_infos(&workspaces, &mail_inboxes, cx);
+        let mut viewless_by_group = route_viewless_infos(&groups, viewless, cx);
+        let routed_sessions: HashSet<acp::SessionId> = viewless_by_group
+            .iter()
+            .flatten()
+            .map(|info| info.session_id.clone())
+            .collect();
+        let mut viewed_infos = viewed_infos;
+        for infos in viewed_infos.values_mut() {
+            infos.retain(|info| !routed_sessions.contains(&info.session_id));
+        }
 
         for (group_index, group) in groups.iter().enumerate() {
             let group_key = &group.key;
@@ -9307,6 +9321,14 @@ fn merge_live_infos(infos: Vec<ActiveThreadInfo>) -> Vec<ActiveThreadInfo> {
 /// row lives. A view-less session's live status goes to the group that lists
 /// its thread; the hosting group only when no group does, so a running thread
 /// never spins a header whose rows can't show it, nor vanishes entirely.
+///
+/// i131: once i118's hosting sweep parks a background view for the session,
+/// the panel ALSO mints a live info under the host workspace — untitled (the
+/// resumed thread has no persisted title yet) and grouped by the host. The
+/// routed info here is authoritative for group placement and title (the
+/// metadata is the persisted truth); callers drop the session's live copy so
+/// the row renders once, titled, in its own group. The live STATUS rides the
+/// routed info: callers enrich it before routing.
 fn route_viewless_infos(
     groups: &[ProjectGroup],
     viewless: Vec<(Entity<Workspace>, ActiveThreadInfo)>,
@@ -9321,7 +9343,13 @@ fn route_viewless_infos(
         .map(|group| linked_worktree_path_lists_for_workspaces(&group.workspaces, cx))
         .collect();
     let store = ThreadMetadataStore::global(cx).read(cx);
-    for (host, info) in viewless {
+    for (host, mut info) in viewless {
+        // The metadata title is the persisted truth; the snapshot's title
+        // tracks the live thread, which for a just-hosted session is the
+        // default (i131).
+        if let Some(metadata) = store.entry_by_session(&info.session_id) {
+            info.title = metadata.display_title();
+        }
         let owner = store
             .entry_by_session(&info.session_id)
             .and_then(|metadata| {
