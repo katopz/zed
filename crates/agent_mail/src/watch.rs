@@ -2007,10 +2007,17 @@ pub fn backlog(roots: &[PathBuf], now: chrono::DateTime<chrono::Utc>) -> Vec<Str
 pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let status = text
         .lines()
-        .take(4)
+        .take(8)
         // Issue 123: the fleet writes `**Status:** ...`; markdown markers
         // before the key hid every bolded status, so DONE/CLOSED/LANDED
         // files counted as open boss work.
+        // Issue 136: the take(4) window still missed most plans — the
+        // `# Plan NNN` title, a blank line, then `**Date:**`/`**Research:**`/
+        // `**Source paper:**` fill the first 4–6 lines, so the status line on
+        // line 7–9 read as absent and every BLOCKED/TRIGGER-GATED plan
+        // counted as claimable (28 of riir-train's 122 counted files; one
+        // literally carried `Status: BLOCKED` on line 7). take(8) covers the
+        // fleet's standard header stack; scan cost is the same line walk.
         .find(|line| {
             line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '>'))
                 .to_ascii_lowercase()
@@ -2065,24 +2072,30 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     if tokens.get(1).is_some_and(|token| PARKED.contains(token)) {
         return None;
     }
-    let lease_closed = text.contains("**Lease closed:**");
-    let live_claim = !lease_closed
-        && text.lines().any(|line| {
-            line.trim_start().starts_with("**Claimed:**")
-                && line
-                    .split("expires ")
-                    .nth(1)
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|at| {
-                        chrono::DateTime::parse_from_rfc3339(at.trim_end_matches([',', '.'])).ok()
-                    })
-                    // The claim grace (issue 064, verdict-approved): a lease
-                    // stays live for 60 min past its expiry — matching the old
-                    // occupancy freshness window — so a mid-flight renewal push
-                    // or a push-first lost race never reads as
-                    // claimed-but-stopped.
-                    .is_some_and(|expires| expires > now - chrono::Duration::hours(1))
-        });
+    // Issue 137: the live-claim check reads every `**Claimed:**` line — the
+    // one-claim-line law REPLACES the line at renewal while closure rows
+    // accumulate above it, so `"**Lease closed:**" in text` (the old guard)
+    // voided every live claim in a file with history: 6 seal-sprints + 7
+    // riir-train files carried closure rows + a current lease (i720 itself,
+    // plan 383) and counted as claimable while their holders were live. An
+    // expired claim line still counts as claimable-but-stopped via the
+    // expiry check alone; a closure-row-only file has no claim line to read.
+    let live_claim = text.lines().any(|line| {
+        line.trim_start().starts_with("**Claimed:**")
+            && line
+                .split("expires ")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at.trim_end_matches([',', '.'])).ok()
+                })
+                // The claim grace (issue 064, verdict-approved): a lease
+                // stays live for 60 min past its expiry — matching the old
+                // occupancy freshness window — so a mid-flight renewal push
+                // or a push-first lost race never reads as
+                // claimed-but-stopped.
+                .is_some_and(|expires| expires > now - chrono::Duration::hours(1))
+    });
     if live_claim {
         return None;
     }
@@ -2099,8 +2112,9 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     // `- [ ]` checkbox is NOT finished — the old fall-through read it as
     // done and the boss never fired for it. Surface the status line itself
     // as the item so the queue sees it (prose-only issues are work too).
+    // Issue 136: same take(8) window as the status read above.
     text.lines()
-        .take(4)
+        .take(8)
         .map(|line| line.trim())
         .find(|line| {
             let lower = line.to_ascii_lowercase();

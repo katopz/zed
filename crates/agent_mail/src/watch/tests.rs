@@ -782,6 +782,26 @@ fn backlog_skips_done_and_claimed_items() {
         None,
         "markdown markers around the token do not hide it"
     );
+    // Issue 136: the fleet's plan header stack — title, blank, Date/Research/
+    // Source lines, then Status on line 7 — sits past the old take(4) window,
+    // so a BLOCKED lead read as "no status" and the file counted as claimable.
+    assert_eq!(
+        open_item(
+            "# Plan N — Title\n\n**Date:** 2026-09-29\n**Research:** R\n**Source paper:** S\n**Target:** T\n**Status:** BLOCKED — needs GPU training\n- [ ] t1\n",
+            now
+        ),
+        None,
+        "status on line 7 of the header stack is still the status line"
+    );
+    assert_eq!(
+        open_item(
+            "# Plan M\n\n**Date:** D\n**Research:** R\n**Source:** S\n**Status:** Active — Phase 1 LANDED\n- [ ] t1\n",
+            now
+        )
+        .as_deref(),
+        Some("t1"),
+        "an Active-led plan in the same window stays claimable"
+    );
     assert_eq!(
         open_item("# P\nStatus: OPEN — R1 landed: x\n- [ ] todo\n", now).as_deref(),
         Some("todo"),
@@ -831,6 +851,30 @@ fn backlog_skips_done_and_claimed_items() {
         ),
         None,
         "a just-expired lease is inside the claim grace"
+    );
+    // Issue 137: closure history no longer voids a CURRENT claim — the
+    // one-claim-line law replaces the claim line at renewal while closure
+    // rows accumulate above it.
+    assert_eq!(
+        open_item(
+            &format!(
+                "# P\nStatus: open\n**Lease closed:** old, 1, was expires 2020-01-01T00:00:00+00:00\n**Claimed:** s, 2, expires {future}\n- [ ] x\n"
+            ),
+            now
+        ),
+        None,
+        "closure rows + a current live lease hide the item"
+    );
+    assert_eq!(
+        open_item(
+            &format!(
+                "# P\nStatus: open\n**Lease closed:** old, 1, was expires 2020-01-01T00:00:00+00:00\n**Claimed:** s, 2, expires {past}\n- [ ] x\n"
+            ),
+            now
+        )
+        .as_deref(),
+        Some("x"),
+        "closure rows + an expired claim line still read claimable-but-stopped"
     );
 
     let dir = tempfile::tempdir().unwrap();
