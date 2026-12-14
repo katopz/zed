@@ -1,5 +1,5 @@
-# 134 — Codex choice cards should count down and submit the first option with Auto-Prompt enabled
-**Status:** OPEN — reported 2026-12-14, live Codex ACP reproduction owed
+# 134 — Auto-Prompt choice countdown for Codex and a configurable 10-second default for all agents
+**Status:** OPEN — updated 2026-12-14. Shared duration and AI settings requested. Live Codex ACP reproduction pending.
 
 ## User report
 
@@ -8,6 +8,35 @@ enabled, the user expects the visible countdown familiar from Claude and
 native GLM. An unanswered question should submit the first displayed option
 (usually the recommendation) and let the same turn continue. A highlighted
 radio button alone leaves the agent waiting.
+
+## Shared countdown setting
+
+- [ ] Change the default from 60 to **10 seconds** for every agent using
+  Auto-Prompt choice cards, including Codex, Claude and native GLM.
+  Use one default for new profiles, missing keys, resets and fallback paths.
+  Leave explicit user values intact, including an intentional 60 seconds.
+- [ ] Add **Choice countdown (seconds)** under Auto-Prompt in the AI/Agent
+  settings panel. Show the effective duration and explain the first-option
+  fallback. Accept positive whole seconds and provide reset to default.
+- [ ] Bind the control to the same user setting in Zed’s settings.json.
+  Include JSON schema validation and completion. Editing either surface
+  must update the other and apply to the next question without a restart.
+  An already visible countdown keeps its original deadline.
+- [ ] Reuse the existing `elicitation_countdown_secs` name. Document precedence
+  and preserve existing `auto_prompt.json` and environment overrides when
+  the new user setting is absent. Avoid independent per-agent timers.
+
+Proposed settings.json example with an explicit override
+
+```json
+{
+  "agent": {
+    "auto_prompt": {
+      "elicitation_countdown_secs": 15
+    }
+  }
+}
+```
 
 ## Reproduce
 
@@ -33,7 +62,7 @@ radio button alone leaves the agent waiting.
   guarantee the requested full manual window and first-option selection.
 - [Card renderer](../crates/agent_ui/src/conversation_view/elicitation.rs#L1996)
   needs a registered deadline to display the countdown. The shared
-  [configuration](../crates/auto_prompt/src/config.rs) defaults to 60 seconds.
+  [configuration](../crates/auto_prompt/src/config.rs) currently defaults to 60 seconds.
   The precise Codex failure point is unconfirmed.
 
 ## Acceptance
@@ -52,4 +81,10 @@ radio button alone leaves the agent waiting.
   sensitive inputs and free-text-only requests manual. Leave unsupported
   multi-question forms manual rather than submitting an incomplete response.
 - [ ] Add a deterministic timer test with a Codex-shaped fixture and verify
-  the live card. Preserve existing Claude and native GLM behavior.
+  the live card. Keep Claude and native GLM answer selection behavior
+  unchanged apart from the shared countdown duration.
+- [ ] Update the default assertions in `crates/auto_prompt/src/config.rs`.
+  With no override, verify a 10-second timer on all three agents using
+  fixtures without an early reasoner response. Test panel → JSON, JSON →
+  panel, reset, legacy overrides and invalid values. Confirm the Codex card
+  stays pending at 9 seconds and submits once at 10 seconds.
