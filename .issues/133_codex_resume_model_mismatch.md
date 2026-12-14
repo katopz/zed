@@ -1,5 +1,5 @@
 # 133 — Codex repeatedly warns of a model change on resume without a user switch
-**Status:** OPEN — reported on 2026-12-14, live reproduction and attribution pending
+**Status:** ATTRIBUTED UPSTREAM 2026-12-14 (codex-acp 2.14.1 + codex 0.177.4): resume omits the model, so the Codex runtime warns before Zed can restore the pick. No Zed-side fix exists. The upstream report below still needs posting (an outward-facing step that waits for the owner's OK). Live ordered-event capture is still owed.
 
 ## Report
 
@@ -29,6 +29,35 @@ a server reports its startup default before the client can restore the pick.
   for session restoration near line 2968. Determine the active protocol and
   whether the warning is replayed history or newly emitted on each resume.
 - Separate from Issue 132, which concerns mail routing and job wake-up.
+
+## Attribution (2026-12-14, read from the installed adapter)
+
+- The warning string lives in the Codex runtime binary
+  (`@openai/codex-darwin-arm64` 0.177.4, `bin/codex`), not in Zed or the
+  adapter's JS.
+- `@agentclientprotocol/codex-acp` 2.14.1 `loadSession` and `resumeSession`
+  call `thread/resume` with `{ excludeTurns, config, cwd, modelProvider,
+  threadId }`. There is no `model`, and `createSessionConfig` adds none. Codex
+  therefore resumes on its own config default (no `model` in the local
+  `~/.codex/config.toml`, so `gpt-6.2-sol`), compares that with the rollout's
+  recorded `gpt-6.3-astra` and emits the warning. Only afterwards does Zed's
+  `apply_default_config_options` (ACP v1) set the model back to the picker
+  value, so the next turn probably runs on the right model while the warning
+  stays in the transcript.
+- Zed cannot carry the model in `session/load` (the request has no model
+  field, and the adapter reads none from `_meta`). The fix belongs in the
+  adapter: pass the recorded model, or the client's pending `model` config
+  option, to `thread/resume`.
+- User-side workaround until then: set `model = "gpt-6.3-astra"` in
+  `~/.codex/config.toml`, so Codex's resume default matches the recorded model.
+
+Upstream report draft (for `agentclientprotocol/codex-acp`): "`session/load`
+and `session/resume` call `thread/resume` without `model`, so a session
+recorded on a non-default model always resumes on the config default. The
+Codex runtime then warns 'This session was recorded with model X but is
+resuming with Y' even though the client restores X immediately afterwards.
+Pass the recorded model (or the client's `model` config option) in the
+`thread/resume` params."
 
 ## Reproduction and acceptance
 

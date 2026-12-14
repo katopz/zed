@@ -6,6 +6,25 @@ durable record lives in this row + the linked commits. Convention per the
 workspace's noise-reduction rule: work lands → the record is documented
 (here or in its own `.docs/NNN` page) → the issue file is removed.
 
+## Removed 2026-12-15 (zed lane zed-85@amo, issue 117)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 117 | native threads stopped without the mandatory `## Summary`. Root cause (the sticky `end_turn_at_next_boundary`) was fixed in `e59624d4cd`; this closes the defense-in-depth guard. `remaining_work::stop_summary_verdict` gives a typed verdict (Present / BareStop / SectionSetAbsent, never vacuous). `summary_guard` in `decide_precheck`: the first stop without a Summary gets ONE same-thread `MISSING_SUMMARY_PROMPT`; the next is accepted with a loud `STOPPED WITHOUT SUMMARY` error log, a `stopped_without_summary` debug-log reason and a boss thread-end marker `stopped-without-summary` (`boss::END_NO_SUMMARY`, counted by `is_false_stop`, so the boss re-fires the open work); a Summary resets the guard; over the overflow gate the Phase 1 request owns it. Scope: the native decide path (native agent, Codex); Claude Code threads keep their own stop hook | `a7172d114a` | this row; `stop_without_summary_reprompts_once_then_stops`, `stop_with_summary_skips_the_summary_guard`, `stop_summary_verdict_classifies_bare_text_and_summary`, `summary_guard_reprompts_once_then_marks_the_stop` |
+
+## Removed 2026-12-14 (zed lane zed-85@amo, issues 118–123: live confirmation)
+
+Evidence window: amo `Zed.log` + `Zed.log.old`, 2026-12-12 17:07 → 2026-12-14 22:58 (+07), on the `Zed Dev.app` built 2026-12-11 18:14, which carries every fix below (up to `72fc1a6db9`).
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 118 | over-threshold native thread stopped bare after a mail turn (no Summary, no fork). Gaps 1–7 fixed (turn-scoped last-assistant reader, overflow-owed Summary overrides the halts, mail turns are progress, ownership released on NoAction, ForkQueued status, 32 MB log rotation, background view for view-less mail sessions). LIVE: 148 overflow Phase 1/2 events in the window (voluntary-Summary fast path → Phase 2 forks at 20:00, 20:11 and 21:39 on 12-14), 105 hosting or background-view log lines, and no bare over-gate stop observed. Residual from the issue: a mail turn shorter than one poller publish tick can stop before its view attaches | `8453e52cc8`, `568cd8ac8f`, `2420a8b1ef` | this row; `bare_mail_turn_over_the_gate_owes_the_overflow_summary`, `test_unhosted_mail_sessions_selects_generating_view_less_sessions` |
+| 119 | overflow forks amplified requests into an exhausted GLM quota. Rate limits no longer count as an exhausted overflow backoff, key re-probes are rate-limited per provider, and a single scout request per backed-off provider. LIVE: 0 `reset_key_session probe` lines and 0 `orchestrating handoff summary then forking` after a rate-limit stop in the window (criterion was ≤ 4 per 10 min) | `29afdcc4b8` | this row |
+| 120 | a mail turn started while a decision was pending showed "Processing…" and spent an orchestrator call. LIVE: 154 `mail turn started while a decision was pending — yielding to it` against 1 `agent resumed while the decision was pending` (2026-12-13 16:06, session 486f72bf, a Claude thread resumed by its own hook rather than a mail turn: the designed fallback) | `c033dbae93` | this row |
+| 121 | a stop waiting on a rig job read as "Processing…". LIVE: 91 `waiting for job … no continuation` lines in the window | `7c55e83454` | this row |
+| 122 | an overflowed mail lane forked a new GLM thread on every wake. LIVE: `~/.agent-mail/forward/` holds 243 rows, 152 `now forwards to its continuation`, 29 `superseded`; the 12 `bounded override` lines are spread over 3 days, never repeated for the same lane within one burst | `a1a3ede460`, `d15b72c215` | this row |
+| 123 | the boss open-work scan read bold `**Status:**` and parked records as open. LIVE: `fleet-cache.json` (2026-12-14 22:55) holds `issues: 15`, against 279 → 250 at the fix, and boss incidents stopped naming parked items | `680ba599d5` | this row |
+
 ## Removed 2026-12-08 (zed lane on amo, issue 102 — owner-directed, taken over from the boss@amo claim)
 
 | issue | verdict | landed in | durable record |

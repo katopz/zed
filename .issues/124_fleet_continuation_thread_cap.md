@@ -1,6 +1,6 @@
 # 124 — fleet continuation-thread admission cap: per-lane fan-out is fixed (i122), the fleet-level gate is missing, so N armed chains burn the 5-hour window overnight
 
-**Status:** IMPLEMENTED e801960a8e (2026-12-11, amo zed lane) — amo bundle swapped (restart pending to load), DMG opened on m3, agent-mail CLI reinstalled on amo; one deferred item (wake-delivery admission) keeps the file open
+**Status:** IMPLEMENTED e801960a8e + i127 72fc1a6db9; wake-delivery admission landed in a7172d114a — awaiting live confirmation: after install, `Zed.log` shows `[admission] continuation cap reached` and the journal's active counts stay ≤ cap + 1 (the accepted race)
 
 ## Symptom (owner report, 2026-12-11 morning)
 
@@ -83,7 +83,7 @@ census, never blind-flip everything back on.
 - [x] `~/.config/zed/AGENTS.md` stand-down rule (amo + m3)
 - [x] gate journal `~/.agent-mail/continuation_census.log` (tab-separated: time, gate, verdict, census, thread, note; rotates at 4 MiB)
 - [x] tests: cap fires at 3; idle unarmed not counted; zero = unlimited; snapshot roundtrip + staleness; journal lines; sweep order / no re-disable / one-at-a-time re-enable; provenance line placement + strip; config default/override
-- [-] wake DELIVERY admission (gate before a woken turn starts, not at its end): needs the mail-bridge resume path; v1 gates the turn's continuation at its end and the AGENTS.md rule stands the agent down — follow-up if the journal shows woken turns still over-drawing
+- [x] wake DELIVERY admission (gate before a woken turn starts, not at its end). Triggered: the amo journal (2026-12-11 → 12-14) logged active counts of 4–6 against cap 3 in 235 entries. The mail bridge now reads the census snapshot every 5 s; at or over the cap, mail-driven resumes of view-less threads (`mail_budget`) close with the reason `the box is at its continuation-thread cap`. Their mail stays parked in its inbox and resumes once the cap clears, and stall diagnostics name the reason. A missing or stale snapshot admits. Not gated: waking mail for a LIVE idle thread still starts its turn, because claimed mail has no retry drain on that path.
 
 ## Follow-up
 
