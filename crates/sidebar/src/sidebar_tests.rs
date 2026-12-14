@@ -1574,6 +1574,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             diff_stats: DiffStats::default(),
             waiting_detail: None,
             waiting_overdue: false,
+            running_detail: None,
         }))
     };
 
@@ -1671,6 +1672,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 diff_stats: DiffStats::default(),
                 waiting_detail: None,
                 waiting_overdue: false,
+                running_detail: None,
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -1703,6 +1705,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 diff_stats: DiffStats::default(),
                 waiting_detail: None,
                 waiting_overdue: false,
+                running_detail: None,
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -1735,6 +1738,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 diff_stats: DiffStats::default(),
                 waiting_detail: None,
                 waiting_overdue: false,
+                running_detail: None,
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -1768,6 +1772,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 diff_stats: DiffStats::default(),
                 waiting_detail: None,
                 waiting_overdue: false,
+                running_detail: None,
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -1801,6 +1806,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 diff_stats: DiffStats::default(),
                 waiting_detail: None,
                 waiting_overdue: false,
+                running_detail: None,
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -6949,30 +6955,33 @@ fn idle_snapshot() -> agent::MailSessionSnapshot {
     }
 }
 
-/// Issue 116: a turn that ended with work it started still running (a
-/// backgrounded command, a live subagent) is busy, even with a wake armed.
+/// Issue 129 supersedes issue 116's ranking: a parked thread reads as parked
+/// (Waiting) with the work named beside it, and only an unparked thread with
+/// leftover work spins. Work still outranks everything else for an unparked
+/// thread (116).
 #[test]
 fn background_work_keeps_an_idle_thread_running() {
     let busy = agent::MailSessionSnapshot {
         background_work: 2,
         ..idle_snapshot()
     };
+    // The snapshot carries only the work count, so the reason names the count.
+    let status = snapshot_thread_status(&busy, true);
+    assert_eq!(status.status, AgentThreadStatus::Waiting);
     assert_eq!(
-        snapshot_thread_status(&busy, true),
-        AgentThreadStatus::Running
+        status.running_detail.as_deref(),
+        Some("2 background tasks still running")
     );
+    let status = snapshot_thread_status(&busy, false);
+    assert_eq!(status.status, AgentThreadStatus::Running);
+    assert!(status.running_detail.is_some());
     assert_eq!(
-        snapshot_thread_status(&busy, false),
-        AgentThreadStatus::Running
-    );
-    assert_eq!(
-        snapshot_thread_status(&idle_snapshot(), true),
+        snapshot_thread_status(&idle_snapshot(), true).status,
         AgentThreadStatus::Waiting
     );
-    assert_eq!(
-        snapshot_thread_status(&idle_snapshot(), false),
-        AgentThreadStatus::Completed
-    );
+    let idle = snapshot_thread_status(&idle_snapshot(), false);
+    assert_eq!(idle.status, AgentThreadStatus::Completed);
+    assert_eq!(idle.running_detail, None);
 }
 
 /// Issue 092: a thread no panel view owns (kept alive by a mail pin after its
@@ -18474,6 +18483,7 @@ fn a_session_live_in_two_agents_shows_its_running_copy() {
         diff_stats: DiffStats::default(),
         waiting_detail: None,
         waiting_overdue: false,
+        running_detail: None,
     };
     // The clicked row's own project loaded an idle copy while the mail-woken
     // copy in another agent is mid-turn.

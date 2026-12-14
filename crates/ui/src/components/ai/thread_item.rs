@@ -85,6 +85,11 @@ pub struct ThreadItem {
     waiting_detail: Option<SharedString>,
     /// Fork: the scheduled wake is past due with nobody delivering it.
     waiting_overdue: bool,
+    /// Fork: names the work still running after the thread's own turn ended
+    /// — a generating subagent or a detached background terminal — so neither
+    /// the Running spinner nor a parked row carries unattributed work
+    /// (issue 129). Shown on the metadata line and in the status tooltip.
+    running_detail: Option<SharedString>,
     selected: bool,
     focused: bool,
     hovered: bool,
@@ -125,6 +130,7 @@ impl ThreadItem {
             status: AgentThreadStatus::default(),
             waiting_detail: None,
             waiting_overdue: false,
+            running_detail: None,
             selected: false,
             focused: false,
             hovered: false,
@@ -205,6 +211,14 @@ impl ThreadItem {
     /// Fork: a [`Self::waiting_detail`] row whose wake is past due and stuck.
     pub fn waiting_overdue(mut self, overdue: bool) -> Self {
         self.waiting_overdue = overdue;
+        self
+    }
+
+    /// Fork: the one-line reason background work keeps this row busy or
+    /// parked (issue 129). Rendered on the metadata line and in the status
+    /// tooltip.
+    pub fn running_detail(mut self, detail: Option<SharedString>) -> Self {
+        self.running_detail = detail;
         self
     }
 
@@ -502,8 +516,12 @@ impl RenderOnce for ThreadItem {
             AgentThreadStatus::Error
                 | AgentThreadStatus::WaitingForConfirmation
                 | AgentThreadStatus::Waiting
-        );
+        ) || (self.status == AgentThreadStatus::Running
+            && self.running_detail.is_some());
         let waiting_detail = self.waiting_detail;
+        let has_waiting_detail = waiting_detail.is_some();
+        let running_detail = self.running_detail;
+        let has_running_detail = running_detail.is_some();
         let waiting_overdue = self.waiting_overdue;
         let waiting_tooltip: Option<SharedString> = match (waiting_overdue, waiting_detail.as_ref())
         {
@@ -537,6 +555,7 @@ impl RenderOnce for ThreadItem {
             || has_timestamp
             || has_id_badge
             || has_continuation
+            || has_running_detail
             || self.status == AgentThreadStatus::Waiting;
 
         v_flex()
@@ -639,6 +658,16 @@ impl RenderOnce for ThreadItem {
                                     Color::Muted
                                 },
                             ))
+                        })
+                        .when(has_running_detail && has_waiting_detail, |this| {
+                            this.child(dot_separator())
+                        })
+                        .when_some(running_detail.clone(), |this, detail| {
+                            this.child(
+                                Label::new(detail)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
                         })
                         .when(self.archived, |this| {
                             this.child(
@@ -810,6 +839,7 @@ impl RenderOnce for ThreadItem {
             })
             .when(show_tooltip, |this| {
                 let status = self.status;
+                let running_detail = running_detail.clone();
                 this.tooltip(Tooltip::element(move |_, _| match status {
                     AgentThreadStatus::Error => h_flex()
                         .gap_1()
@@ -845,8 +875,29 @@ impl RenderOnce for ThreadItem {
                                     }),
                             )
                             .child(Label::new(label))
+                            .when_some(running_detail.clone(), |this, detail| {
+                                this.child(
+                                    Label::new(format!("· {detail}"))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
                             .into_any_element()
                     }
+                    AgentThreadStatus::Running => running_detail
+                        .clone()
+                        .map(|detail| {
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::LoadCircle)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(Label::new(detail))
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| gpui::Empty.into_any_element()),
                     _ => gpui::Empty.into_any_element(),
                 }))
             })

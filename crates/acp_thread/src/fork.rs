@@ -9,6 +9,87 @@ use crate::{
 use agent_client_protocol::schema::v2 as acp_v2;
 use gpui::{App, Context, SharedString, Task};
 use itertools::Itertools as _;
+use std::time::Duration;
+
+/// How long a subagent may generate before its parent's row flags the work
+/// "wedged?" (issue 129). `SessionActivity` records only the turn's start —
+/// there is no per-chunk activity timestamp on an `AcpThread` — so this
+/// window measures total generating time, not idleness: a legitimately long
+/// job crosses it too. Crossing it therefore only annotates the row and
+/// never stops the work from counting (aging it out would hide real work).
+pub const WEDGED_SUBAGENT_WINDOW: Duration = Duration::from_secs(17 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundWorkKind {
+    /// An announced subagent session still generating.
+    Subagent,
+    /// A completed tool call whose detached display terminal is still running.
+    Terminal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundWork {
+    pub kind: BackgroundWorkKind,
+    /// The subagent's title (its session id when the agent never titled it)
+    /// or the terminal tool call's label.
+    pub label: String,
+    /// How long a subagent has been generating. `None` for terminals.
+    pub generating_for: Option<Duration>,
+    /// A subagent still generating after [`WEDGED_SUBAGENT_WINDOW`] — a
+    /// possible hung stream, shown as "(wedged?)" so the row no longer looks
+    /// identical for a long job and a wedge.
+    pub wedged: bool,
+}
+
+impl BackgroundWork {
+    /// The one-line reason this work keeps a row busy or parked.
+    pub fn describe(&self) -> String {
+        match self.kind {
+            BackgroundWorkKind::Subagent => {
+                let mut text = match self.generating_for {
+                    Some(generating_for) => format!(
+                        "subagent '{}' generating {}",
+                        self.label,
+                        format_work_duration(generating_for)
+                    ),
+                    None => format!("subagent '{}' generating", self.label),
+                };
+                if self.wedged {
+                    text.push_str(" (wedged?)");
+                }
+                text
+            }
+            BackgroundWorkKind::Terminal => {
+                format!("background terminal '{}' still running", self.label)
+            }
+        }
+    }
+}
+
+/// Short duration for row details: "45s", "19m", "1h", "1h 30m".
+fn format_work_duration(duration: Duration) -> String {
+    let total_minutes = duration.as_secs() / 60;
+    if total_minutes < 60 {
+        if total_minutes == 0 {
+            return format!("{}s", duration.as_secs());
+        }
+        return format!("{total_minutes}m");
+    }
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    if minutes == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {minutes}m")
+    }
+}
+
+fn short_session_id(session_id: &acp_v2::SessionId) -> String {
+    let id = session_id.to_string();
+    id.get(id.len().saturating_sub(8)..)
+        .unwrap_or(&id)
+        .to_string()
+}
 
 impl AcpThread {
     /// Returns the text of the newest assistant message in the CURRENT turn
@@ -48,23 +129,54 @@ impl AcpThread {
     /// reloaded terminal is not running and a replayed subagent's state is
     /// unconfirmed until the agent reports it again.
     pub fn background_work_count(&self, cx: &App) -> usize {
-        let terminals = self
-            .entries
-            .iter()
-            .filter(|entry| match entry {
-                AgentThreadEntry::ToolCall(call) if call.status() == ToolCallStatus::Completed => {
-                    call.terminals()
-                        .any(|terminal| terminal.read(cx).is_display_running())
-                }
-                _ => false,
-            })
-            .count();
-        let subagents = self
-            .subagents
-            .values()
-            .filter(|subagent| subagent.read(cx).status() == crate::ThreadStatus::Generating)
-            .count();
-        terminals + subagents
+        self.background_work(cx).len()
+    }
+
+    /// Each piece of [`Self::background_work_count`] work with the data needed
+    /// to name it on a row or tooltip (issue 129): a spinner or a parked row
+    /// must never carry unattributed work.
+    pub fn background_work(&self, cx: &App) -> Vec<BackgroundWork> {
+        let mut work = Vec::new();
+        for subagent in self.subagents.values() {
+            let subagent = subagent.read(cx);
+            if subagent.status() != crate::ThreadStatus::Generating {
+                continue;
+            }
+            let generating_for = subagent.activity_duration();
+            work.push(BackgroundWork {
+                kind: BackgroundWorkKind::Subagent,
+                label: subagent
+                    .title()
+                    .map(|title| title.to_string())
+                    .unwrap_or_else(|| short_session_id(subagent.session_id())),
+                generating_for,
+                wedged: generating_for.is_some_and(|duration| duration >= WEDGED_SUBAGENT_WINDOW),
+            });
+        }
+        for entry in &self.entries {
+            if let AgentThreadEntry::ToolCall(call) = entry
+                && call.status() == ToolCallStatus::Completed
+                && call
+                    .terminals()
+                    .any(|terminal| terminal.read(cx).is_display_running())
+            {
+                work.push(BackgroundWork {
+                    kind: BackgroundWorkKind::Terminal,
+                    label: tool_call_bloat_label(call),
+                    generating_for: None,
+                    wedged: false,
+                });
+            }
+        }
+        work
+    }
+
+    /// One-line summary of [`Self::background_work`] for row details and
+    /// tooltips, e.g. "subagent 'Plan 391' generating 19m (wedged?) ·
+    /// background terminal 'terminal: cargo build' still running".
+    pub fn background_work_summary(&self, cx: &App) -> Option<String> {
+        let work = self.background_work(cx);
+        (!work.is_empty()).then(|| work.iter().map(BackgroundWork::describe).join(" · "))
     }
 
     /// Estimated character footprint of each sizable entry (tool calls and
@@ -400,12 +512,142 @@ impl AcpThread {
 
 #[cfg(test)]
 mod tests {
-    use crate::{AcpThreadEvent, AgentConnection as _, StubAgentConnection, ThreadStatus};
-    use gpui::TestAppContext;
+    use super::{BackgroundWork, BackgroundWorkKind};
+    use crate::{
+        AcpThread, AcpThreadEvent, AgentConnection as _, StubAgentConnection, ThreadStatus,
+    };
+    use action_log::ActionLog;
+    use agent_client_protocol::schema::v2 as acp_v2;
+    use gpui::{AppContext as _, TestAppContext};
     use project::{FakeFs, Project};
     use settings::SettingsStore;
-    use std::{cell::RefCell, path::Path, rc::Rc};
+    use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
     use util::{path, path_list::PathList};
+
+    #[test]
+    fn test_background_work_describe_names_the_work() {
+        let subagent = BackgroundWork {
+            kind: BackgroundWorkKind::Subagent,
+            label: "Plan 391 T7 case re-run".to_string(),
+            generating_for: Some(Duration::from_secs(19 * 60)),
+            wedged: false,
+        };
+        assert_eq!(
+            subagent.describe(),
+            "subagent 'Plan 391 T7 case re-run' generating 19m"
+        );
+        let wedged = BackgroundWork {
+            generating_for: Some(Duration::from_secs(80 * 60)),
+            wedged: true,
+            ..subagent
+        };
+        assert_eq!(
+            wedged.describe(),
+            "subagent 'Plan 391 T7 case re-run' generating 1h 20m (wedged?)"
+        );
+        let terminal = BackgroundWork {
+            kind: BackgroundWorkKind::Terminal,
+            label: "terminal: cargo build".to_string(),
+            generating_for: None,
+            wedged: false,
+        };
+        assert_eq!(
+            terminal.describe(),
+            "background terminal 'terminal: cargo build' still running"
+        );
+    }
+
+    #[test]
+    fn test_format_work_duration_buckets() {
+        assert_eq!(super::format_work_duration(Duration::from_secs(45)), "45s");
+        assert_eq!(
+            super::format_work_duration(Duration::from_secs(19 * 60)),
+            "19m"
+        );
+        assert_eq!(
+            super::format_work_duration(Duration::from_secs(60 * 60)),
+            "1h"
+        );
+        assert_eq!(
+            super::format_work_duration(Duration::from_secs(90 * 60)),
+            "1h 30m"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_background_work_names_generating_subagents(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut settings_store = SettingsStore::test(cx);
+            settings_store.register_setting::<feature_flags::FeatureFlagsSettings>();
+            cx.set_global(settings_store);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let parent = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project.clone(),
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("stub session");
+        let subagent = cx.update(|cx| {
+            let connection = parent.read(cx).connection.clone();
+            let action_log = cx.new(|_| ActionLog::new(project.clone()));
+            cx.new(|cx| {
+                AcpThread::new(
+                    None,
+                    None,
+                    None,
+                    connection,
+                    project.clone(),
+                    action_log,
+                    acp_v2::SessionId::new("c6198c27-2efe-4b64-980d-5a952d1425ec"),
+                    watch::Receiver::constant(acp_v2::PromptCapabilities::new()),
+                    cx,
+                )
+            })
+        });
+        subagent.update(cx, |subagent, cx| {
+            subagent.set_detached_turn_running(true, cx)
+        });
+        parent.update(cx, |parent, cx| {
+            parent.register_subagent(subagent.clone(), cx)
+        });
+        cx.run_until_parked();
+
+        parent.read_with(cx, |parent, cx| {
+            assert_eq!(parent.background_work_count(cx), 1);
+            let work = parent.background_work(cx);
+            assert_eq!(work.len(), 1, "a generating subagent is background work");
+            assert_eq!(work[0].kind, BackgroundWorkKind::Subagent);
+            assert_eq!(
+                work[0].label, "2d1425ec",
+                "an untitled subagent is named by its session id tail"
+            );
+            assert!(work[0].generating_for.is_some());
+            assert!(!work[0].wedged, "a just-started subagent is not wedged");
+            let summary = parent
+                .background_work_summary(cx)
+                .expect("generating subagent yields a summary");
+            assert!(
+                summary.contains("subagent '2d1425ec' generating"),
+                "summary must name the culprit: {summary}"
+            );
+        });
+
+        // When the subagent's work ends, the parent's background work clears.
+        subagent.update(cx, |subagent, cx| {
+            subagent.set_detached_turn_running(false, cx)
+        });
+        cx.run_until_parked();
+        parent.read_with(cx, |parent, cx| {
+            assert_eq!(parent.background_work_count(cx), 0);
+            assert_eq!(parent.background_work_summary(cx), None);
+        });
+    }
 
     #[gpui::test]
     async fn detached_turn_runs_until_ended_cancelled_or_replaced(cx: &mut TestAppContext) {

@@ -231,6 +231,10 @@ struct ActiveThreadInfo {
     /// that wake is past due with nobody delivering it (issue 089/090).
     waiting_detail: Option<SharedString>,
     waiting_overdue: bool,
+    /// Fork: names the work still running after the thread's own turn ended
+    /// — a generating subagent or a detached background terminal — so neither
+    /// a spinner nor a parked row carries unattributed work (issue 129).
+    running_detail: Option<SharedString>,
 }
 
 #[derive(Clone)]
@@ -325,6 +329,7 @@ fn copyable_id_label(
     label: impl Into<SharedString>,
     value: String,
     hover_background: gpui::Hsla,
+    tooltip: &'static str,
 ) -> AnyElement {
     div()
         .id(id.into())
@@ -335,7 +340,7 @@ fn copyable_id_label(
             cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
         })
         .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-        .tooltip(Tooltip::text("Click to copy"))
+        .tooltip(Tooltip::text(tooltip))
         .into_any_element()
 }
 
@@ -447,6 +452,7 @@ struct ThreadEntry {
     diff_stats: DiffStats,
     waiting_detail: Option<SharedString>,
     waiting_overdue: bool,
+    running_detail: Option<SharedString>,
 }
 
 #[derive(Clone)]
@@ -475,6 +481,7 @@ impl ThreadEntry {
         self.diff_stats = info.diff_stats;
         self.waiting_detail = info.waiting_detail.clone();
         self.waiting_overdue = info.waiting_overdue;
+        self.running_detail = info.running_detail.clone();
     }
 }
 
@@ -1844,6 +1851,7 @@ impl Sidebar {
                         diff_stats: DiffStats::default(),
                         waiting_detail: None,
                         waiting_overdue: false,
+                        running_detail: None,
                     })
                 };
 
@@ -2393,6 +2401,19 @@ impl Sidebar {
                         this.schedule_update_entries(false, cx);
                     },
                 ));
+                // Issue 129: a parked row composes its status from background
+                // work — generating subagents whose status changes without the
+                // parent thread emitting anything — so the children need their
+                // own observations or the row keeps their stale detail.
+                let subagents: Vec<_> = thread.read(cx).subagents().cloned().collect();
+                for subagent in subagents {
+                    self._live_thread_status_observations.push(cx.observe(
+                        &subagent,
+                        |this, _subagent, cx| {
+                            this.schedule_update_entries(false, cx);
+                        },
+                    ));
+                }
             }
         }
     }
@@ -6962,6 +6983,8 @@ impl Sidebar {
                         short_id,
                         thread_id_string,
                         color.element_hover,
+                        "Thread id (click to copy) — mail inboxes and wire surfaces use the \
+                         session id, not this id",
                     ))
                     .when_some(agent_id, |this, agent_id| {
                         this.child(
@@ -6974,6 +6997,7 @@ impl Sidebar {
                             agent_id.clone(),
                             agent_id,
                             color.element_hover,
+                            "Mail address (click to copy)",
                         ))
                     }),
             )
@@ -7037,6 +7061,7 @@ impl Sidebar {
             .status(status)
             .waiting_detail(thread.waiting_detail.clone())
             .waiting_overdue(thread.waiting_overdue)
+            .running_detail(thread.running_detail.clone())
             .is_remote(is_remote)
             .when_some(icon_svg, |this, svg| {
                 this.custom_icon_from_external_svg(svg)
@@ -8998,48 +9023,109 @@ fn wake_detail(wake: agent::ScheduledWake, now: DateTime<Utc>) -> (SharedString,
     }
 }
 
+/// A live thread's row status, plus — when the thread itself is idle while
+/// work it started still runs — a one-line name for that work (issue 129).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThreadRowStatus {
+    status: AgentThreadStatus,
+    /// Names the still-running background work (a subagent's title or a
+    /// terminal's command) so a spinner or a parked row never carries
+    /// unattributed work. `None` when the thread's own turn is running or
+    /// nothing runs at all.
+    running_detail: Option<SharedString>,
+}
+
 /// A live thread's row status. `wake_armed` is whether the scheduled spool
-/// still holds a row for the thread's inbox (issue 089): it outranks both the
-/// waiting flag and an error, because the flag is cleared by any mail claimed
-/// for the thread while later rows are still armed, and a thread whose last
-/// turn errored but has a wake coming is parked on that wake, not broken.
+/// still holds a row for the thread's inbox (issue 089): it outranks both
+/// the waiting flag and an error, because the flag is cleared by any mail
+/// claimed for the thread while later rows are still armed, and a thread
+/// whose last turn errored but has a wake coming is parked on that wake, not
+/// broken.
 fn live_thread_status(
     thread: &acp_thread::AcpThread,
     wake_armed: bool,
     cx: &App,
-) -> AgentThreadStatus {
+) -> ThreadRowStatus {
     match thread.status() {
-        ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
-        ThreadStatus::Generating => AgentThreadStatus::Running,
-        // The turn ended but work it started runs on (issue 116); busy, so it
-        // outranks a wake the thread armed.
-        ThreadStatus::Idle if thread.background_work_count(cx) > 0 => AgentThreadStatus::Running,
-        ThreadStatus::Idle if wake_armed => AgentThreadStatus::Waiting,
-        ThreadStatus::Idle if thread.turn_failed() => AgentThreadStatus::Error,
-        // Idle with agent-mail outstanding (a reply still owed)
-        ThreadStatus::Idle if thread.is_waiting_for_mail() => AgentThreadStatus::Waiting,
-        ThreadStatus::Idle => AgentThreadStatus::Completed,
+        ThreadStatus::Unconfirmed => ThreadRowStatus {
+            status: AgentThreadStatus::Unconfirmed,
+            running_detail: None,
+        },
+        ThreadStatus::Generating => ThreadRowStatus {
+            status: AgentThreadStatus::Running,
+            running_detail: None,
+        },
+        ThreadStatus::Idle => idle_thread_row_status(
+            wake_armed,
+            thread.turn_failed(),
+            thread.is_waiting_for_mail(),
+            thread.background_work_summary(cx).map(SharedString::from),
+        ),
+    }
+}
+
+/// The row status for an idle thread. Compose, don't mask (issue 129): a
+/// wake-parked thread outranks background work — the row reads as parked
+/// (countdown icon + due time) with the work named beside it, never as a
+/// bare spinner on a dormant thread. All other rankings keep their issue-116
+/// order: work still outranks a failed turn and an owed reply, but now names
+/// itself on whichever row wins.
+fn idle_thread_row_status(
+    wake_armed: bool,
+    turn_failed: bool,
+    waiting_for_mail: bool,
+    running_detail: Option<SharedString>,
+) -> ThreadRowStatus {
+    let status = if wake_armed {
+        AgentThreadStatus::Waiting
+    } else if running_detail.is_some() {
+        AgentThreadStatus::Running
+    } else if turn_failed {
+        AgentThreadStatus::Error
+    } else if waiting_for_mail {
+        AgentThreadStatus::Waiting
+    } else {
+        AgentThreadStatus::Completed
+    };
+    ThreadRowStatus {
+        status,
+        running_detail,
     }
 }
 
 /// The same mapping for a session no panel view owns, from what its poller
-/// published (nothing observes a view-less `AcpThread` directly).
+/// published (nothing observes a view-less `AcpThread` directly). The
+/// snapshot carries only the work count, not its names, so the reason names
+/// the count (issue 129).
 fn snapshot_thread_status(
     snapshot: &agent::MailSessionSnapshot,
     wake_armed: bool,
-) -> AgentThreadStatus {
+) -> ThreadRowStatus {
     if snapshot.unconfirmed {
-        AgentThreadStatus::Unconfirmed
-    } else if snapshot.generating || snapshot.background_work > 0 {
-        AgentThreadStatus::Running
-    } else if wake_armed {
-        AgentThreadStatus::Waiting
-    } else if snapshot.turn_failed {
-        AgentThreadStatus::Error
-    } else if snapshot.waiting_for_mail {
-        AgentThreadStatus::Waiting
+        ThreadRowStatus {
+            status: AgentThreadStatus::Unconfirmed,
+            running_detail: None,
+        }
+    } else if snapshot.generating {
+        ThreadRowStatus {
+            status: AgentThreadStatus::Running,
+            running_detail: None,
+        }
     } else {
-        AgentThreadStatus::Completed
+        let count = snapshot.background_work;
+        let running_detail = (count > 0).then(|| {
+            if count == 1 {
+                "1 background task still running".into()
+            } else {
+                format!("{count} background tasks still running").into()
+            }
+        });
+        idle_thread_row_status(
+            wake_armed,
+            snapshot.turn_failed,
+            snapshot.waiting_for_mail,
+            running_detail,
+        )
     }
 }
 
@@ -9080,8 +9166,11 @@ fn all_thread_infos_for_workspace(
             let (waiting_detail, waiting_overdue) = wake
                 .map(|wake| wake_detail(wake, now))
                 .map_or((None, false), |(detail, overdue)| (Some(detail), overdue));
-            let status = if has_pending_tool_call {
-                AgentThreadStatus::WaitingForConfirmation
+            let row_status = if has_pending_tool_call {
+                ThreadRowStatus {
+                    status: AgentThreadStatus::WaitingForConfirmation,
+                    running_detail: None,
+                }
             } else {
                 live_thread_status(thread, wake.is_some(), cx)
             };
@@ -9091,7 +9180,7 @@ fn all_thread_infos_for_workspace(
             Some(ActiveThreadInfo {
                 session_id,
                 title,
-                status,
+                status: row_status.status,
                 icon,
                 icon_from_external_svg,
                 is_background,
@@ -9099,6 +9188,7 @@ fn all_thread_infos_for_workspace(
                 diff_stats,
                 waiting_detail,
                 waiting_overdue,
+                running_detail: row_status.running_detail,
             })
         })
         .collect()
@@ -9129,6 +9219,7 @@ fn viewless_thread_infos(
             let (waiting_detail, waiting_overdue) = wake
                 .map(|wake| wake_detail(wake, now))
                 .map_or((None, false), |(detail, overdue)| (Some(detail), overdue));
+            let row_status = snapshot_thread_status(snapshot, wake.is_some());
             infos.push((
                 workspace.clone(),
                 ActiveThreadInfo {
@@ -9137,7 +9228,7 @@ fn viewless_thread_infos(
                         .title
                         .clone()
                         .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
-                    status: snapshot_thread_status(snapshot, wake.is_some()),
+                    status: row_status.status,
                     icon: IconName::ZedAgent,
                     icon_from_external_svg: None,
                     is_background: true,
@@ -9145,6 +9236,7 @@ fn viewless_thread_infos(
                     diff_stats: DiffStats::default(),
                     waiting_detail,
                     waiting_overdue,
+                    running_detail: row_status.running_detail,
                 },
             ));
         }
@@ -9195,6 +9287,7 @@ fn merge_live_infos(infos: Vec<ActiveThreadInfo>) -> Vec<ActiveThreadInfo> {
                     kept.status = info.status;
                     kept.waiting_detail = info.waiting_detail;
                     kept.waiting_overdue = info.waiting_overdue;
+                    kept.running_detail = info.running_detail;
                 }
             }
             None => {
@@ -9491,4 +9584,86 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
     }
 
     writeln!(output).ok();
+}
+
+#[cfg(test)]
+mod row_status_tests {
+    use super::*;
+
+    #[test]
+    fn test_parked_thread_composes_waiting_with_running_reason() {
+        let status = idle_thread_row_status(
+            true,
+            false,
+            false,
+            Some("subagent 'Plan 391 T7 case re-run' generating 19m".into()),
+        );
+        assert_eq!(status.status, AgentThreadStatus::Waiting);
+        assert_eq!(
+            status.running_detail.as_deref(),
+            Some("subagent 'Plan 391 T7 case re-run' generating 19m"),
+            "the wake-parked row must name the work that keeps it busy"
+        );
+    }
+
+    #[test]
+    fn test_idle_thread_with_background_work_runs_with_reason() {
+        let status = idle_thread_row_status(
+            false,
+            false,
+            false,
+            Some("background terminal 'terminal: cargo build' still running".into()),
+        );
+        assert_eq!(status.status, AgentThreadStatus::Running);
+        assert!(status.running_detail.is_some());
+    }
+
+    #[test]
+    fn test_parked_thread_without_work_keeps_plain_waiting() {
+        let status = idle_thread_row_status(true, false, false, None);
+        assert_eq!(status.status, AgentThreadStatus::Waiting);
+        assert_eq!(status.running_detail, None);
+    }
+
+    #[test]
+    fn test_failed_turn_with_work_still_shows_running_with_reason() {
+        let status = idle_thread_row_status(
+            false,
+            true,
+            false,
+            Some("subagent 'x' generating 2m".into()),
+        );
+        assert_eq!(status.status, AgentThreadStatus::Running);
+        assert_eq!(
+            idle_thread_row_status(false, true, false, None).status,
+            AgentThreadStatus::Error
+        );
+    }
+
+    #[test]
+    fn test_waiting_for_mail_with_work_keeps_running_but_names_the_work() {
+        // An owed reply keeps its issue-116 rank below work: only a wake-armed
+        // park composes Waiting with the work (issue 129). The work is still
+        // named, so the spinner is never unattributed.
+        let status = idle_thread_row_status(
+            false,
+            false,
+            true,
+            Some("subagent 'x' generating 2m".into()),
+        );
+        assert_eq!(status.status, AgentThreadStatus::Running);
+        assert!(status.running_detail.is_some());
+        // Without work, an owed reply parks the row exactly as before.
+        assert_eq!(
+            idle_thread_row_status(false, false, true, None).status,
+            AgentThreadStatus::Waiting
+        );
+    }
+
+    #[test]
+    fn test_plain_idle_thread_completes() {
+        let status = idle_thread_row_status(false, false, false, None);
+        assert_eq!(status.status, AgentThreadStatus::Completed);
+        assert_eq!(status.running_detail, None);
+    }
 }
