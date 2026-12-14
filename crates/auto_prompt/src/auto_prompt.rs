@@ -62,8 +62,9 @@ pub(crate) use remaining_work::{
     stop_keyword_violation_section, verdict_pass_continuation, with_advisory_next_actions,
 };
 use remaining_work::{
-    SummaryContinuation, detect_remaining_work, extract_summary_next_steps,
-    is_auto_prompt_summary_response, looks_like_voluntary_summary,
+    MISSING_SUMMARY_PROMPT, SummaryContinuation, SummaryGuard, detect_remaining_work,
+    extract_summary_next_steps, is_auto_prompt_summary_response, looks_like_voluntary_summary,
+    stop_summary_verdict, summary_guard,
 };
 
 /// Verdict for a keyword stop, shared by all three decision paths
@@ -519,6 +520,21 @@ pub fn note_cap_parked_stop(session_id: &str, cwd: Option<&str>, had_summary: bo
         cwd,
         agent_mail::boss::END_FLEET_CAP,
         had_summary,
+    );
+}
+
+/// Issue 117: the stop marker for a thread that ended without a Summary
+/// after its one re-prompt.
+fn note_stop_without_summary(session_id: &str, project_root: Option<&std::path::Path>) {
+    if running_in_test_binary() {
+        return;
+    }
+    let cwd = project_root.map(|root| root.to_string_lossy().into_owned());
+    agent_mail::boss::note_stop(
+        session_id,
+        cwd.as_deref(),
+        agent_mail::boss::END_NO_SUMMARY,
+        false,
     );
 }
 
@@ -1468,6 +1484,38 @@ pub fn wake_parks_turn(last_assistant_message: Option<&str>) -> bool {
 /// its current turn carries no voluntary Summary (i118). Such a stop owes the
 /// overflow Phase 1 summary request: it must never park on a wake or halt the
 /// chain silently, or the thread sits idle over the gate until a human types.
+/// OpenAI models (Codex) stop at a 258k-token window; fork before it.
+pub const OPENAI_CONTEXT_OVERFLOW_TOKENS: usize = 256_000;
+
+/// Tokens kept free under a model's reported context window so the Phase 1
+/// summary request still fits.
+pub const CONTEXT_WINDOW_HEADROOM_TOKENS: usize = 2_000;
+
+/// `agent_servers::CODEX_ID`; auto_prompt does not depend on agent_servers.
+const CODEX_AGENT_ID: &str = "codex-acp";
+
+/// The overflow gate for a thread on the native decide path (native agent and
+/// non-Claude ACP agents such as Codex): the configured gate, lowered to fit
+/// the window the agent reports and, for Codex, OpenAI's window. A configured
+/// 320k gate on a 258k model would otherwise never fork. Claude threads keep
+/// their own gate (`effective_claude_context_overflow_tokens`).
+pub fn native_overflow_gate(thread: &acp_thread::AcpThread, configured: usize) -> usize {
+    let is_codex = thread.connection().agent_id().as_ref() == CODEX_AGENT_ID;
+    let window = thread.token_usage().map(|usage| usage.max_tokens as usize);
+    overflow_gate_for(configured, is_codex, window)
+}
+
+fn overflow_gate_for(configured: usize, is_codex: bool, window: Option<usize>) -> usize {
+    let mut gate = configured;
+    if is_codex {
+        gate = gate.min(OPENAI_CONTEXT_OVERFLOW_TOKENS);
+    }
+    if let Some(window) = window.filter(|window| *window > 2 * CONTEXT_WINDOW_HEADROOM_TOKENS) {
+        gate = gate.min(window - CONTEXT_WINDOW_HEADROOM_TOKENS);
+    }
+    gate
+}
+
 pub fn overflow_owes_summary(
     thread: &acp_thread::AcpThread,
     max_context_tokens: usize,
@@ -1694,7 +1742,7 @@ fn decide_precheck(
         }),
     );
 
-    let config = match load_config_cached() {
+    let mut config = match load_config_cached() {
         Ok(c) => {
             log::info!("[auto_prompt::decide] Config loaded");
             c
@@ -1708,6 +1756,10 @@ fn decide_precheck(
             return DecidePrecheck::Decision(AutoPromptDecision::NoAction);
         }
     };
+
+    // Every later gate check on this path (overflow owed, Phase 1/2, MaxTokens
+    // routing) reads this field, so the per-thread cap lands once here.
+    config.max_context_tokens = native_overflow_gate(thread.read(cx), config.max_context_tokens);
 
     // Config kill switch (plan 031 silent stop): stop the chain with only a
     // log line — no orchestrator call, no fast path, no overflow Phase 1/2.
@@ -1975,6 +2027,50 @@ fn decide_precheck(
             }),
         );
         return DecidePrecheck::Decision(AutoPromptDecision::NoAction);
+    }
+
+    // Issue 117: the Summary is the continuation contract. A stop without
+    // one gets ONE same-thread request for it; a second such stop is
+    // accepted with a loud marker the boss treats as a false stop.
+    let summary_verdict = stop_summary_verdict(last_assistant_message.as_deref());
+    match summary_guard(
+        summary_verdict,
+        chain::summary_reprompt_sent(&session_id_str),
+        owes_overflow_summary,
+    ) {
+        SummaryGuard::Proceed => chain::set_summary_reprompt_sent(&session_id_str, false),
+        SummaryGuard::Reprompt => {
+            chain::set_summary_reprompt_sent(&session_id_str, true);
+            log::warn!(
+                "[auto_prompt::decide] stop without a `## Summary` ({summary_verdict:?}) — re-prompting once for it (session={session_id_str})"
+            );
+            debug_log::write_log(
+                "summary_reprompt",
+                serde_json::json!({"verdict": format!("{summary_verdict:?}")}),
+            );
+            let action = stop_followup_action(
+                thread,
+                cx,
+                MISSING_SUMMARY_PROMPT.to_string(),
+                last_assistant_message.clone(),
+            );
+            return DecidePrecheck::Decision(AutoPromptDecision::DispatchNow(action));
+        }
+        SummaryGuard::StopWithoutSummary => {
+            chain::set_summary_reprompt_sent(&session_id_str, false);
+            log::error!(
+                "[auto_prompt::decide] STOPPED WITHOUT SUMMARY: the re-prompt also ended without a `## Summary` ({summary_verdict:?}) — accepting the stop and marking it for the boss (session={session_id_str})"
+            );
+            debug_log::write_log(
+                "no_action",
+                serde_json::json!({
+                    "reason": "stopped_without_summary",
+                    "verdict": format!("{summary_verdict:?}"),
+                }),
+            );
+            note_stop_without_summary(&session_id_str, project_root.as_deref());
+            return DecidePrecheck::Decision(AutoPromptDecision::NoAction);
+        }
     }
 
     let registry = language_model::LanguageModelRegistry::read_global(cx);

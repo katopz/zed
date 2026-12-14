@@ -1050,6 +1050,59 @@ pub(crate) fn looks_like_voluntary_summary(text: &str) -> bool {
     false
 }
 
+/// Whether a stop's closing message carries the Summary contract (i117).
+/// A stop without one is its own verdict, never a vacuous pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopSummaryVerdict {
+    /// The turn's closing message has a Summary heading.
+    Present,
+    /// The turn ended on a tool result: no assistant text at all.
+    BareStop,
+    /// The turn wrote text but no Summary heading.
+    SectionSetAbsent,
+}
+
+pub fn stop_summary_verdict(turn_message: Option<&str>) -> StopSummaryVerdict {
+    match turn_message.map(str::trim) {
+        None | Some("") => StopSummaryVerdict::BareStop,
+        Some(text) if looks_like_voluntary_summary(text) => StopSummaryVerdict::Present,
+        Some(_) => StopSummaryVerdict::SectionSetAbsent,
+    }
+}
+
+/// What the stop path does about a missing Summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryGuard {
+    /// Judge the stop as usual.
+    Proceed,
+    /// Ask once, on the same thread, for the five-part Summary.
+    Reprompt,
+    /// The re-prompt also came back without one: accept the stop and mark it.
+    StopWithoutSummary,
+}
+
+/// `overflow_owes_summary` defers to the overflow Phase 1 request, which
+/// asks for the same Summary and then forks.
+pub fn summary_guard(
+    verdict: StopSummaryVerdict,
+    reprompt_already_sent: bool,
+    overflow_owes_summary: bool,
+) -> SummaryGuard {
+    if overflow_owes_summary || verdict == StopSummaryVerdict::Present {
+        return SummaryGuard::Proceed;
+    }
+    if reprompt_already_sent {
+        SummaryGuard::StopWithoutSummary
+    } else {
+        SummaryGuard::Reprompt
+    }
+}
+
+/// The one re-prompt a stop without a Summary gets. Same five parts as the
+/// overflow Phase 1 request, without the "stop what you are doing" framing:
+/// the thread is under the overflow gate and keeps working after it.
+pub const MISSING_SUMMARY_PROMPT: &str = "Your last turn ended without the required `## Summary`. Write it now with these five parts: (1) original task; (2) accomplished (commits, files, decisions); (3) what remains (unchecked/deferred items + plan refs, or the literal token NOTHING); (4) active plan state (`.plans/`/`.issues/` files in flight, by filename); (5) suggested next actions (one line per item in (3)). Then continue with the remaining work. If everything left is blocked, owner-gated or waiting, end with a single line containing only <stop>.";
+
 /// Detect auto_prompt's own ContextOverflow Phase 1 summary responses.
 ///
 /// When context overflows, auto_prompt sends:
@@ -1398,6 +1451,49 @@ pub(crate) fn build_checkbox_verification_prompt(context_json: &str) -> Option<S
 mod tests {
     use super::*;
     use crate::should_defer_after_retry_exhaustion;
+
+    #[test]
+    fn stop_summary_verdict_classifies_bare_text_and_summary() {
+        assert_eq!(stop_summary_verdict(None), StopSummaryVerdict::BareStop);
+        assert_eq!(stop_summary_verdict(Some("  \n")), StopSummaryVerdict::BareStop);
+        assert_eq!(
+            stop_summary_verdict(Some("Ran the greps; next I will patch the parser.")),
+            StopSummaryVerdict::SectionSetAbsent
+        );
+        assert_eq!(
+            stop_summary_verdict(Some("See the Summary section below for details.")),
+            StopSummaryVerdict::SectionSetAbsent
+        );
+        assert_eq!(
+            stop_summary_verdict(Some("Done.\n\n## Summary\n(1) task\n(3) What remains: NOTHING")),
+            StopSummaryVerdict::Present
+        );
+    }
+
+    #[test]
+    fn summary_guard_reprompts_once_then_marks_the_stop() {
+        for verdict in [
+            StopSummaryVerdict::BareStop,
+            StopSummaryVerdict::SectionSetAbsent,
+        ] {
+            assert_eq!(summary_guard(verdict, false, false), SummaryGuard::Reprompt);
+            assert_eq!(
+                summary_guard(verdict, true, false),
+                SummaryGuard::StopWithoutSummary
+            );
+            // Over the overflow gate the Phase 1 request owns the Summary.
+            assert_eq!(summary_guard(verdict, false, true), SummaryGuard::Proceed);
+            assert_eq!(summary_guard(verdict, true, true), SummaryGuard::Proceed);
+        }
+        assert_eq!(
+            summary_guard(StopSummaryVerdict::Present, false, false),
+            SummaryGuard::Proceed
+        );
+        assert_eq!(
+            summary_guard(StopSummaryVerdict::Present, true, false),
+            SummaryGuard::Proceed
+        );
+    }
 
     #[test]
     fn stop_keyword_matches_only_when_alone_on_a_line() {

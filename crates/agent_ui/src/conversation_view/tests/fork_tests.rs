@@ -756,6 +756,13 @@ async fn test_manual_auto_prompt_dispatches_static_continuation(cx: &mut TestApp
 
     let session_id = active_thread(&conversation_view, cx)
         .read_with(cx, |thread, cx| thread.thread.read(cx).session_id().clone());
+    // A turn that ends with its Summary, so the automatic stop path does not
+    // take the i117 missing-Summary re-prompt.
+    active_thread(&conversation_view, cx).update(cx, |view, cx| {
+        view.thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block("Did the work.\n\n## Summary\n(1) task\n(3) What remains: more work".into(), false, cx);
+        });
+    });
     cx.update(|_, _cx| {
         connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
     });

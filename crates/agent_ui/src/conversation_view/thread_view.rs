@@ -3602,6 +3602,14 @@ impl ThreadView {
         }
     }
 
+    /// Whether the user has left this elicitation's form as it opened. A form
+    /// not rendered yet has no input to protect.
+    pub(crate) fn elicitation_form_untouched(&self, id: &ElicitationEntryId, cx: &App) -> bool {
+        self.elicitation_form_states
+            .get(id)
+            .is_none_or(|form| form.is_untouched(cx))
+    }
+
     fn sync_existing_elicitation_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entry_count = self.thread.read(cx).entries().len();
         for index in 0..entry_count {

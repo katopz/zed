@@ -67,6 +67,9 @@ pub const END_WAKE_UNSUMMARIZED: &str = "wake-armed-no-summary";
 /// parked instead of continuing. Its open work is re-queued to the boss,
 /// which re-fires it once the census drops under the cap.
 pub const END_FLEET_CAP: &str = "fleet-at-continuation-cap";
+/// The stop came back without a `## Summary` even after its one re-prompt
+/// (issue 117): nothing to resume from, so the boss re-fires the open work.
+pub const END_NO_SUMMARY: &str = "stopped-without-summary";
 
 /// How a managed chain stopped, recorded by auto_prompt for false-stop
 /// forensics.
@@ -199,9 +202,10 @@ pub fn recent_thread_ends(
 
 /// Only the terminal/all-deferred stop hides work from the worker by design;
 /// the final and repeated stops ran (or had) their housekeeping pass. A
-/// cap-parked stop left its work open on purpose and needs the re-fire.
+/// cap-parked stop left its work open on purpose and needs the re-fire, and
+/// a stop without a Summary left no record of what remains.
 pub fn is_false_stop(end: &ThreadEnd) -> bool {
-    end.ended_by == END_TERMINAL || end.ended_by == END_FLEET_CAP
+    end.ended_by == END_TERMINAL || end.ended_by == END_FLEET_CAP || end.ended_by == END_NO_SUMMARY
 }
 
 /// The fleet's queue repos (`~/git/<repo>` everywhere, `E:\git` on Windows).

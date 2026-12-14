@@ -616,9 +616,34 @@ impl AgentMailState {
                 let mut unresolved: HashMap<String, UnresolvedProbe> = HashMap::default();
                 let mut diagnostics = WakeDiagnostics::default();
                 let mut stall = StallSummary::default();
+                let mut census_at_cap = false;
                 loop {
                     cx.background_executor().timer(MAIL_POLL_INTERVAL).await;
                     ticks = ticks.wrapping_add(1);
+                    // Issue 124 wake-delivery admission: resuming a thread for
+                    // its mail starts a turn, so the box's continuation cap
+                    // gates it before the turn, not only at the turn's end. A
+                    // missing or stale snapshot admits.
+                    if ticks.is_multiple_of(SCHEDULED_RECONCILE_TICKS) {
+                        let home = mailroom.home().to_path_buf();
+                        let at_cap = cx
+                            .background_spawn(async move {
+                                agent_mail::census::read_fresh_snapshot(
+                                    &home,
+                                    chrono::Utc::now().timestamp(),
+                                )
+                                .is_some_and(|census| census.at_or_over_cap())
+                            })
+                            .await;
+                        if at_cap != census_at_cap {
+                            log::info!(
+                                "agent-mail: [admission] continuation cap {} — mail-driven resumes {}",
+                                if at_cap { "reached" } else { "cleared" },
+                                if at_cap { "wait in their inboxes" } else { "resume" }
+                            );
+                        }
+                        census_at_cap = at_cap;
+                    }
                     // Retry mail parked for unreachable rigs about once a minute.
                     if ticks.is_multiple_of(OUTBOX_FLUSH_TICKS) {
                         let mailroom = mailroom.clone();
@@ -777,6 +802,8 @@ impl AgentMailState {
                                 Some("the mail-thread cap is reached")
                             } else if state.admission_backoff.is_closed(Instant::now()) {
                                 Some("the model provider is rate-limiting mail-driven turns")
+                            } else if census_at_cap {
+                                Some("the box is at its continuation-thread cap")
                             } else {
                                 None
                             };

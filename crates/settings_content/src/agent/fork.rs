@@ -5,6 +5,7 @@ use crate::LanguageModelSelection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom as MergeFromDerive, with_fallible_options};
+use std::num::NonZeroU32;
 
 use crate::merge_from::MergeFrom;
 
@@ -151,6 +152,24 @@ pub struct ForkAgentSettingsContent {
     ///
     /// Default: 8
     pub mail_spawn_thread_cap: Option<usize>,
+
+    /// Auto-Prompt settings shared by every agent (Codex, Claude and the
+    /// native agent).
+    pub auto_prompt: Option<AutoPromptSettingsContent>,
+}
+
+/// Auto-Prompt settings under `agent.auto_prompt`.
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFromDerive, Debug, Default)]
+pub struct AutoPromptSettingsContent {
+    /// Seconds an unanswered choice card waits on a thread with Auto-Prompt
+    /// enabled before its first option is submitted. A countdown already on
+    /// screen keeps its original deadline. When unset here, a value in
+    /// `~/.config/zed/auto_prompt.json` or `ZED_AUTO_PROMPT_ELICITATION_COUNTDOWN_SECS`
+    /// still applies.
+    ///
+    /// Default: 10
+    pub elicitation_countdown_secs: Option<NonZeroU32>,
 }
 
 /// Fork agent settings as they load through [`AgentSettingsContent`]'s
@@ -240,6 +259,9 @@ impl ForkAgentSettingsContent {
         }
         if self.mail_spawn_thread_cap.is_none() {
             self.mail_spawn_thread_cap = nested.mail_spawn_thread_cap;
+        }
+        if self.auto_prompt.is_none() {
+            self.auto_prompt = nested.auto_prompt.clone();
         }
     }
 }

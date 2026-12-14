@@ -1453,6 +1453,15 @@
     //
     // Default: false
     "auto_focus_new_thread": false,
+    // Auto-Prompt settings shared by every agent (Codex, Claude and the
+    // native agent).
+    "auto_prompt": {
+      // Seconds an unanswered choice card waits on a thread with Auto-Prompt
+      // enabled before its first option is submitted. Positive whole seconds.
+      //
+      // Default: 10
+      "elicitation_countdown_secs": 10,
+    },
   },
   // Whether the screen sharing icon is shown in the os status bar.
   "show_call_status_icon": true,

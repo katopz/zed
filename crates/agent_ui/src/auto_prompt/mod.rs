@@ -655,8 +655,17 @@ pub(crate) fn dispatch_action_with_attempts(
         // (`max_context_tokens`, 200k default). Below it the chain always
         // continues same-thread (req 4); above it the Phase 1/2 machinery
         // owns forking. The old 50%-of-max-input heuristic forked native
-        // threads at ~100k even when the context was fine.
-        _ => config.max_context_tokens,
+        // threads at ~100k even when the context was fine. Capped to the
+        // thread's model window (OpenAI 258k for Codex).
+        _ => conversation_view
+            .active_thread()
+            .map(|thread_view| {
+                auto_prompt::native_overflow_gate(
+                    thread_view.read(cx).thread.read(cx),
+                    config.max_context_tokens,
+                )
+            })
+            .unwrap_or(config.max_context_tokens),
     };
 
     // Use actual API-reported tokens when available; fall back to the
@@ -1627,9 +1636,12 @@ fn run_auto_prompt(
         let owes_overflow_summary = !is_claude_agent_thread(thread.read(cx))
             && auto_prompt::overflow_owes_summary(
                 thread.read(cx),
-                auto_prompt::load_config_cached()
-                    .unwrap_or_default()
-                    .max_context_tokens,
+                auto_prompt::native_overflow_gate(
+                    thread.read(cx),
+                    auto_prompt::load_config_cached()
+                        .unwrap_or_default()
+                        .max_context_tokens,
+                ),
                 cx,
             );
         WakeGate {
@@ -1669,7 +1681,7 @@ fn run_auto_prompt(
         let overflow_gate_tokens = if is_claude_agent_thread(thread.read(cx)) {
             config.effective_claude_context_overflow_tokens()
         } else {
-            config.max_context_tokens
+            auto_prompt::native_overflow_gate(thread.read(cx), config.max_context_tokens)
         };
         if continuation_cap::park_stop_over_cap(
             conversation_view,

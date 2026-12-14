@@ -47,6 +47,11 @@ pub(crate) struct ElicitationFormState {
     fields: HashMap<String, ElicitationFieldState>,
     field_errors: HashMap<String, SharedString>,
     is_submitting: bool,
+    /// Values the form opened with, so an Auto-Prompt countdown can tell
+    /// whether the user has started answering (typed text) before it fires.
+    initial_values: ElicitationFormSubmission,
+    /// Set by any choice click, even one that re-selects the current value.
+    touched: bool,
 }
 
 impl ElicitationFormState {
@@ -115,11 +120,23 @@ impl ElicitationFormState {
             fields.insert(name.clone(), field);
         }
 
-        Self {
+        let mut state = Self {
             fields,
             field_errors: HashMap::default(),
             is_submitting: false,
-        }
+            initial_values: ElicitationFormSubmission {
+                fields: HashMap::default(),
+            },
+            touched: false,
+        };
+        state.initial_values = state.snapshot(cx);
+        state
+    }
+
+    /// True while the user has neither clicked a choice, edited a field, nor
+    /// submitted, so an automatic answer would not overwrite their input.
+    pub(crate) fn is_untouched(&self, cx: &App) -> bool {
+        !self.touched && !self.is_submitting && self.snapshot(cx) == self.initial_values
     }
 
     fn snapshot(&self, cx: &App) -> ElicitationFormSubmission {
@@ -193,6 +210,7 @@ impl ElicitationFormState {
     }
 
     pub(crate) fn set_boolean(&mut self, field_name: &str, value: bool) {
+        self.touched = true;
         if let Some(ElicitationFieldState::Boolean(field)) = self.fields.get_mut(field_name) {
             *field = value;
             self.field_errors.remove(field_name);
@@ -200,6 +218,7 @@ impl ElicitationFormState {
     }
 
     pub(crate) fn set_single_select(&mut self, field_name: &str, value: String) {
+        self.touched = true;
         if let Some(ElicitationFieldState::SingleSelect { value: selected }) =
             self.fields.get_mut(field_name)
         {
@@ -209,6 +228,7 @@ impl ElicitationFormState {
     }
 
     pub(crate) fn set_multi_select(&mut self, field_name: &str, value: String, selected: bool) {
+        self.touched = true;
         if let Some(ElicitationFieldState::MultiSelect(values)) = self.fields.get_mut(field_name) {
             if selected {
                 values.insert(value);

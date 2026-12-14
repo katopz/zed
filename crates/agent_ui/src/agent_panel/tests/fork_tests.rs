@@ -339,6 +339,21 @@ async fn test_loading_contents_thread_not_cleaned_up(cx: &mut TestAppContext) {
     });
 }
 
+/// Turns Auto-Prompt off on the active thread, so its turn end starts no
+/// automatic continuation (the i117 Summary re-prompt or a chained turn) and
+/// the thread stays idle; the test plants its own pending task instead.
+fn disable_auto_prompt_on_active_thread(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+    panel.update(cx, |panel, cx| {
+        let thread_view = panel
+            .active_conversation_view()
+            .and_then(|view| view.read(cx).root_thread_view())
+            .expect("active thread");
+        thread_view.update(cx, |thread_view, _cx| {
+            thread_view.fork.auto_prompt_enabled = false;
+        });
+    });
+}
+
 /// Regression test: a thread with an in-flight `_auto_prompt_task` SHOULD
 /// be cleanable — the task is the auto_prompt orchestration LLM call, and
 /// cancelling it on eviction merely stops the auto_prompt chain for an
@@ -356,6 +371,7 @@ async fn test_auto_prompt_task_thread_is_cleanable(cx: &mut TestAppContext) {
     let (_session_id_a, thread_id_a) =
         open_generating_thread_with_loadable_connection(&panel, &connection_a, &mut cx);
     let session_id_a = active_session_id(&panel, &cx);
+    disable_auto_prompt_on_active_thread(&panel, &mut cx);
     cx.update(|_, _cx| {
         connection_a.end_turn(session_id_a.clone(), acp::StopReason::EndTurn);
     });
@@ -364,6 +380,7 @@ async fn test_auto_prompt_task_thread_is_cleanable(cx: &mut TestAppContext) {
     let (_session_id_b, thread_id_b) =
         open_generating_thread_with_loadable_connection(&panel, &connection_a, &mut cx);
     let session_id_b = active_session_id(&panel, &cx);
+    disable_auto_prompt_on_active_thread(&panel, &mut cx);
     cx.update(|_, _cx| {
         connection_a.end_turn(session_id_b.clone(), acp::StopReason::EndTurn);
     });

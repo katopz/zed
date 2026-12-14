@@ -24,7 +24,10 @@ pub struct AutoPromptConfig {
     /// Token count threshold (approximate) at which the summarize→new-thread
     /// flow takes over (plan 023). Below it the chain always answers in the
     /// same thread (req 4); above it Phase 1 asks for a summary on the same
-    /// thread and Phase 2 forks a continuation thread.
+    /// thread and Phase 2 forks a continuation thread. On the native decide
+    /// path (native agent, Codex) the gate is lowered per thread to fit the
+    /// model's reported window, and to 256k for Codex (OpenAI's 258k window):
+    /// see `native_overflow_gate`.
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
 
@@ -104,10 +107,13 @@ pub struct AutoPromptConfig {
     #[serde(default = "default_elicitation_auto_answer_enabled")]
     pub elicitation_auto_answer_enabled: bool,
 
-    /// Countdown before the first-option backstop fires on an unanswered
-    /// decision form. Reasoned answers arriving earlier win.
-    #[serde(default = "default_elicitation_countdown_secs")]
-    pub elicitation_countdown_secs: u64,
+    /// Legacy countdown override before the first-option backstop fires on
+    /// an unanswered decision form. `None` means unset here; the user
+    /// setting `agent.auto_prompt.elicitation_countdown_secs` wins over it,
+    /// and [`DEFAULT_ELICITATION_COUNTDOWN_SECS`] applies when both are
+    /// unset. Read through [`Self::elicitation_countdown_secs`].
+    #[serde(default, deserialize_with = "deserialize_positive_secs")]
+    pub elicitation_countdown_secs: Option<u64>,
 
     /// Slash command / skill dispatched once when an automatic chain stops
     /// with no remaining tasks (plan 023 E, req 6) — e.g. a housekeeping
@@ -225,8 +231,18 @@ fn default_elicitation_auto_answer_enabled() -> bool {
     true
 }
 
-fn default_elicitation_countdown_secs() -> u64 {
-    60
+/// Shared choice-card countdown for every agent when no setting overrides it.
+pub const DEFAULT_ELICITATION_COUNTDOWN_SECS: u64 = 10;
+
+/// A zero or malformed countdown is treated as unset rather than failing the
+/// whole config file, so the next layer (user setting or default) applies.
+fn deserialize_positive_secs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| value.as_u64())
+        .filter(|secs| *secs > 0))
 }
 
 impl Default for AutoPromptConfig {
@@ -245,7 +261,7 @@ impl Default for AutoPromptConfig {
             claude_context_overflow_tokens: default_claude_context_overflow_tokens(),
             housekeeping_command: default_housekeeping_command(),
             elicitation_auto_answer_enabled: default_elicitation_auto_answer_enabled(),
-            elicitation_countdown_secs: default_elicitation_countdown_secs(),
+            elicitation_countdown_secs: None,
             paused: default_paused(),
             max_concurrent_streams: default_max_concurrent_streams(),
             max_active_continuation_threads: default_max_active_continuation_threads(),
@@ -379,8 +395,8 @@ impl AutoPromptConfig {
         let elicitation_countdown_secs =
             std::env::var("ZED_AUTO_PROMPT_ELICITATION_COUNTDOWN_SECS")
                 .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or_else(default_elicitation_countdown_secs);
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|secs| *secs > 0);
 
         let paused = std::env::var("ZED_AUTO_PROMPT_PAUSED")
             .ok()
@@ -417,6 +433,12 @@ impl AutoPromptConfig {
             max_concurrent_streams,
             max_active_continuation_threads,
         }
+    }
+
+    /// The legacy countdown (`auto_prompt.json` or env) or the shared default.
+    pub fn elicitation_countdown_secs(&self) -> u64 {
+        self.elicitation_countdown_secs
+            .unwrap_or(DEFAULT_ELICITATION_COUNTDOWN_SECS)
     }
 
     /// Calculate backoff delay for a given retry count.
@@ -488,9 +510,35 @@ mod tests {
     #[test]
     fn elicitation_auto_answer_defaults() {
         assert!(default_elicitation_auto_answer_enabled());
-        assert_eq!(default_elicitation_countdown_secs(), 60);
+        assert_eq!(DEFAULT_ELICITATION_COUNTDOWN_SECS, 10);
         assert!(AutoPromptConfig::default().elicitation_auto_answer_enabled);
-        assert_eq!(AutoPromptConfig::default().elicitation_countdown_secs, 60);
+        assert_eq!(AutoPromptConfig::default().elicitation_countdown_secs, None);
+        assert_eq!(AutoPromptConfig::default().elicitation_countdown_secs(), 10);
+    }
+
+    #[test]
+    fn elicitation_countdown_legacy_file_value_is_kept() {
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"elicitation_countdown_secs": 60}"#).unwrap();
+        assert_eq!(config.elicitation_countdown_secs, Some(60));
+        assert_eq!(config.elicitation_countdown_secs(), 60);
+
+        let missing: AutoPromptConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.elicitation_countdown_secs(), 10);
+    }
+
+    #[test]
+    fn elicitation_countdown_invalid_values_fall_back_to_default() {
+        for raw in [
+            r#"{"elicitation_countdown_secs": 0}"#,
+            r#"{"elicitation_countdown_secs": -5}"#,
+            r#"{"elicitation_countdown_secs": "ten"}"#,
+            r#"{"elicitation_countdown_secs": null}"#,
+        ] {
+            let config: AutoPromptConfig = serde_json::from_str(raw).unwrap();
+            assert_eq!(config.elicitation_countdown_secs, None, "{raw}");
+            assert_eq!(config.elicitation_countdown_secs(), 10, "{raw}");
+        }
     }
 
     #[test]

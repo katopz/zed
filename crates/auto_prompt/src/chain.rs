@@ -73,6 +73,9 @@ struct ChainState {
     /// A valid `<stop>` already got its one housekeeping pass; the next
     /// `<stop>` in this session halts the chain outright.
     stop_housekeeping_sent: bool,
+    /// A stop without a `## Summary` already got its one re-prompt (i117);
+    /// the next stop without one is accepted and marked.
+    summary_reprompt_sent: bool,
     /// This session's terminal chain already got its one gated-verdict pass
     /// (plan 036 `#OwnerGate` protocol); a second terminal classification in
     /// the same session halts instead of re-asking the reviewer.
@@ -457,6 +460,15 @@ pub fn stop_housekeeping_sent(session_id: &str) -> bool {
 
 pub fn record_stop_housekeeping_sent(session_id: &str) {
     with_chain(session_id, |chain| chain.stop_housekeeping_sent = true);
+}
+
+/// Whether this session's last stop without a Summary was already re-prompted.
+pub fn summary_reprompt_sent(session_id: &str) -> bool {
+    with_chain(session_id, |chain| chain.summary_reprompt_sent)
+}
+
+pub fn set_summary_reprompt_sent(session_id: &str, sent: bool) {
+    with_chain(session_id, |chain| chain.summary_reprompt_sent = sent);
 }
 
 /// Whether this session's terminal chain already got its one gated-verdict

@@ -36,51 +36,129 @@ use crate::ConversationView;
 /// the canonical free-text field when parsing generic form schemas.
 const OTHER_FIELD: &str = "other";
 
+/// How an armed form is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnswerPolicy {
+    /// Native `ask_user` and Claude: a reasoned pick may win before the
+    /// deadline; the first option is the backstop.
+    Reasoned,
+    /// Codex `request_user_input`: wait the full countdown, then submit the
+    /// first displayed option's value. No early answer, no added note.
+    FirstOptionAtDeadline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArmedAnswer {
+    deadline: Instant,
+    /// The option the countdown submits when it expires.
+    planned: Option<String>,
+    policy: AnswerPolicy,
+}
+
 /// Deadline registry for the visible countdown. Keyed by elicitation entry
 /// id (string); armed in `arm_if_enabled`, cleared on
 /// `AcpThreadEvent::ElicitationResponded`. The card reads it on every frame
-/// (the countdown label is animation-driven) so lookups must be cheap.
+/// (the countdown label is animation-driven) so lookups must be cheap. A
+/// dispatch only fires while its own entry is still registered, so clearing
+/// the entry cancels a pending automatic answer.
 static AUTO_ANSWER_DEADLINES: std::sync::RwLock<
-    Option<std::collections::HashMap<String, Instant>>,
+    Option<std::collections::HashMap<String, ArmedAnswer>>,
 > = std::sync::RwLock::new(None);
 
-pub(crate) fn set_deadline(elicitation_id: &ElicitationEntryId, deadline: Instant) {
+fn register(elicitation_id: &ElicitationEntryId, armed: ArmedAnswer) {
     let mut guard = AUTO_ANSWER_DEADLINES
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .get_or_insert_with(Default::default)
-        .insert(elicitation_id.0.to_string(), deadline);
+        .insert(elicitation_id.0.to_string(), armed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_deadline(elicitation_id: &ElicitationEntryId, deadline: Instant) {
+    register(
+        elicitation_id,
+        ArmedAnswer {
+            deadline,
+            planned: None,
+            policy: AnswerPolicy::Reasoned,
+        },
+    );
 }
 
 pub(crate) fn clear_deadline(elicitation_id: &ElicitationEntryId) {
-    if let Ok(mut guard) = AUTO_ANSWER_DEADLINES.write() {
-        if let Some(map) = guard.as_mut() {
-            map.remove(elicitation_id.0.as_ref());
-        }
+    let mut guard = AUTO_ANSWER_DEADLINES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(elicitation_id.0.as_ref());
     }
 }
 
-pub(crate) fn deadline_for(elicitation_id: &ElicitationEntryId) -> Option<Instant> {
+fn armed_for(elicitation_id: &ElicitationEntryId) -> Option<ArmedAnswer> {
     let guard = AUTO_ANSWER_DEADLINES
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .as_ref()
-        .and_then(|map| map.get(elicitation_id.0.as_ref()).copied())
+        .and_then(|map| map.get(elicitation_id.0.as_ref()).cloned())
 }
 
 /// The visible countdown text for an armed elicitation. Pure (takes `now`)
 /// so the card can recompute it every animation frame without hidden state.
 /// `None` when no auto-answer is armed for this elicitation.
 pub(crate) fn countdown_text(elicitation_id: &ElicitationEntryId, now: Instant) -> Option<String> {
-    let deadline = deadline_for(elicitation_id)?;
-    let remaining = deadline.saturating_duration_since(now);
-    Some(if remaining.is_zero() {
-        "auto-answering…".to_string()
-    } else {
-        format!("auto-answer in {}s", remaining.as_secs().max(1))
+    let armed = armed_for(elicitation_id)?;
+    let remaining = armed.deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Some("auto-answering…".to_string());
+    }
+    let seconds = remaining.as_secs_f64().ceil().max(1.0) as u64;
+    Some(match (&armed.planned, armed.policy) {
+        (Some(option), AnswerPolicy::FirstOptionAtDeadline) => {
+            format!("submits “{option}” in {seconds}s")
+        }
+        (Some(option), AnswerPolicy::Reasoned) => {
+            format!("auto-answer in {seconds}s (default “{option}”)")
+        }
+        (None, _) => format!("auto-answer in {seconds}s"),
     })
+}
+
+/// The effective countdown: an explicit user setting
+/// (`agent.auto_prompt.elicitation_countdown_secs`) wins; otherwise a legacy
+/// `auto_prompt.json` or env value; otherwise the shared default. Resolved at
+/// arm time, so a change applies to the next question and an armed one
+/// keeps its deadline.
+pub(crate) fn effective_countdown_secs(
+    config: &auto_prompt::AutoPromptConfig,
+    cx: &gpui::App,
+) -> u64 {
+    let (file, value) = cx.global::<settings::SettingsStore>().get_value_from_file(
+        settings::SettingsFile::User,
+        |content| {
+            content
+                .agent
+                .as_ref()?
+                .fork
+                .0
+                .auto_prompt
+                .as_ref()?
+                .elicitation_countdown_secs
+        },
+    );
+    resolve_countdown_secs(
+        value
+            .filter(|_| file != settings::SettingsFile::Default)
+            .map(|secs| u64::from(secs.get())),
+        config,
+    )
+}
+
+fn resolve_countdown_secs(user_setting: Option<u64>, config: &auto_prompt::AutoPromptConfig) -> u64 {
+    user_setting
+        .unwrap_or_else(|| config.elicitation_countdown_secs())
+        .max(1)
 }
 
 /// The parsed, answerable shape of a form elicitation.
@@ -116,25 +194,34 @@ pub(crate) fn extract_question(
         let acp::ElicitationPropertySchema::String(string_schema) = property else {
             continue;
         };
-        let enum_labels: Vec<String> = string_schema
-            .one_of
-            .as_ref()
-            .map(|options| {
-                options
-                    .iter()
-                    .map(|option| option.value.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .chain(string_schema.enum_values.clone().unwrap_or_default())
-            .collect();
-        if !enum_labels.is_empty() && choice_field.is_none() {
+        // Same order the card displays: titled `oneOf` options when present,
+        // otherwise the untitled `enum` values.
+        let enum_labels: Vec<String> = match &string_schema.one_of {
+            Some(one_of) => one_of.iter().map(|option| option.value.clone()).collect(),
+            None => string_schema.enum_values.clone().unwrap_or_default(),
+        };
+        if !enum_labels.is_empty() {
+            if choice_field.is_some() {
+                // A second question: answering only one would submit an
+                // incomplete form, so leave the whole form to the human.
+                return None;
+            }
             choice_field = Some(field.clone());
             options = enum_labels;
         } else if field == OTHER_FIELD || free_text_field.is_none() {
             free_text_field = Some(field.clone());
         }
+    }
+
+    let answered_fields = [choice_field.as_deref(), free_text_field.as_deref()];
+    let leaves_required_field_empty = form
+        .requested_schema
+        .required
+        .iter()
+        .flatten()
+        .any(|required| !answered_fields.contains(&Some(required.as_str())));
+    if leaves_required_field_empty {
+        return None;
     }
 
     if choice_field.is_none() && free_text_field.is_none() {
@@ -191,6 +278,14 @@ fn build_fallback_response(question: &ElicitationQuestion) -> acp::CreateElicita
             first,
             Some("auto-selected default (countdown expired)"),
         ),
+        None => acp::CreateElicitationResponse::new(acp::ElicitationAction::Decline),
+    }
+}
+
+/// The Codex countdown answer: exactly the first option's value, no note.
+fn build_first_option_response(question: &ElicitationQuestion) -> acp::CreateElicitationResponse {
+    match question.options.first() {
+        Some(first) => build_accept_response(question, first, None),
         None => acp::CreateElicitationResponse::new(acp::ElicitationAction::Decline),
     }
 }
@@ -303,6 +398,47 @@ async fn call_answerer(
     }
 }
 
+/// Codex marks its `request_user_input` forms with
+/// `_meta.codex.autoResolutionMs`; its MCP approvals and sign-in flows do not
+/// carry it and stay manual.
+fn is_codex_user_input(request: &acp::CreateElicitationRequest) -> bool {
+    request
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("codex"))
+        .and_then(|codex| codex.as_object())
+        .is_some_and(|codex| codex.contains_key("autoResolutionMs"))
+}
+
+/// Which policy (if any) answers this form. `None` leaves it manual.
+pub(crate) fn classify(
+    request: &acp::CreateElicitationRequest,
+    from_codex: bool,
+) -> Option<(AnswerPolicy, ElicitationQuestion)> {
+    let question = extract_question(request)?;
+    if !from_codex {
+        return Some((AnswerPolicy::Reasoned, question));
+    }
+    if !is_codex_user_input(request) || question.options.is_empty() {
+        return None;
+    }
+    let acp::ElicitationMode::Form(form) = &request.mode else {
+        return None;
+    };
+    // The first-option answer fills only the choice field.
+    let free_text_required = question.free_text_field.as_ref().is_some_and(|field| {
+        form.requested_schema
+            .required
+            .iter()
+            .flatten()
+            .any(|required| required == field)
+    });
+    if free_text_required {
+        return None;
+    }
+    Some((AnswerPolicy::FirstOptionAtDeadline, question))
+}
+
 /// Arm the auto-answer for a pending elicitation on a thread whose
 /// auto-prompt is enabled. No-op when the feature is disabled in config, the
 /// elicitation is not an answerable form, or there is nothing to answer.
@@ -330,37 +466,47 @@ pub fn arm_if_enabled(
         return;
     }
 
-    let question = thread
+    let from_codex = thread.read(cx).connection().agent_id().0.as_ref() == agent_servers::CODEX_ID;
+    let session_id = thread.read(cx).session_id().clone();
+    let classified = thread
         .read(cx)
         .elicitation(elicitation_id)
         .map(|(_, elicitation)| elicitation)
-        .and_then(|elicitation| extract_question(&elicitation.request));
-    let Some(question) = question else {
-        log::debug!(
-            "[auto_prompt::elicitation_auto_answer] skipping — not an answerable form elicitation"
+        .and_then(|elicitation| classify(&elicitation.request, from_codex));
+    let Some((policy, question)) = classified else {
+        log::info!(
+            "[auto_prompt::elicitation_auto_answer] left manual: elicitation {elicitation_id:?} (session {session_id}, codex {from_codex}) is not an eligible single-choice form"
         );
         return;
     };
 
-    let model = language_model::LanguageModelRegistry::read_global(cx).default_model();
-    let context = last_assistant_text(thread.read(cx));
-    let countdown = Duration::from_secs(config.elicitation_countdown_secs.max(1));
-    log::info!(
-        "[auto_prompt::elicitation_auto_answer] armed for '{}' ({} option(s), countdown {}s, reasoning {})",
-        question.message,
-        question.options.len(),
-        countdown.as_secs(),
-        if model.is_some() {
-            "on"
-        } else {
-            "OFF — backstop only"
+    let model = match policy {
+        AnswerPolicy::Reasoned => {
+            language_model::LanguageModelRegistry::read_global(cx).default_model()
         }
+        AnswerPolicy::FirstOptionAtDeadline => None,
+    };
+    let context = last_assistant_text(thread.read(cx));
+    let countdown = Duration::from_secs(effective_countdown_secs(&config, cx));
+    // Question contents stay out of the log: ids, shape and timing only.
+    log::info!(
+        "[auto_prompt::elicitation_auto_answer] armed elicitation {elicitation_id:?} (session {session_id}, policy {policy:?}, {} option(s), free text {}, countdown {}s, reasoning {})",
+        question.options.len(),
+        question.free_text_field.is_some(),
+        countdown.as_secs(),
+        if model.is_some() { "on" } else { "off" }
     );
     // Register the deadline BEFORE spawning so the countdown label renders
     // on the card's very next frame, not one countdown late.
-    set_deadline(elicitation_id, Instant::now() + countdown);
+    let armed = ArmedAnswer {
+        deadline: Instant::now() + countdown,
+        planned: question.options.first().cloned(),
+        policy,
+    };
+    register(elicitation_id, armed.clone());
     let elicitation_id = elicitation_id.clone();
     let thread = thread.clone();
+    let thread_view = thread_view.downgrade();
 
     cx.spawn(async move |_view, cx| {
         let background = cx.background_executor().clone();
@@ -387,15 +533,13 @@ pub fn arm_if_enabled(
                 future::Either::Left((Some(answer), _)) => {
                     let choice = answer.choice.unwrap_or_default();
                     if question.options.contains(&choice) {
-                        log::warn!(
-                            "[auto_prompt::elicitation_auto_answer] Auto-answered '{}': {}",
-                            question.message,
-                            choice
+                        log::info!(
+                            "[auto_prompt::elicitation_auto_answer] reasoned answer for elicitation {elicitation_id:?}"
                         );
                         build_accept_response(&question, &choice, answer.reason.as_deref())
                     } else {
                         log::warn!(
-                            "[auto_prompt::elicitation_auto_answer] Reasoner picked unknown option '{choice}' — falling back to first option"
+                            "[auto_prompt::elicitation_auto_answer] reasoner picked an unknown option for elicitation {elicitation_id:?} — falling back to the first option"
                         );
                         build_fallback_response(&question)
                     }
@@ -404,27 +548,40 @@ pub fn arm_if_enabled(
                 // then auto-select the first option.
                 future::Either::Left((None, countdown_future)) => {
                     countdown_future.await;
-                    log::warn!(
-                        "[auto_prompt::elicitation_auto_answer] Countdown expired without a reasoned answer — auto-selecting first option"
-                    );
-                    build_fallback_response(&question)
+                    match policy {
+                        AnswerPolicy::FirstOptionAtDeadline => build_first_option_response(&question),
+                        AnswerPolicy::Reasoned => build_fallback_response(&question),
+                    }
                 }
                 // Countdown expired while reasoning was still running: don't
                 // wait longer; the job is stuck meanwhile.
-                future::Either::Right(_) => {
-                    log::warn!(
-                        "[auto_prompt::elicitation_auto_answer] Countdown expired before reasoning finished — auto-selecting first option"
-                    );
-                    build_fallback_response(&question)
-                }
+                future::Either::Right(_) => build_fallback_response(&question),
             }
         };
+
+        // Eligibility is rechecked at dispatch: an answer, cancel or
+        // replacement cleared our entry; the user disabled Auto-Prompt; or
+        // the user started filling the form in.
+        let still_armed = armed_for(&elicitation_id).as_ref() == Some(&armed);
+        let still_eligible = thread_view
+            .read_with(cx, |thread_view, cx| {
+                thread_view.fork.auto_prompt_enabled
+                    && thread_view.elicitation_form_untouched(&elicitation_id, cx)
+            })
+            .unwrap_or(false);
+        clear_deadline(&elicitation_id);
+        if !still_armed || !still_eligible {
+            log::info!(
+                "[auto_prompt::elicitation_auto_answer] not dispatching elicitation {elicitation_id:?}: armed {still_armed}, eligible {still_eligible}"
+            );
+            return;
+        }
 
         thread.update(cx, |thread, cx| {
             thread.respond_to_elicitation(&elicitation_id, response, cx);
         });
         log::info!(
-            "[auto_prompt::elicitation_auto_answer] Auto-answer dispatched for elicitation {elicitation_id:?}"
+            "[auto_prompt::elicitation_auto_answer] auto-answer dispatched for elicitation {elicitation_id:?}"
         );
     })
     .detach();

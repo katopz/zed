@@ -9449,12 +9449,50 @@ fn ai_page(cx: &App) -> SettingsPage {
         })]
     }
 
+    fn auto_prompt_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader("Auto-Prompt"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Choice Countdown (seconds)",
+                description: "On threads with Auto-Prompt enabled, how long a choice card waits for your answer before its first option (usually the recommended one) is submitted and the turn continues. Applies to every agent. A countdown already on screen keeps its deadline.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.auto_prompt.elicitation_countdown_secs"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent
+                            .as_ref()?
+                            .fork
+                            .0
+                            .auto_prompt
+                            .as_ref()?
+                            .elicitation_countdown_secs
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .fork
+                            .0
+                            .auto_prompt
+                            .get_or_insert_default()
+                            .elicitation_countdown_secs = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     SettingsPage {
         title: "AI",
         items: concat_sections!(
             @vec,
             general_section(),
             agent_configuration_section(cx),
+            auto_prompt_section(),
             edit_prediction_language_settings_section(),
             edit_prediction_display_sub_section(),
         )

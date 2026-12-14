@@ -4232,6 +4232,92 @@ async fn bare_mail_turn_over_the_gate_owes_the_overflow_summary(cx: &mut gpui::T
     });
 }
 
+/// i117: a stop whose turn wrote no `## Summary` (here a bare tool-result
+/// tail) gets one same-thread request for it; the next such stop is accepted
+/// and marked instead of standing as a clean stop.
+#[gpui::test]
+async fn stop_without_summary_reprompts_once_then_stops(cx: &mut gpui::TestAppContext) {
+    use agent_client_protocol::schema::v1 as acp_v1;
+
+    let project = crate::chain::test_project(cx).await;
+    let thread = crate::chain::stub_thread_from_steps(vec![None], &project, cx).await;
+    thread.update(cx, |thread, cx| {
+        thread.push_user_content_block(None, "fix the parser".into(), cx);
+        thread
+            .upsert_tool_call(
+                acp_v1::ToolCall::new("grep", "rg parser")
+                    .kind(acp_v1::ToolKind::Search)
+                    .status(acp_v1::ToolCallStatus::Completed),
+                cx,
+            )
+            .expect("tool call upsert");
+    });
+    let session = thread.read_with(cx, |thread, _| thread.session_id().to_string());
+
+    let first = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
+    match first {
+        AutoPromptDecision::DispatchNow(action) => {
+            assert_eq!(action.next_prompt, MISSING_SUMMARY_PROMPT);
+            assert!(!action.force_new_thread, "the Summary is asked on the same thread");
+        }
+        other => panic!("expected the Summary re-prompt, got {other:?}"),
+    }
+    assert!(crate::chain::summary_reprompt_sent(&session));
+
+    let second = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
+    assert!(
+        matches!(second, AutoPromptDecision::NoAction),
+        "the second stop without a Summary is accepted, got {second:?}"
+    );
+    assert!(
+        !crate::chain::summary_reprompt_sent(&session),
+        "the marker resets the guard for the next turn"
+    );
+}
+
+/// i117: a stop that does carry the Summary never takes the re-prompt path.
+#[gpui::test]
+async fn stop_with_summary_skips_the_summary_guard(cx: &mut gpui::TestAppContext) {
+    let project = crate::chain::test_project(cx).await;
+    // The Proceed path goes on to the model lookup.
+    cx.update(language_model::LanguageModelRegistry::test);
+    let thread = crate::chain::stub_thread_from_steps(vec![None], &project, cx).await;
+    thread.update(cx, |thread, cx| {
+        thread.push_user_content_block(None, "fix the parser".into(), cx);
+        thread.push_assistant_content_block(
+            "Patched it.\n\n## Summary\n(1) task\n(3) What remains: run clippy".into(),
+            false,
+            cx,
+        );
+    });
+    let session = thread.read_with(cx, |thread, _| thread.session_id().to_string());
+    crate::chain::set_summary_reprompt_sent(&session, true);
+
+    let decision = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
+    if let AutoPromptDecision::DispatchNow(action) = &decision {
+        assert_ne!(action.next_prompt, MISSING_SUMMARY_PROMPT);
+    }
+    assert!(
+        !crate::chain::summary_reprompt_sent(&session),
+        "a Summary clears the pending re-prompt"
+    );
+}
+
+#[test]
+fn overflow_gate_fits_openai_and_reported_windows() {
+    // Codex runs OpenAI models with a 258k window: a 320k configured gate
+    // must fork at 256k.
+    assert_eq!(overflow_gate_for(320_000, true, None), OPENAI_CONTEXT_OVERFLOW_TOKENS);
+    assert_eq!(overflow_gate_for(200_000, true, None), 200_000);
+    // A reported window caps any agent on this path, with headroom.
+    assert_eq!(overflow_gate_for(320_000, false, Some(258_000)), 256_000);
+    assert_eq!(overflow_gate_for(320_000, true, Some(272_000)), 256_000);
+    // Large windows and missing or bogus sizes leave the configured gate.
+    assert_eq!(overflow_gate_for(320_000, false, Some(1_000_000)), 320_000);
+    assert_eq!(overflow_gate_for(320_000, false, None), 320_000);
+    assert_eq!(overflow_gate_for(320_000, false, Some(0)), 320_000);
+}
+
 #[test]
 fn census_line_rides_inside_the_provenance_block() {
     // Issue 124: the successor sees the census at handoff, and the next hop's
