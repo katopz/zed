@@ -53,6 +53,14 @@ pub fn staged_source(command: &str) -> Option<String> {
 pub struct Fire {
     pub at: String,
     pub pid: u32,
+    /// sprint!509 — the poisoner's full command line at contender-snapshot
+    /// time, so a ledger replay names the process (the 12-14 rsync kill was
+    /// attributed to a BOX IP because the mails rotated the only record
+    /// carrying args; `Poison.command` dies with the mail, `Fire.command`
+    /// survives in the persisted ledger). `None` = the poisoner died before
+    /// the snapshot or its command line read empty (the pre-509 records).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -82,6 +90,7 @@ impl FireLedger {
                 entry.fires.push(Fire {
                     at: poison.at.clone(),
                     pid: poison.pid,
+                    command: poison.command.clone(),
                 });
             }
         }
@@ -380,5 +389,24 @@ mod tests {
     fn a_described_poisoner_carries_source_ancestry_and_the_staged_flag() {
         let text = describe(&fire(12, "x", Some("from 192.168.10.1")));
         assert!(text.starts_with("python3 (pid 12, from 192.168.10.1, via sshd(10) > zsh(11) > python3(12), STAGED SOURCE"), "{text}");
+    }
+
+    /// sprint!509 — the fire ledger carries the poisoner's command line so a
+    /// ledger replay names the process (the 12-14 rsync kill was attributed
+    /// to a box IP because the mails rotated the only args-carrying record).
+    #[test]
+    fn a_fire_persists_the_poisoner_command_line() {
+        let mut ledger = FireLedger::default();
+        ledger.record(
+            &[fire(71608, "2026-12-14T15:17:45Z", Some("from 100.111.186.76"))],
+            "2026-12-14T15:17:45Z",
+        );
+        let entry = &ledger.0["from 100.111.186.76"];
+        assert_eq!(entry.fires.len(), 1);
+        assert_eq!(entry.fires[0].pid, 71608);
+        assert_eq!(
+            entry.fires[0].command.as_deref(),
+            Some("python3 /tmp/gguf_scan.py 12")
+        );
     }
 }
