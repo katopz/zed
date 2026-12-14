@@ -9992,6 +9992,43 @@ pub(crate) mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_initial_content_profile_attaches_to_the_native_thread(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        // i130: a continuation successor's profile rides the initial content;
+        // the attach must actually reach the native thread (a silent skip here
+        // minted decide-only tool-less lanes in restricted workspaces).
+        let fs = FakeFs::new(cx.executor());
+        let server = cx.update(|cx| {
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            let thread_store = cx.new(|cx| ThreadStore::new(cx));
+            NativeAgentServer::new(fs, thread_store)
+        });
+        let initial_content = AgentInitialContent::ContentBlock {
+            blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                "continue from summary",
+            ))],
+            auto_submit: false,
+            auto_prompt_enabled: Some(true),
+            profile_id: Some(agent_settings::builtin_profiles::MINIMAL.to_string()),
+        };
+        let (conversation_view, _cx) =
+            setup_conversation_view_with_initial_content(server, initial_content, cx).await;
+
+        let native_thread = conversation_view
+            .read_with(_cx, |view, cx| view.as_native_thread(cx))
+            .expect("native thread for the session");
+        native_thread.read_with(_cx, |thread, _| {
+            assert_eq!(
+                thread.profile().as_str(),
+                agent_settings::builtin_profiles::MINIMAL,
+                "the initial content's profile must attach to the native thread"
+            );
+        });
+    }
+
     async fn setup_conversation_view_with_initial_content(
         agent: impl AgentServer + 'static,
         initial_content: AgentInitialContent,

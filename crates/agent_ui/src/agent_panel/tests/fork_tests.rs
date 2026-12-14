@@ -918,6 +918,7 @@ fn mail_snapshot(session: &str, generating: bool) -> agent::MailSessionSnapshot 
         turn_failed: false,
         waiting_for_mail: false,
         background_work: 0,
+        background_work_summary: None,
     }
 }
 
