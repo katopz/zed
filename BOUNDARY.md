@@ -49,7 +49,15 @@ rig's agent sessions. Upstream base plus a local feature lane maintained on
   siblings, undeclared path deps fail — issue 095); + dead external-session
   relaunch (hook-written `sessions/<id>.json` record; the `zed-wake` tick
   queues a bounded headless `claude --resume` for a fired self-wake whose
-  session has no live claimer — issue 096)
+  session has no live claimer — issue 096); + the rig seat model (issue 139:
+  every booking declares a 5-core default ask; a per-rig Shared-only reserve
+  (`min(5, 20%)` of cores) keeps an instant-start slice for exclusives; a
+  `--load-invariant` Exclusive keeps the seat + the foreign-poison defense
+  and LENDS the rest of the box to managed Shared work, while a plain
+  Exclusive keeps the full-drain timing contract; per-rig `max_shared_seats`
+  (default 5) caps the shared pool; spawn injects thread-cap env vars from
+  `--cores` on shared/LI bookings only; queued-job seat reclass via
+  `rig set --cores/--mem/--lane/--load-invariant/--gpu-serial`)
 - rig panel + fleet surfaces — `crates/rig_panel` (job/mail/log sections + the
   Boss section: watchdog heartbeat, tracked incidents with next gated action,
   recent-actions feed, open-work snapshot; issue 091) and the thread-status

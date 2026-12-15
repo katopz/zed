@@ -1,0 +1,26 @@
+# 041 — rig seat model: 5-core shared seats, reserved exclusive headroom, load-invariant lending
+
+**Status:** LANDED 2026-12-15 — implementation + live acceptance in the same arc; the working record is `.issues/139_rig_seat_model_5core_shared_lending.md` (verdict trail, task boxes, T9 pass rows). This doc is the short permanent pointer; the issue carries the detail.
+
+## What shipped
+
+`crates/agent_mail` admission + spawn + CLI (commits `c4d2d44a31` impl, `4bcc98988f`/`74e13ecc8d`/`a338b4965c` records; binaries swapped bin-only atomic-rename on amo + bmo, 2026-12-15):
+
+- **5-core default ask** — `rig run --cores` default 1.0 → 5.0 (grandfather: queued specs keep their recorded needs via serde defaults).
+- **Shared-only reserve** — `fits()` refuses the last `min(5.0, cores*20%)` cores while the exclusive lane is FREE; an Exclusive consumes the reserve (instant start, no drain wait). No double-count: while an exclusive RUNS the reserve releases to Shared (bmo lends 25, never 20). Mirrored in `blocking_axis`, `pick_rig`, the move gate.
+- **Load-invariant lending** — `--exclusive --load-invariant` keeps the seat (lane serialization + foreign-poison auto-cancel) and DROPS the quiet requirement: managed Shared jobs admit beside it; it starts into the reserve beside them. Plain Exclusive = full drain, verbatim timing contract. Serde-default fields, never a `Lane` variant (old binaries decode absent).
+- **Drain-before-plain-exclusive** — a plain exclusive at the queue head stops LONG Shared starts; short backfill (T7c) stays; running jobs finish, never killed; wait bounded by `--timeout`s.
+- **Thread caps** — spawn injects `CARGO_BUILD_JOBS/RAYON/OMP/VECLIB/OPENBLAS/MKL = floor(--cores)`, `MAKEFLAGS=-jN`, on Shared + LI bookings only (never plain Exclusive); submitter-set vars win; `--no-cap` opts out; caps logged (`# thread-caps:` header) + recorded in `RunEnvironment.thread_caps`.
+- **GpuSerial** — one gpu-serial seat at a time beside Shared CPU flow; requires explicit `--gpu-mem > 0`.
+- **Reclass** — `rig set-local --cores/--mem/--shared|--exclusive/--load-invariant/--gpu-serial` on QUEUED jobs (cross-box `rig set` wire stays seats=false for old-binary compat; JobAction::Set widening = the known small follow-up).
+
+## Live acceptance (T9, measured on bmo 2026-12-15)
+
+- 5-job pack: LI seat + 4 Shared concurrent (grandfathered press, i705 chunk3 at the shared/3-core posture, two probes); thread-caps headers + `environment.thread_caps` recorded; `quiet_at_start: false` on the LI seat.
+- LI seat took POISONED ×1 (unattributed local cargo wave, argv captured per sprint!509), decide-window KEPT, kept lending while struck.
+- Reclass round trip on a live queued spec (5.0→3.0→5.0); wrong-lane reclass refused typed.
+- Downstream: the i1332 lane measured its scaling knee (c\*=8) THROUGH the seat model and re-booked its six 2d4h arms `--shared --cores 8 --est 12h` — ≈264 box-hours returned to multiplexing.
+
+## Not in this landing (tracked in 139)
+
+JobAction::Set widening (remote seat reclass), T8 mis-classification hint (GPU-aware), running-job reclass, 4090/m3 binary swaps at next sync.
