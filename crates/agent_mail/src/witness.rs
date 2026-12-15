@@ -157,7 +157,8 @@ fn probe(repo: &Path, sha: &str) -> Finding {
             .map(|out| {
                 out.lines()
                     .map(str::trim)
-                    .filter(|name| !name.is_empty() && !name.ends_with("/HEAD"))
+                    // `origin/HEAD` shortens to a bare `origin`: real branches carry a `/`.
+                    .filter(|name| name.contains('/') && !name.ends_with("/HEAD"))
                     .map(str::to_string)
                     .collect()
             })
@@ -265,6 +266,15 @@ mod tests {
         let head = head.trim();
         // A fake remote-tracking ref makes HEAD "pushed".
         git(root, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+        // origin/HEAD shortens to a bare `origin`; it must not list as a branch.
+        git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/develop",
+            ],
+        );
         let mut phantom = String::from("0badc0de");
         if head == phantom {
             phantom = "0badc0df".into();
@@ -272,7 +282,7 @@ mod tests {
         let body = format!("origin/develop tip is {head}; {phantom} was pushed and erased");
         let text = footer(&body, root).expect("witnessed");
         assert!(
-            text.contains(&format!("{head} commit, on origin/develop")),
+            text.contains(&format!("{head} commit, on origin/develop\n")),
             "{text}"
         );
         assert!(text.contains(&format!("{phantom} MISSING")), "{text}");
