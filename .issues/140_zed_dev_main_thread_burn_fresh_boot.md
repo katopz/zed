@@ -47,3 +47,14 @@ Anywhere the restart receipt says the killed sessions were "all idle" at quit, t
 - [ ] Fold the timing bracket (owner-held).
 - [ ] Capture a symbolicated sample (local dev build or dSYM) to name the cycle's functions; check the loop against the known effect/notify re-arm classes (gpui effect scheduling re-firing itself).
 - [ ] Upstream filing (github.com/zed-industries/zed) once the cycle is named — the owner holds the draft's data set; the filing lane files from this row + corrected wording if the draft has not arrived by the 12:00Z wake turn.
+
+## Fold 2026-12-15 — the two prior samples + the timing bracket (owner@m3, verdict b8498da5 evidence set)
+
+Folded verbatim from the preserved draft (~/.agent-mail/zed_burn_issue_draft.txt):
+
+    BODY:
+    - Instance A (pid 54472, Dec 11 i127-era dev build): 85-96% of one core CONTINUOUSLY 3.5h+, state R, all children idle; sample preserved at ~/.agent-mail/zed_54472_sample.txt — the burn is the main queue draining a self-rescheduling dispatch source into a repeating zed-internal frame cycle; the editor was nominally idle.
+    - REPRODUCED on fresh instance B: 55.2% R at +1:08, 63.1% at +5:15, NOT decaying (start-up indexing ruled out); killed per pre-registered condition, host left without Zed Dev running.
+    - Impact: agent-session-host posture on a shared build rig taxes an exclusive-quiet-window venue continuously (load avg held 8+); two merge gates poisoned + cancelled before the cause was found.
+    - Offer: full thread sample + spindump of a fresh repro on request.
+    - TIMING BRACKET (boss cross-check): instance A had been up 3h28m with the burn continuous the whole observed window; instance B re-entered the burn within ~1h of fresh boot (55% by +1:08) — so the defect triggers within ~1h of start AND sustains 3h+. This kills any long-lived-session-state theory: it is a START-PATH defect (start-up indexing itself was also ruled out — the spike does not decay). The two samples bracket the trigger window.
