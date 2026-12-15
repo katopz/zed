@@ -6,7 +6,10 @@
 //! ACTIVE ones (generating, a pending auto-prompt continuation, a queued fork)
 //! are priced against the cap: a thread asleep on a future wake or an awaited
 //! rig job burns nothing until its trigger fires, and pricing it walled boxes
-//! at "11 armed / cap 3" with nothing spinning (issue 127).
+//! at "11 armed / cap 3" with nothing spinning (issue 127). Only Zed-native
+//! top-level threads are priced: the cap protects the GLM window, so
+//! subagents (any model) and external agents are listed as excluded and
+//! never counted (issue 138).
 //!
 //! The census spans every agent panel in the process — each Zed window has
 //! its own panel, and per-panel censuses let two windows each admit under one
@@ -23,7 +26,7 @@
 use std::collections::HashSet;
 
 use agent_client_protocol::schema::v2 as acp;
-use agent_mail::census::{ArmSignals, ArmedThread, Census};
+use agent_mail::census::{ArmSignals, ArmedThread, Census, PriceClass};
 use gpui::{AnyWindowHandle, App, AppContext as _, Entity, EntityId, Global, WeakEntity};
 
 use super::AutoPromptState;
@@ -124,7 +127,15 @@ pub(crate) fn armed_thread(
     if !signals.is_armed() {
         return None;
     }
-    let thread = thread_view.read(cx).thread.read(cx);
+    let view = thread_view.read(cx);
+    let thread = view.thread.read(cx);
+    // Issue 138: classified here, partitioned by `Census::new` — subagents
+    // reach a conversation view only through future layout changes, and the
+    // price law must not depend on that structure.
+    let class = PriceClass::of(
+        thread.parent_session_id().is_some(),
+        view.as_native_connection(cx).is_some(),
+    );
     Some(ArmedThread {
         session: thread.session_id().to_string(),
         title: thread
@@ -132,6 +143,7 @@ pub(crate) fn armed_thread(
             .map(|title| title.to_string())
             .unwrap_or_default(),
         signals,
+        class,
         window,
     })
 }
@@ -151,8 +163,15 @@ fn process_armed(skip_view: Option<EntityId>, cx: &App) -> Vec<ArmedThread> {
 
 /// [`process_armed`] for a gate, which may run before any panel registered
 /// (tests, first frame): falls back to the deciding view's own panel.
-fn others_armed(conversation_view: &ConversationView, skip_view: EntityId, cx: &App) -> Vec<ArmedThread> {
-    if cx.try_global::<CensusPanels>().is_some_and(|panels| !panels.0.is_empty()) {
+fn others_armed(
+    conversation_view: &ConversationView,
+    skip_view: EntityId,
+    cx: &App,
+) -> Vec<ArmedThread> {
+    if cx
+        .try_global::<CensusPanels>()
+        .is_some_and(|panels| !panels.0.is_empty())
+    {
         return process_armed(Some(skip_view), cx);
     }
     conversation_view
@@ -184,12 +203,13 @@ struct GateView {
 }
 
 fn gate_view(conversation_view: &ConversationView, skip_view: EntityId, cx: &App) -> GateView {
-    let armed = others_armed(conversation_view, skip_view, cx);
-    let breakdown = agent_mail::census::breakdown(&armed);
-    GateView {
-        census: Census::new(armed, auto_prompt::continuation_cap(), chrono::Utc::now().timestamp()),
-        breakdown,
-    }
+    let census = Census::new(
+        others_armed(conversation_view, skip_view, cx),
+        auto_prompt::continuation_cap(),
+        chrono::Utc::now().timestamp(),
+    );
+    let breakdown = census.breakdown();
+    GateView { census, breakdown }
 }
 
 /// Stop-time gate: at the cap, an automatic stop parks instead of deciding,
@@ -219,7 +239,14 @@ pub(super) fn park_stop_over_cap(
     let census_line = view.census.provenance_line();
     let session_id = thread.read(cx).session_id().to_string();
     if !view.census.at_or_over_cap() {
-        journal_in_background("stop", "admitted", census_line, session_id, view.breakdown, cx);
+        journal_in_background(
+            "stop",
+            "admitted",
+            census_line,
+            session_id,
+            view.breakdown,
+            cx,
+        );
         return false;
     }
     log::warn!(
@@ -241,7 +268,14 @@ pub(super) fn park_stop_over_cap(
         })
         .detach();
     }
-    journal_in_background("stop", "parked", census_line, session_id, view.breakdown, cx);
+    journal_in_background(
+        "stop",
+        "parked",
+        census_line,
+        session_id,
+        view.breakdown,
+        cx,
+    );
     true
 }
 
@@ -357,7 +391,14 @@ pub(crate) fn plan_sweep(
 }
 
 /// Every thread view across the panels, with its session and window.
-fn all_thread_views(cx: &App) -> Vec<(acp::SessionId, Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
+fn all_thread_views(
+    cx: &App,
+) -> Vec<(
+    acp::SessionId,
+    Entity<ThreadView>,
+    Entity<AgentPanel>,
+    AnyWindowHandle,
+)> {
     let mut found = Vec::new();
     for (panel, window) in live_panels(cx) {
         for view in panel.read(cx).conversation_views() {
@@ -404,7 +445,10 @@ fn sweep(census: &Census, cx: &mut App) {
         &toggled,
     ) {
         SweepPlan::Hold => {
-            let hold = if census.dormant_count() > 0 && census.armed_count() >= census.cap as usize && census.cap > 0 {
+            let hold = if census.dormant_count() > 0
+                && census.armed_count() >= census.cap as usize
+                && census.cap > 0
+            {
                 Some("hold-dormant")
             } else {
                 None
@@ -418,7 +462,7 @@ fn sweep(census: &Census, cx: &mut App) {
                     hold,
                     census_line,
                     String::new(),
-                    agent_mail::census::breakdown(&census.armed),
+                    census.breakdown(),
                     cx,
                 );
             }
@@ -429,7 +473,9 @@ fn sweep(census: &Census, cx: &mut App) {
     };
     cx.default_global::<LastSweepHold>().0 = None;
     for session_id in targets {
-        if let Some((_, thread_view, panel, _)) = views.iter().find(|(session, ..)| *session == session_id) {
+        if let Some((_, thread_view, panel, _)) =
+            views.iter().find(|(session, ..)| *session == session_id)
+        {
             thread_view.update(cx, |thread_view, cx| {
                 thread_view.fork.auto_prompt_enabled = enable;
                 if !enable
@@ -446,7 +492,9 @@ fn sweep(census: &Census, cx: &mut App) {
                 }
                 cx.notify();
             });
-            panel.update(cx, |panel, _| panel.record_auto_prompt_choice(session_id.clone(), enable));
+            panel.update(cx, |panel, _| {
+                panel.record_auto_prompt_choice(session_id.clone(), enable)
+            });
         }
         let toggled = cx.default_global::<CapToggledThreads>();
         if enable {
@@ -463,7 +511,7 @@ fn sweep(census: &Census, cx: &mut App) {
             if enable { "re-enabled" } else { "switched-off" },
             census_line.clone(),
             session_id.to_string(),
-            agent_mail::census::breakdown(&census.armed),
+            census.breakdown(),
             cx,
         );
     }
@@ -472,7 +520,10 @@ fn sweep(census: &Census, cx: &mut App) {
 /// A blocked successor to resubmit this tick: under the cap, the oldest
 /// never-sent thread whose editor still holds the blocked banner. One per
 /// tick, so each resubmission sees a fresh census.
-fn recovery_target(census: &Census, cx: &App) -> Option<(Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
+fn recovery_target(
+    census: &Census,
+    cx: &App,
+) -> Option<(Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
     if census.cap > 0 && census.at_or_over_cap() {
         return None;
     }
@@ -579,7 +630,9 @@ pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::As
                 thread_view.send(window, cx);
                 thread_view.thread.read(cx).session_id().clone()
             });
-            panel.update(cx, |panel, _| panel.record_auto_prompt_choice(session_id.clone(), true));
+            panel.update(cx, |panel, _| {
+                panel.record_auto_prompt_choice(session_id.clone(), true)
+            });
             session_id
         });
         match resubmitted {
@@ -598,7 +651,9 @@ pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::As
                     )
                 });
             }
-            Err(error) => log::warn!("[auto_prompt] blocked successor resubmission failed: {error:#}"),
+            Err(error) => {
+                log::warn!("[auto_prompt] blocked successor resubmission failed: {error:#}")
+            }
         }
     }
     cx.background_spawn(async move { auto_prompt::publish_census(&census) })
@@ -640,7 +695,10 @@ mod tests {
             plan_sweep(2, 0, 3, Vec::new(), &toggled),
             SweepPlan::Enable(session("a"))
         );
-        assert_eq!(plan_sweep(2, 0, 3, Vec::new(), &HashSet::new()), SweepPlan::Hold);
+        assert_eq!(
+            plan_sweep(2, 0, 3, Vec::new(), &HashSet::new()),
+            SweepPlan::Hold
+        );
     }
 
     #[test]

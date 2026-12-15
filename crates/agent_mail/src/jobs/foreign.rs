@@ -398,7 +398,11 @@ mod tests {
     fn a_fire_persists_the_poisoner_command_line() {
         let mut ledger = FireLedger::default();
         ledger.record(
-            &[fire(71608, "2026-12-14T15:17:45Z", Some("from 100.111.186.76"))],
+            &[fire(
+                71608,
+                "2026-12-14T15:17:45Z",
+                Some("from 100.111.186.76"),
+            )],
             "2026-12-14T15:17:45Z",
         );
         let entry = &ledger.0["from 100.111.186.76"];

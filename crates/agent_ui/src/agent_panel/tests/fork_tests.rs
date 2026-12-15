@@ -730,6 +730,10 @@ async fn test_stream_cap_defers_background_continuation_until_slot_frees(cx: &mu
     // production panels are registered at startup).
     let (session_a, _id_a) =
         open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    // Stub threads are external agents, which the continuation cap never
+    // prices (issue 138), so nothing parks A's stop any more: A must not
+    // auto-continue, or ending its turn would not free the slot under test.
+    disable_auto_prompt_on_active_thread(&panel, &mut cx);
     let (_session_b, _id_b) =
         open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
     let (session_c, _id_c) =
@@ -1061,6 +1065,35 @@ async fn test_fork_queued_thread_not_cleaned_up(cx: &mut TestAppContext) {
         assert!(
             !panel.retained_threads.contains_key(&thread_id_b),
             "once the fork is gone, the idle thread is cleanable again"
+        );
+    });
+}
+
+/// Issue 138: the continuation cap prices only Zed-native top-level threads.
+/// Generating external (stub ACP) threads are seen by the census but never
+/// occupy a cap slot, so a reviewer fleet cannot stand a box down.
+#[gpui::test]
+async fn test_continuation_census_never_prices_external_threads(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    let connection = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id("loadable-stub".into())
+        .with_telemetry_id("loadable-stub".into());
+    for _ in 0..3 {
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    }
+
+    panel.read_with(&cx, |panel, cx| {
+        let seen = panel.continuation_census(cx, None, 1);
+        assert_eq!(seen.len(), 3, "the census still sees every armed thread");
+        let census = agent_mail::census::Census::new(seen, 3, 0);
+        assert_eq!(census.active_count(), 0);
+        assert_eq!(census.excluded_external, 3);
+        assert!(!census.at_or_over_cap());
+        assert!(
+            census
+                .provenance_line()
+                .ends_with("(+3 external · 0 subagent not priced)")
         );
     });
 }

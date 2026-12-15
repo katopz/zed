@@ -57,14 +57,14 @@ use overflow::{
     cutoff_context_full_outcome, max_tokens_context_window_full, output_bloat_directive,
     overflow_backoff_exhausted,
 };
-pub(crate) use remaining_work::{
-    STOP_KEYWORD, housekeeping_continuation, message_requests_stop, stop_keyword_violation_prompt,
-    stop_keyword_violation_section, verdict_pass_continuation, with_advisory_next_actions,
-};
 use remaining_work::{
     MISSING_SUMMARY_PROMPT, SummaryContinuation, SummaryGuard, detect_remaining_work,
     extract_summary_next_steps, is_auto_prompt_summary_response, looks_like_voluntary_summary,
     stop_summary_verdict, summary_guard,
+};
+pub(crate) use remaining_work::{
+    STOP_KEYWORD, housekeeping_continuation, message_requests_stop, stop_keyword_violation_prompt,
+    stop_keyword_violation_section, verdict_pass_continuation, with_advisory_next_actions,
 };
 
 /// Verdict for a keyword stop, shared by all three decision paths
@@ -468,7 +468,7 @@ pub fn with_census_line(prompt: &str, census_line: &str) -> String {
         .find("\n\n")
         .map_or(prompt.len(), |offset| stamp_start + offset);
     format!(
-        "{}\n> **Fleet census:** {census_line} at handoff — re-check live; only ACTIVE threads count — dormant wake/job waiters never block (AGENTS.md).{}",
+        "{}\n> **Fleet census:** {census_line} at handoff — re-check live; only ACTIVE Zed-native top-level threads count — dormant wake/job waiters, subagents and external agents never block (AGENTS.md).{}",
         &prompt[..block_end],
         &prompt[block_end..]
     )

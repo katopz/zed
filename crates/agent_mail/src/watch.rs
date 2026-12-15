@@ -2281,7 +2281,7 @@ fn defer_refires_over_cap(mailroom: &Mailroom, wakes: Vec<Incident>) -> Vec<Inci
             "deferred",
             &census.provenance_line(),
             &incident.fingerprint,
-            &crate::census::breakdown(&census.armed),
+            &census.breakdown(),
         ) {
             eprintln!("[watch] census journal write failed: {error:#}");
         }

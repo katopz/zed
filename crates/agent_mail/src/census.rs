@@ -72,12 +72,39 @@ impl ArmSignals {
     }
 }
 
+/// Which budget an armed thread burns (issue 138). The cap protects the GLM
+/// account's usage window, so only Zed-native top-level threads are priced.
+/// Subagents are never priced for any model — their fan-out is governed per
+/// parent by the stream cap — and external agents (Claude Code reviewers,
+/// custom ACP agents) bill other accounts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceClass {
+    #[default]
+    Priced,
+    External,
+    Subagent,
+}
+
+impl PriceClass {
+    /// A subagent is never priced even on a native connection.
+    pub fn of(is_subagent: bool, is_native: bool) -> Self {
+        match (is_subagent, is_native) {
+            (true, _) => Self::Subagent,
+            (false, false) => Self::External,
+            (false, true) => Self::Priced,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmedThread {
     pub session: String,
     #[serde(default)]
     pub title: String,
     pub signals: ArmSignals,
+    #[serde(default)]
+    pub class: PriceClass,
     /// The Zed window whose agent panel hosts the thread (issue 127: two
     /// windows used to publish rival partial censuses).
     #[serde(default)]
@@ -86,7 +113,12 @@ pub struct ArmedThread {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Census {
+    /// Priced (Zed-native top-level) armed threads only.
     pub armed: Vec<ArmedThread>,
+    /// Armed threads seen but never priced (issue 138), kept so a stand-down
+    /// stays explainable from the snapshot and journal.
+    #[serde(default)]
+    pub excluded: Vec<ArmedThread>,
     /// `0` = unlimited.
     pub cap: u32,
     /// Unix seconds.
@@ -97,18 +129,39 @@ pub struct Census {
     pub active: usize,
     #[serde(default)]
     pub dormant: usize,
+    #[serde(default)]
+    pub excluded_external: usize,
+    #[serde(default)]
+    pub excluded_subagent: usize,
 }
 
 impl Census {
-    pub fn new(armed: Vec<ArmedThread>, cap: u32, at: i64) -> Self {
-        let active = armed.iter().filter(|thread| thread.signals.is_active()).count();
+    /// Partitions `seen` by [`PriceClass`]: this is the one seam every gate,
+    /// the sweep and the published snapshot read, so none of them can price
+    /// an external or subagent thread.
+    pub fn new(seen: Vec<ArmedThread>, cap: u32, at: i64) -> Self {
+        let (armed, excluded): (Vec<_>, Vec<_>) = seen
+            .into_iter()
+            .partition(|thread| thread.class == PriceClass::Priced);
+        let active = armed
+            .iter()
+            .filter(|thread| thread.signals.is_active())
+            .count();
         let dormant = armed.len() - active;
+        let excluded_external = excluded
+            .iter()
+            .filter(|thread| thread.class == PriceClass::External)
+            .count();
+        let excluded_subagent = excluded.len() - excluded_external;
         Self {
             armed,
+            excluded,
             cap,
             at,
             active,
             dormant,
+            excluded_external,
+            excluded_subagent,
         }
     }
 
@@ -133,7 +186,19 @@ impl Census {
 
     /// The census line a handoff carries in its provenance block.
     pub fn provenance_line(&self) -> String {
-        provenance_line(self.active_count(), self.dormant_count(), self.cap)
+        let line = provenance_line(self.active_count(), self.dormant_count(), self.cap);
+        if self.excluded_external == 0 && self.excluded_subagent == 0 {
+            return line;
+        }
+        format!(
+            "{line} (+{} external · {} subagent not priced)",
+            self.excluded_external, self.excluded_subagent
+        )
+    }
+
+    /// [`breakdown`] over priced and excluded threads alike.
+    pub fn breakdown(&self) -> String {
+        breakdown(self.armed.iter().chain(&self.excluded))
     }
 }
 
@@ -154,13 +219,20 @@ pub fn provenance_line(active: usize, dormant: usize, cap: u32) -> String {
 
 /// Per-thread reasons for the journal, so a refusal is auditable from the
 /// journal alone: `a44f4c1d[generating]@w3 84089d0c[wake+awaited-job]@w1`.
-pub fn breakdown(armed: &[ArmedThread]) -> String {
+/// Unpriced threads carry their class and title (issue 138):
+/// `5e1f22aa[generating]@w1!external"Verdict review"`.
+pub fn breakdown<'a>(armed: impl IntoIterator<Item = &'a ArmedThread>) -> String {
     armed
-        .iter()
+        .into_iter()
         .map(|thread| {
             let short: String = thread.session.chars().take(8).collect();
+            let class = match thread.class {
+                PriceClass::Priced => String::new(),
+                PriceClass::External => format!("!external{:?}", thread.title),
+                PriceClass::Subagent => format!("!subagent{:?}", thread.title),
+            };
             format!(
-                "{short}[{}]@w{}",
+                "{short}[{}]@w{}{class}",
                 thread.signals.reasons().join("+"),
                 thread.window
             )
@@ -234,8 +306,76 @@ mod tests {
             session: session.into(),
             title: String::new(),
             signals,
+            class: PriceClass::Priced,
             window: 1,
         }
+    }
+
+    fn unpriced(session: &str, title: &str, class: PriceClass, signals: ArmSignals) -> ArmedThread {
+        ArmedThread {
+            title: title.into(),
+            class,
+            ..armed(session, signals)
+        }
+    }
+
+    #[test]
+    fn price_class_never_prices_a_subagent_or_an_external_agent() {
+        assert_eq!(PriceClass::of(false, true), PriceClass::Priced);
+        assert_eq!(PriceClass::of(false, false), PriceClass::External);
+        assert_eq!(PriceClass::of(true, true), PriceClass::Subagent);
+        assert_eq!(PriceClass::of(true, false), PriceClass::Subagent);
+    }
+
+    #[test]
+    fn external_and_subagent_threads_never_occupy_a_cap_slot() {
+        // Issue 138: a Claude reviewer streaming beside two GLM threads stood
+        // the box down at "3 active / cap 3".
+        let census = Census::new(
+            vec![
+                armed("glm-a", generating()),
+                armed("glm-b", generating()),
+                unpriced(
+                    "review-c",
+                    "Verdict review",
+                    PriceClass::External,
+                    generating(),
+                ),
+                unpriced("sub-d", "batch child", PriceClass::Subagent, generating()),
+                unpriced("sub-e", "", PriceClass::Subagent, waiter()),
+            ],
+            3,
+            0,
+        );
+        assert_eq!((census.active, census.dormant), (2, 0));
+        assert!(!census.at_or_over_cap());
+        assert_eq!((census.excluded_external, census.excluded_subagent), (1, 2));
+        assert_eq!(
+            census.provenance_line(),
+            "threads: 2 active (+0 dormant) / cap 3 (+1 external · 2 subagent not priced)"
+        );
+        assert!(
+            census
+                .breakdown()
+                .contains("review-c[generating]@w1!external\"Verdict review\"")
+        );
+
+        let external_only = Census::new(
+            vec![unpriced("review", "", PriceClass::External, generating()); 5],
+            3,
+            0,
+        );
+        assert_eq!(external_only.active_count(), 0);
+        assert!(!external_only.at_or_over_cap());
+    }
+
+    #[test]
+    fn snapshots_without_price_classes_read_as_priced() {
+        let legacy = r#"{"armed":[{"session":"a","signals":{"generating":true,"chain_pending":false,"pending_wake":false,"awaited_job":false,"fork_queued":false}}],"cap":3,"at":0,"active":1,"dormant":0}"#;
+        let census: Census = serde_json::from_str(legacy).unwrap();
+        assert_eq!(census.armed[0].class, PriceClass::Priced);
+        assert_eq!(census.active_count(), 1);
+        assert!(census.excluded.is_empty());
     }
 
     fn waiter() -> ArmSignals {
@@ -311,7 +451,10 @@ mod tests {
             0,
         );
         assert!(census.at_or_over_cap());
-        assert_eq!(provenance_line(4, 0, 0), "threads: 4 active (+0 dormant) / cap unlimited");
+        assert_eq!(
+            provenance_line(4, 0, 0),
+            "threads: 4 active (+0 dormant) / cap unlimited"
+        );
     }
 
     #[test]
@@ -339,6 +482,7 @@ mod tests {
                         ..Default::default()
                     },
                 ),
+                unpriced("c", "reviewer", PriceClass::External, generating()),
             ],
             3,
             1_000,
@@ -346,6 +490,7 @@ mod tests {
         write_snapshot(dir.path(), &census).unwrap();
         let read = read_fresh_snapshot(dir.path(), 1_000 + SNAPSHOT_MAX_AGE_SECS).unwrap();
         assert_eq!(read, census);
+        assert_eq!(read.excluded_external, 1);
         assert!(!read.at_or_over_cap());
         assert!(read_fresh_snapshot(dir.path(), 1_001 + SNAPSHOT_MAX_AGE_SECS).is_none());
     }
@@ -353,12 +498,32 @@ mod tests {
     #[test]
     fn journal_appends_one_line_per_decision() {
         let dir = tempfile::tempdir().unwrap();
-        journal(dir.path(), "fork", "blocked", "threads: 3 active (+0 dormant) / cap 3", "sess-1", "over cap").unwrap();
-        journal(dir.path(), "stop", "admitted", "threads: 1 active (+0 dormant) / cap 3", "sess-2", "").unwrap();
+        journal(
+            dir.path(),
+            "fork",
+            "blocked",
+            "threads: 3 active (+0 dormant) / cap 3",
+            "sess-1",
+            "over cap",
+        )
+        .unwrap();
+        journal(
+            dir.path(),
+            "stop",
+            "admitted",
+            "threads: 1 active (+0 dormant) / cap 3",
+            "sess-2",
+            "",
+        )
+        .unwrap();
         let text = fs::read_to_string(journal_path(dir.path())).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("\tfork\tblocked\tthreads: 3 active (+0 dormant) / cap 3\tsess-1\tover cap"));
+        assert!(
+            lines[0].contains(
+                "\tfork\tblocked\tthreads: 3 active (+0 dormant) / cap 3\tsess-1\tover cap"
+            )
+        );
         assert!(lines[1].contains("\tstop\tadmitted\t"));
     }
 }
