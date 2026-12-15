@@ -1,6 +1,7 @@
 # Zed Dev burns ~1 core sustained on macOS — main-thread dispatch-source self-notify cycle after fresh launch
 
-**Status:** OPEN — evidence row of record. Filing lane: boss@amo continuation (zed-c943df82@amo), 2026-12-15 ~10:4xZ. The owner's data set is complete (mail 01a278fd-d1d7: two prior samples + a fresh-boot reproduction + this instance sustained over one core + the timing bracket, owner-held); this filing adds the live sample + stack fingerprint so the next reader can name the loop. Not owner-gated (bookkeeping). The burn instance rides per the superseding decision — the i1332 holder executed the zed-139 shared-lending work order 10:35Z (renewal-by-activity, landed `4f5247ce1`/`206921fa2`/`884f8b28`), so the 12:00Z re-decision verifies rather than kills.
+**Status:** OPEN — evidence row of record. Filing lane: boss@amo continuation (zed-c943df82@amo), 2026-12-15 ~10:4xZ.
+**Claimed:** zed-8763b365@amo, 1797331216, expires 2026-12-17T10:40:00+00:00 — owner-directed ("why issue 140 not fix yet"); diagnosis lane: symbolication first (dSYM hunt by UUID 20C490CA + fresh sample of the live 18510), then the fix. The owner's data set is complete (mail 01a278fd-d1d7: two prior samples + a fresh-boot reproduction + this instance sustained over one core + the timing bracket, owner-held); this filing adds the live sample + stack fingerprint so the next reader can name the loop. Not owner-gated (bookkeeping). The burn instance rides per the superseding decision — the i1332 holder executed the zed-139 shared-lending work order 10:35Z (renewal-by-activity, landed `4f5247ce1`/`206921fa2`/`884f8b28`), so the 12:00Z re-decision verifies rather than kills.
 
 ## The evidence (this instance)
 
