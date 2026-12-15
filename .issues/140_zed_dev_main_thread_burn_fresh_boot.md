@@ -47,6 +47,16 @@ Anywhere the restart receipt says the killed sessions were "all idle" at quit, t
 - Consequences: the live-observation phase CLOSES — no further samples owed on this instance. The 12:00Z re-decision is moot-by-resolution (nothing to kill; the escalation concern lapses). The open items stay exactly two: the named-cycle step (needs a symbol-bearing build in the app seat at a FRESH trigger — the repro path, owner-lifecycle) and the upstream filing once named. The preserved samples (`/tmp/zed-burn-sample-18510.txt` launch-window, `/tmp/zed-burn-sample-18510-t2h.txt` decay-tail) remain the evidence set.
 - Watch state: burn watch CLOSED (self-resolved); the fingerprint row above stands as the diagnosis of record.
 
+## ROOT-CAUSED + FIXED 2026-12-15T11:1xZ (commit `6fbed3507d`, dev-build validated)
+
+The cycle is the rig panel's perpetual window redraw: **the not-quiet per-rig indicator and every running-job row used `with_rotate_animation`**, and on this fleet a rig is ~always not-quiet and a job ~always running — so gpui re-dirtied the whole window EVERY animation frame and redrew it at vsync rate forever, with `RigPanel::render` → `render_mail` → `Row::render` (the expensive mail list) as the per-frame cost. ~1 core sustained, exactly the owner's readings. The dispatch-source shape: the display-link `WindowFrameSource` fires `step` each tick; `invalidator.is_dirty()` was always true; `draw` → `flush_effects` → `apply_notify_effect` (the animation's notify) re-armed the loop.
+
+How it was named (the symbolication path the filing lane lacked): the binary is stripped with no dSYM and the deps objects were pruned, so offsets were a dead end — instead the bug was REPRODUCED in a dev-profile build (symbols) launched with `--user-data-dir /tmp/zed-burn-data-copy`, an APFS copy of the owner's live `~/Library/Application Support/Zed` (the clean-dir repro did NOT burn — the trigger is fleet state, not code-path alone: with no running jobs the panel never spins). Sample of the repro: `step` → `Window::draw` 795/852 main-thread samples → `RigPanel::render` → `render_mail` → `Row::render`. Fix: static `LoadCircle` icons at both animation sites (rig_panel.rs ~329 and ~1337) — the RUNNING meta + static pending glyph carry the state. **Measured: 105.3% → 3.6% CPU** on the same data + HEAD after the fix; `cargo test -p rig_panel` 11/11.
+
+The fix ships to the owner's instance on the next Zed Dev rebuild + relaunch — until then their instance keeps burning (it runs the 00:45 binary).
+
+En-route fix (same commit): two redundant `.hover()` calls on `Row::render` output (inbox-folder + mail-envelope rows) tripped gpui's `hover style already set` debug_assert — dev-build startup CRASH with the real data dir (release silently ignores it; that is why the owner never saw it). Both removed; `Row::render` owns the hover style.
+
 ## Owner-held evidence still to fold
 
 - [x] Fold the two prior samples (owner-held, mail 01a278fd references) into this row — DONE by owner@m3, commit c6764055fa (instance A 85-96% continuous 3.5h+; fresh-boot instance B 55.2→63.1% non-decaying; verdict b8498da5).
