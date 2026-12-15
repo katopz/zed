@@ -254,7 +254,7 @@ pub(super) fn render_backoff_ring(
 }
 
 pub(super) fn render_usage_ring(
-    label: &'static str,
+    label: SharedString,
     window: UsageWindow,
     cx: &App,
 ) -> impl IntoElement {
@@ -314,53 +314,151 @@ pub(super) fn format_weekly_daily_split(window: UsageWindow) -> String {
     )
 }
 
-impl Render for ClaudeUsageTooltip {
+/// One rate-limit window of an agent's subscription, as a toolbar ring and a
+/// tooltip row.
+#[derive(Clone)]
+pub(super) struct UsageRing {
+    pub(super) short_label: SharedString,
+    pub(super) long_label: SharedString,
+    pub(super) window: UsageWindow,
+    pub(super) weekly: bool,
+    /// Secondary windows (e.g. Claude's Opus-only week) stay in the tooltip.
+    pub(super) in_toolbar: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct AgentUsage {
+    pub(super) title: &'static str,
+    pub(super) rings: Vec<UsageRing>,
+    pub(super) footer: Option<String>,
+}
+
+/// A window whose reset time has passed has rolled over since the snapshot,
+/// so its old percentage would overstate usage until the next refresh.
+pub(super) fn current_usage_window(window: UsageWindow, now: DateTime<Utc>) -> UsageWindow {
+    match window.resets_at {
+        Some(resets_at) if resets_at <= now => UsageWindow {
+            used: 0.0,
+            resets_at: None,
+        },
+        _ => window,
+    }
+}
+
+pub(super) fn claude_agent_usage(usage: &ClaudeUsage, now: DateTime<Utc>) -> AgentUsage {
+    let ring =
+        |short: &'static str, long: &'static str, window: UsageWindow, weekly, in_toolbar| {
+            UsageRing {
+                short_label: short.into(),
+                long_label: long.into(),
+                window: current_usage_window(window, now),
+                weekly,
+                in_toolbar,
+            }
+        };
+    AgentUsage {
+        title: "Claude Usage",
+        rings: [
+            usage
+                .five_hour
+                .map(|window| ring("5h", "5-hour", window, false, true)),
+            usage
+                .seven_day
+                .map(|window| ring("7d", "Weekly", window, true, true)),
+            usage
+                .seven_day_opus
+                .map(|window| ring("7d", "Weekly (Opus)", window, true, false)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        footer: None,
+    }
+}
+
+pub(super) fn codex_agent_usage(usage: &CodexUsage, now: DateTime<Utc>) -> AgentUsage {
+    let rings = usage
+        .windows
+        .iter()
+        .map(|window| UsageRing {
+            short_label: codex_usage::short_window_label(window.minutes).into(),
+            long_label: codex_usage::long_window_label(window.minutes).into(),
+            window: current_usage_window(window.usage, now),
+            weekly: codex_usage::is_weekly(window.minutes),
+            in_toolbar: true,
+        })
+        .collect();
+    // The snapshot is only as fresh as the last Codex turn, so say how old it is.
+    let observed = usage.observed_at.map(|observed_at| {
+        let elapsed = (now - observed_at).to_std().unwrap_or_default();
+        format!(
+            "as of last turn, {} ago",
+            language_models::provider::open_ai_compatible::format_backoff_remaining(elapsed)
+        )
+    });
+    let footer = match (usage.plan_type.as_deref(), observed) {
+        (Some(plan), Some(observed)) => Some(format!("{plan} \u{2022} {observed}")),
+        (Some(plan), None) => Some(plan.to_string()),
+        (None, observed) => observed,
+    };
+    AgentUsage {
+        title: "Codex Usage",
+        rings,
+        footer,
+    }
+}
+
+pub(super) struct UsageTooltip {
+    pub(super) usage: AgentUsage,
+    pub(super) separator_color: Color,
+}
+
+impl Render for UsageTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let separator_color = self.separator_color;
-        let windows = [
-            ("5-hour", self.usage.five_hour, false),
-            ("Weekly", self.usage.seven_day, true),
-            ("Weekly (Opus)", self.usage.seven_day_opus, true),
-        ];
+        let usage = self.usage.clone();
 
         ui::tooltip_container(cx, move |container, _cx| {
             container
                 .min_w_40()
                 .child(
-                    Label::new("Claude Usage")
+                    Label::new(usage.title)
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )
-                .children(windows.into_iter().filter_map(|(label, window, weekly)| {
-                    let window = window?;
-                    Some(
-                        v_flex()
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(Label::new(label).color(Color::Muted).mr_0p5())
-                                    .child(Label::new(format_usage_percentage(window)))
-                                    .when_some(window.resets_at, |this, resets_at| {
-                                        this.child(
-                                            Label::new("\u{2022}").color(separator_color).mx_1(),
-                                        )
+                .children(usage.rings.into_iter().map(|ring| {
+                    let window = ring.window;
+                    v_flex()
+                        .child(
+                            h_flex()
+                                .gap_0p5()
+                                .child(Label::new(ring.long_label).color(Color::Muted).mr_0p5())
+                                .child(Label::new(format_usage_percentage(window)))
+                                .when_some(window.resets_at, |this, resets_at| {
+                                    this.child(Label::new("\u{2022}").color(separator_color).mx_1())
                                         .child(
                                             Label::new(format_usage_reset(resets_at))
                                                 .color(Color::Muted),
                                         )
-                                    }),
+                                }),
+                        )
+                        .when(ring.weekly, |this| {
+                            this.child(
+                                h_flex().pl_3().child(
+                                    Label::new(format_weekly_daily_split(window))
+                                        .color(Color::Muted)
+                                        .size(LabelSize::XSmall),
+                                ),
                             )
-                            .when(weekly, |this| {
-                                this.child(
-                                    h_flex().pl_3().child(
-                                        Label::new(format_weekly_daily_split(window))
-                                            .color(Color::Muted)
-                                            .size(LabelSize::XSmall),
-                                    ),
-                                )
-                            }),
-                    )
+                        })
                 }))
+                .when_some(usage.footer, |this, footer| {
+                    this.child(
+                        Label::new(footer)
+                            .color(Color::Muted)
+                            .size(LabelSize::XSmall),
+                    )
+                })
         })
     }
 }
@@ -1240,47 +1338,47 @@ impl ThreadView {
             .into_any()
     }
 
-    /// Rings for the Claude subscription's rolling 5-hour and weekly limits,
-    /// sitting next to the per-thread context ring.
-    pub(super) fn render_claude_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.agent_id.as_ref() != agent_servers::CLAUDE_AGENT_ID {
-            return None;
-        }
-
-        let usage = ClaudeUsageStore::try_global(cx)?.read(cx).usage()?.clone();
-        if usage.is_empty() {
+    /// Rings for the agent subscription's rate-limit windows (Claude's 5-hour
+    /// and weekly limits, Codex's plan windows), sitting next to the
+    /// per-thread context ring.
+    pub(super) fn render_agent_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let now = Utc::now();
+        let usage = match self.agent_id.as_ref() {
+            agent_servers::CLAUDE_AGENT_ID => {
+                claude_agent_usage(ClaudeUsageStore::try_global(cx)?.read(cx).usage()?, now)
+            }
+            agent_servers::CODEX_ID => {
+                codex_agent_usage(CodexUsageStore::try_global(cx)?.read(cx).usage()?, now)
+            }
+            _ => return None,
+        };
+        if !usage.rings.iter().any(|ring| ring.in_toolbar) {
             return None;
         }
 
         let separator_color = Color::Custom(cx.theme().colors().text_disabled.opacity(0.6));
-        let build_tooltip = {
+        let rings: Vec<_> = usage
+            .rings
+            .iter()
+            .filter(|ring| ring.in_toolbar)
+            .map(|ring| render_usage_ring(ring.short_label.clone(), ring.window, cx))
+            .collect();
+        let build_tooltip = move |_window: &mut Window, cx: &mut App| {
             let usage = usage.clone();
-            move |_window: &mut Window, cx: &mut App| {
-                let usage = usage.clone();
-                cx.new(move |_cx| ClaudeUsageTooltip {
-                    usage,
-                    separator_color,
-                })
-                .into()
-            }
+            cx.new(move |_cx| UsageTooltip {
+                usage,
+                separator_color,
+            })
+            .into()
         };
 
         Some(
             h_flex()
-                .id("claude_usage")
+                .id("agent_usage")
                 .flex_shrink_0()
                 .gap_1p5()
                 .mr_1()
-                .children(
-                    usage
-                        .five_hour
-                        .map(|window| render_usage_ring("5h", window, cx)),
-                )
-                .children(
-                    usage
-                        .seven_day
-                        .map(|window| render_usage_ring("7d", window, cx)),
-                )
+                .children(rings)
                 .hoverable_tooltip(build_tooltip)
                 .into_any_element(),
         )

@@ -1,6 +1,7 @@
 use crate::{
     DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
     claude_usage::{ClaudeUsage, ClaudeUsageStore, UsageWindow},
+    codex_usage::{self, CodexUsage, CodexUsageStore},
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -1194,11 +1195,18 @@ impl ThreadView {
             && project.upgrade().is_some_and(|p| p.read(cx).is_local())
             && agent_id.as_ref() == "Codex";
 
-        // Subscription usage is only meaningful for the Claude agent, and
-        // observing the store is what starts polling for it.
-        if agent_id.as_ref() == agent_servers::CLAUDE_AGENT_ID {
-            let usage_store = ClaudeUsageStore::global(cx);
-            subscriptions.push(cx.observe(&usage_store, |_, _, cx| cx.notify()));
+        // Subscription usage is only meaningful for the Claude and Codex
+        // agents, and observing a store is what starts polling for it.
+        match agent_id.as_ref() {
+            agent_servers::CLAUDE_AGENT_ID => {
+                let usage_store = ClaudeUsageStore::global(cx);
+                subscriptions.push(cx.observe(&usage_store, |_, _, cx| cx.notify()));
+            }
+            agent_servers::CODEX_ID => {
+                let usage_store = CodexUsageStore::global(cx);
+                subscriptions.push(cx.observe(&usage_store, |_, _, cx| cx.notify()));
+            }
+            _ => {}
         }
 
         // Repaint when the conversation changes, e.g. when an auto-allow
@@ -5689,7 +5697,7 @@ impl ThreadView {
                                     .gap_1()
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
-                                    .children(self.render_claude_usage(cx))
+                                    .children(self.render_agent_usage(cx))
                                     .children(self.render_token_usage(cx))
                                     .children(self.profile_selector.clone())
                                     .map(|this| match self.config_options_view.clone() {
@@ -6903,11 +6911,6 @@ impl ThreadView {
                 this.toggle_following(window, cx);
             }))
     }
-}
-
-struct ClaudeUsageTooltip {
-    usage: ClaudeUsage,
-    separator_color: Color,
 }
 
 struct TokenUsageTooltip {
