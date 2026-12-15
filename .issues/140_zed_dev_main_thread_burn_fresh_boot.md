@@ -43,8 +43,8 @@ Anywhere the restart receipt says the killed sessions were "all idle" at quit, t
 
 ## Owner-held evidence still to fold
 
-- [ ] Fold the two prior samples (owner-held, mail 01a278fd references) into this row.
-- [ ] Fold the timing bracket (owner-held).
+- [x] Fold the two prior samples (owner-held, mail 01a278fd references) into this row — DONE by owner@m3, commit c6764055fa (instance A 85-96% continuous 3.5h+; fresh-boot instance B 55.2→63.1% non-decaying; verdict b8498da5).
+- [x] Fold the timing bracket (owner-held) — DONE by owner@m3, same commit c6764055fa (triggers within ~1h of start, sustains 3h+ — start-path defect; session-state theory killed).
 - [ ] Capture a symbolicated sample (local dev build or dSYM) to name the cycle's functions; check the loop against the known effect/notify re-arm classes (gpui effect scheduling re-firing itself).
 - [ ] Upstream filing (github.com/zed-industries/zed) once the cycle is named — the owner holds the draft's data set; the filing lane files from this row + corrected wording if the draft has not arrived by the 12:00Z wake turn.
 
