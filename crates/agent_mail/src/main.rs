@@ -8,7 +8,11 @@ agent-mail — message coding agents on other machines (and this one) over SSH
 
 USAGE:
   agent-mail send [<name@rig | *@rig | all@rig> | --to ADDR] [--from NAME] [--reply-to ID]
-                       [--at WHEN] [--mode urgent|steering|fyi|queued] [MESSAGE...]
+                       [--at WHEN] [--mode urgent|steering|fyi|queued] [--no-witness] [MESSAGE...]
+                       a body pairing a commit sha with remote-state words (origin, pushed,
+                       erased, ...) gets a witness footer: each sha checked against the
+                       cwd's git checkout (local refs, no network) or marked UNVERIFIED
+                       (sprint!438); --no-witness skips it
                        MESSAGE defaults to stdin; everything after a bare `--` is message
                        text (so bodies may start with `-`); `*@rig` = first free agent
                        there (ONE agent);
@@ -1300,6 +1304,7 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     let mut mode = agent_mail::MailMode::Queued;
     let mut words = Vec::new();
     let mut no_more_flags = false;
+    let mut witness = true;
     // The recipient may sit at `--to NAME` or in the first non-flag slot;
     // everything after a bare `--` is message text, so bodies survive args
     // that happen to start with `-`. A leading unknown flag is an error, not
@@ -1330,9 +1335,10 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                 mode = agent_mail::MailMode::parse(&raw)?;
             }
             (false, "--fyi") => mode = agent_mail::MailMode::Fyi,
+            (false, "--no-witness") => witness = false,
             (false, other) if other.starts_with("--") && words.is_empty() => {
                 bail!(
-                    "unknown flag {other}; valid: --to --from --reply-to --at --mode --fyi, \
+                    "unknown flag {other}; valid: --to --from --reply-to --at --mode --fyi --no-witness, \
                      or `--` to treat the rest as the message"
                 )
             }
@@ -1351,6 +1357,18 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             std::io::stdin().read_to_string(&mut body)?;
             body
         }
+    };
+    // sprint!438: a remote-state claim travels with its mechanical witness
+    // (or marked UNVERIFIED), stamped here, never typed by the claimant.
+    let body = match witness {
+        true => match std::env::current_dir()
+            .ok()
+            .and_then(|cwd| agent_mail::witness::footer(&body, &cwd))
+        {
+            Some(footer) => body + &footer,
+            None => body,
+        },
+        false => body,
     };
     deliver_composed(room, to, from, reply_to, deliver_at, mode, body)
 }

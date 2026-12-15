@@ -23,6 +23,7 @@ pub mod tenant;
 pub mod tui;
 pub mod verify;
 pub mod watch;
+pub mod witness;
 pub mod windows_task;
 pub mod zed_wake;
 
