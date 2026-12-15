@@ -95,6 +95,82 @@ pub fn awaited_jobs(
     crate::awaited_jobs::pending(mailroom.home(), &names, now)
 }
 
+/// Set by Codex on every command it runs: the Codex thread id, which
+/// codex-acp also uses as the ACP session id (issue 132).
+pub const CODEX_THREAD_ID_ENV: &str = "CODEX_THREAD_ID";
+const CODEX_INBOX_PREFIX: &str = "codex-";
+const CODEX_INBOX_ID_CHARS: usize = 12;
+
+/// The inbox a Codex thread answers as (issue 132). Codex thread ids are
+/// UUIDv7: their leading characters are a timestamp that threads started in
+/// the same minute share, so the name keeps the random tail instead of the
+/// prefix the native `zed-<id8>` names use.
+pub fn codex_thread_inbox(thread_id: &str) -> Option<String> {
+    let characters: Vec<char> = thread_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    let tail = characters.get(characters.len().saturating_sub(CODEX_INBOX_ID_CHARS)..)?;
+    (!tail.is_empty()).then(|| format!("{CODEX_INBOX_PREFIX}{}", tail.iter().collect::<String>()))
+}
+
+pub fn is_codex_inbox(name: &str) -> bool {
+    name.starts_with(CODEX_INBOX_PREFIX)
+}
+
+/// The Codex inbox of the command's own thread, from `$CODEX_THREAD_ID`.
+pub fn codex_inbox_from_env() -> Option<String> {
+    std::env::var(CODEX_THREAD_ID_ENV)
+        .ok()
+        .and_then(|thread_id| codex_thread_inbox(&thread_id))
+}
+
+/// What delivers mail landing in a local inbox (issue 132), or `None` when
+/// nothing on this rig is known to: the mail is then delivery-only, read by
+/// `recv` but resuming no session.
+pub fn inbox_binding(mailroom: &Mailroom, name: &str) -> Option<&'static str> {
+    let name = mailroom.forward_target(name);
+    if name.starts_with("zed-") {
+        return Some("a native Zed thread (resumed from its saved session)");
+    }
+    if mailroom
+        .live_agents()
+        .iter()
+        .any(|agent| agent.name == name)
+    {
+        return Some("a live Zed thread");
+    }
+    SessionStore::for_mailroom(mailroom)
+        .find_by_inbox(&name)
+        .map(|_| "a recorded agent session")
+}
+
+/// Records that a Zed-hosted session answers as `inbox` (issue 132): Zed is
+/// the process that delivers its mail, so the record carries Zed's pid and no
+/// Claude entrypoint (the dead-session relaunch never resumes it with
+/// `claude`).
+pub fn bind_hosted_session(
+    mailroom: &Mailroom,
+    session_id: &str,
+    inbox: &str,
+    cwd: &str,
+    event: SessionEvent,
+) -> Result<SessionRecord> {
+    let names = [inbox.to_string()];
+    SessionStore::for_mailroom(mailroom).record(
+        &SessionSighting {
+            session_id,
+            names: &names,
+            cwd,
+            entrypoint: None,
+            pid: Some(std::process::id()),
+            event,
+        },
+        chrono::Utc::now(),
+    )
+}
+
 fn session_inboxes(mailroom: &Mailroom, session_id: &str, known_names: &[String]) -> Vec<String> {
     let mut names = known_names.to_vec();
     if let Some(record) = SessionStore::for_mailroom(mailroom).load(session_id) {
@@ -409,6 +485,56 @@ impl SessionLiveness<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_inbox_keeps_the_random_tail_of_the_thread_id() {
+        // Two UUIDv7 ids from the same minute share their first 8 characters.
+        let first = codex_thread_inbox("01a274f3-a66e-7f62-be09-b64c6a60cb96").unwrap();
+        let second = codex_thread_inbox("01a274f3-c1d2-7aaa-8e0f-0123456789ab").unwrap();
+        assert_eq!(first, "codex-b64c6a60cb96");
+        assert_eq!(second, "codex-0123456789ab");
+        assert!(is_codex_inbox(&first));
+        assert!(validate_name(&first).is_ok());
+        assert_eq!(codex_thread_inbox("--"), None);
+    }
+
+    #[test]
+    fn a_hosted_codex_binding_makes_its_inbox_resolvable_and_awaited() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        room.init("amo").unwrap();
+        let session_id = "01a274f3-a66e-7f62-be09-b64c6a60cb96";
+        let inbox = codex_thread_inbox(session_id).unwrap();
+        assert_eq!(inbox_binding(&room, &inbox), None);
+        assert_eq!(inbox_binding(&room, "my-own-pick"), None);
+        assert!(inbox_binding(&room, "zed-06084082").is_some());
+
+        let record =
+            bind_hosted_session(&room, session_id, &inbox, "/work", SessionEvent::Start).unwrap();
+        assert_eq!(record.names, vec![inbox.clone()]);
+        assert_eq!(record.entrypoint, None);
+        assert_eq!(record.pid, Some(std::process::id()));
+        assert_eq!(
+            inbox_binding(&room, &inbox),
+            Some("a recorded agent session")
+        );
+        assert_eq!(inbox_binding(&room, "my-own-pick"), None);
+
+        // The binding feeds the shared lookup: a job notifying the Codex inbox
+        // is awaited by the session even when the caller only knows the
+        // native-derived name.
+        let now = chrono::Utc::now();
+        let job = crate::awaited_jobs::AwaitedJob {
+            id: "01a27500-0000-7000-8000-00000000abcd".to_string(),
+            rig: "bmo".to_string(),
+            title: "gate".to_string(),
+            submitted_at: now,
+            deadline: now + chrono::Duration::hours(1),
+        };
+        crate::awaited_jobs::record(room.home(), &inbox, &job).unwrap();
+        let awaited = awaited_jobs(&room, session_id, &["zed-01a274f3".to_string()], now);
+        assert_eq!(awaited, vec![job]);
+    }
 
     #[test]
     fn pending_wake_reads_record_names_and_ignores_past_due_rows() {

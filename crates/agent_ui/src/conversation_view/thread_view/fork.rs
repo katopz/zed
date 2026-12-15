@@ -713,6 +713,11 @@ pub struct ForkThreadViewState {
     pub auto_prompt_state: crate::auto_prompt::AutoPromptState,
     pub _auto_prompt_task: Option<gpui::Task<()>>,
     pub _auto_prompt_retry_data: Option<auto_prompt::LlmCallData>,
+    /// What a job wait waits on ("2 rig jobs pending on bmo"), shown on the
+    /// `WaitingForBackground` clock; `None` for a background-terminal wait.
+    pub awaited_jobs_detail: Option<SharedString>,
+    /// Issue 132: delivers a Codex thread's agent-mail (`codex_mail`).
+    pub _codex_mail_task: Option<gpui::Task<()>>,
     /// Stuck-thread watchdog task. Started when the thread enters Generating,
     /// cancelled (dropped) when the thread stops. See `auto_prompt::start_watchdog`.
     pub _watchdog_task: Option<gpui::Task<()>>,
@@ -1772,8 +1777,14 @@ impl ThreadView {
             )
         } else if is_waiting {
             (
-                "Auto-Prompt: waiting for the agent's background task — click to stop waiting"
+                match &self.fork.awaited_jobs_detail {
+                    Some(detail) => format!(
+                        "Auto-Prompt: waiting for {detail} — their end mail resumes the thread; click to stop waiting"
+                    )
                     .into(),
+                    None => "Auto-Prompt: waiting for the agent's background task — click to stop waiting"
+                        .into(),
+                },
                 Color::Accent,
             )
         } else if is_failed {
@@ -1805,7 +1816,10 @@ impl ThreadView {
                 if let Some((generating, cap, _)) = fork_queued {
                     SharedString::from(format!("Fork queued ({generating}/{cap} streams)…"))
                 } else if is_waiting {
-                    "Waiting for background task…".into()
+                    match &self.fork.awaited_jobs_detail {
+                        Some(detail) => SharedString::from(format!("Waiting: {detail}…")),
+                        None => "Waiting for background task…".into(),
+                    }
                 } else if is_scheduled {
                     "Waiting for limit reset…".into()
                 } else {

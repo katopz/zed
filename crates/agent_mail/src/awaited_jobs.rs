@@ -75,7 +75,7 @@ pub fn record(home: &Path, inbox: &str, job: &AwaitedJob) -> Result<()> {
 
 /// The job id a terminal notice (`job <short> <OUTCOME> on <rig>…`) reports,
 /// or `None` for progress notices and any other mail.
-fn terminal_notice_short_id(body: &str) -> Option<&str> {
+pub fn terminal_notice_short_id(body: &str) -> Option<&str> {
     let mut words = body.strip_prefix("job ")?.split_whitespace();
     let short_id = words.next()?;
     let outcome = words.next()?;

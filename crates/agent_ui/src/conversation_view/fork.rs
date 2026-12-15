@@ -204,6 +204,7 @@ impl ConversationView {
             thread_view.update(cx, |thread_view, cx| {
                 thread_view.fork.auto_prompt_state =
                     crate::auto_prompt::AutoPromptState::WaitingForBackground;
+                thread_view.fork.awaited_jobs_detail = None;
                 thread_view.fork._auto_prompt_task = Some(task);
                 cx.notify();
             });

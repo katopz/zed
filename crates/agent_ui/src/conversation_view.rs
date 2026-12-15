@@ -1780,7 +1780,7 @@ impl ConversationView {
                 )
             })
             .unwrap_or_else(|| resolve_auto_prompt_fallback(None, None));
-        cx.new(|cx| {
+        let thread_view = cx.new(|cx| {
             ThreadView::new(
                 self.thread_id,
                 thread,
@@ -1808,7 +1808,12 @@ impl ConversationView {
                 window,
                 cx,
             )
-        })
+        });
+        thread_view.update(cx, |view, cx| {
+            let thread = view.thread.clone();
+            view.fork._codex_mail_task = crate::codex_mail::start_mail_watch(&thread, window, cx);
+        });
+        thread_view
     }
 
     fn handle_auth_required(
@@ -4410,6 +4415,7 @@ fn plan_label_markdown_style(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod codex_mail_tests;
     mod fork_tests;
     use acp_thread::{ClientUserMessageId, StubAgentConnection};
     use action_log::ActionLog;

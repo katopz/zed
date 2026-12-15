@@ -156,6 +156,13 @@ then handle the mail.</agent_message>";
 /// Wraps pending messages into a single user prompt so a burst of messages
 /// costs the recipient one turn instead of one turn per message.
 pub(crate) fn format_mailbox_prompt(messages: &[MailboxMessage], preempted: bool) -> String {
+    let mut prompt = format_mailbox_sections(messages, preempted);
+    prompt.push_str(MAIL_PROMPT_TRAILER);
+    prompt
+}
+
+/// [`format_mailbox_prompt`] without the trailer.
+pub(crate) fn format_mailbox_sections(messages: &[MailboxMessage], preempted: bool) -> String {
     let mut prompt = String::new();
     if preempted {
         prompt.push_str(MAIL_PROMPT_PREEMPT_NOTICE);
@@ -170,7 +177,6 @@ pub(crate) fn format_mailbox_prompt(messages: &[MailboxMessage], preempted: bool
             message.body
         ));
     }
-    prompt.push_str(MAIL_PROMPT_TRAILER);
     prompt
 }
 

@@ -1383,6 +1383,18 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                 inbox.name
             );
         }
+        // Issue 132: a locally chosen name that no session answers as gets
+        // its mail, but nothing resumes on it — say so at submit time.
+        if agent_mail::session_record::inbox_binding(room, &inbox.name).is_none() {
+            eprintln!(
+                "note: {} is delivery-only — no live thread, session record or forward on this \
+                 rig answers as {:?}, so its end mail lands in that inbox (`agent-mail recv --as {}`) \
+                 but resumes nothing. To be resumed, notify your own address: omit --notify (it \
+                 defaults to `agent-mail whoami`: a Claude session's name, or codex-<thread> inside \
+                 a Zed Codex thread)",
+                inbox.name, inbox.name, inbox.name
+            );
+        }
     }
     println!(
         "queued job {} on {rig_name} ({:?} lane, registration verified on the rig). Mail to {} when it starts and ends; \

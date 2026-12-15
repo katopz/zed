@@ -1630,6 +1630,7 @@ fn run_auto_prompt(
         let inbox = inboxes
             .and_then(|inboxes| inboxes.live_inbox(&session_id))
             .map(str::to_string)
+            .or_else(|| crate::codex_mail::thread_inbox(thread.read(cx)))
             .unwrap_or_else(|| agent::native_thread_mail_name(&session_id));
         // An overflowed native thread owes its Summary and fork first (i118):
         // a wake landing in a full window resumes nothing useful.
@@ -1759,34 +1760,45 @@ fn run_auto_prompt(
         if let Some(gate) = wake_gate.as_ref().filter(|gate| !gate.owes_overflow_summary) {
             let session_id = gate.session_id.clone();
             let inbox = gate.inbox.clone();
+            let mailroom = cx
+                .update(|_window, cx| crate::codex_mail::mailroom(cx))
+                .ok()
+                .flatten();
             let awaited = cx
                 .background_spawn(async move {
-                    let mailroom = agent_mail::Mailroom::from_env().ok()?;
-                    agent_mail::session_record::awaited_jobs(
-                        &mailroom,
+                    Some(agent_mail::session_record::awaited_jobs(
+                        mailroom.as_deref()?,
                         &session_id,
                         &[inbox],
                         chrono::Utc::now(),
-                    )
-                    .into_iter()
-                    .next()
+                    ))
                 })
-                .await;
-            if let Some(job) = awaited {
+                .await
+                .unwrap_or_default();
+            if let Some(job) = awaited.first() {
                 log::info!(
-                    "[auto_prompt] waiting for job {} on {} ({}) — its end mail resumes the thread; no continuation (session={})",
+                    "[auto_prompt] waiting for job {} on {} ({}) — its end mail resumes the thread; no continuation (session={}, pending={})",
                     job.id,
                     job.rig,
                     job.title,
-                    gate.session_id
+                    gate.session_id,
+                    awaited.len()
                 );
                 cx.update(|_window, cx| gate.note_parked_stop(cx)).log_err();
+                let detail = gpui::SharedString::from(crate::codex_mail::awaited_jobs_detail(&awaited));
                 _view
                     .update_in(cx, |cv, _window, cx| {
+                        // Native and Claude threads carry their own mail wait;
+                        // a Codex thread's is this gate's (issue 132), so the
+                        // sidebar row reads as waiting, not finished.
+                        if crate::codex_mail::thread_inbox(thread.read(cx)).is_some() {
+                            thread.update(cx, |thread, cx| thread.set_waiting_for_mail(true, cx));
+                        }
                         let session_id = thread.read(cx).session_id().clone();
                         if let Some(tv) = cv.thread_view(&session_id) {
                             tv.update(cx, |tv, cx| {
                                 tv.fork.auto_prompt_state = AutoPromptState::WaitingForBackground;
+                                tv.fork.awaited_jobs_detail = Some(detail);
                                 tv.fork._auto_prompt_task = None;
                                 cx.notify();
                             });

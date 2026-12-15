@@ -1536,6 +1536,9 @@ fn route_orphan_targets(
 /// are send-only senders whose replies nobody reads — opening a thread for
 /// one spawned an `[M] watch-xx` thread per stray reply, a batch of them
 /// after every restart, and such a thread acted on mail meant for no one.
+/// `codex-*` names belong to Codex threads, which agent_ui delivers to over
+/// their own ACP connection (issue 132): a native `[M]` thread spawned for
+/// one would act on another agent's job result.
 /// A name another poller's session claims is left to that poller: resuming
 /// it here would open a second copy of a live thread.
 fn orphan_names(
@@ -1548,6 +1551,7 @@ fn orphan_names(
         .into_iter()
         .filter(|name| name != ANY_NAME)
         .filter(|name| !::agent_mail::boss::is_system_inbox(name))
+        .filter(|name| !::agent_mail::session_record::is_codex_inbox(name))
         .filter(|name| !live_names.contains(name))
         .filter(|name| !live_elsewhere.contains(name))
         .collect()
@@ -2131,26 +2135,7 @@ impl NativeAgent {
                 envelope.from
             );
         }
-        let messages = mail
-            .into_iter()
-            .map(|envelope| thread_mailbox::MailboxMessage {
-                fyi: envelope.mode == MailMode::Fyi,
-                from_title: match envelope.mode {
-                    MailMode::Fyi => format!(
-                        "{} via agent-mail, to {} (fyi — no reply needed)",
-                        envelope.from, envelope.to
-                    ),
-                    _ => format!("{} via agent-mail, to {}", envelope.from, envelope.to),
-                }
-                .into(),
-                from_session_id: acp_v2::SessionId::new(envelope.from),
-                body: envelope.body,
-                backing: thread_mailbox::MailBacking::Store {
-                    id: envelope.id,
-                    sent_at: envelope.sent_at,
-                },
-            })
-            .collect::<Vec<_>>();
+        let messages = mail.into_iter().map(mailbox_message).collect::<Vec<_>>();
         let message_count = messages.len();
         self.mailboxes
             .entry(session_id.clone())
@@ -2210,6 +2195,36 @@ impl NativeAgent {
         }
         None
     }
+}
+
+fn mailbox_message(envelope: Envelope) -> thread_mailbox::MailboxMessage {
+    thread_mailbox::MailboxMessage {
+        fyi: envelope.mode == MailMode::Fyi,
+        from_title: match envelope.mode {
+            MailMode::Fyi => format!(
+                "{} via agent-mail, to {} (fyi — no reply needed)",
+                envelope.from, envelope.to
+            ),
+            _ => format!("{} via agent-mail, to {}", envelope.from, envelope.to),
+        }
+        .into(),
+        from_session_id: acp_v2::SessionId::new(envelope.from),
+        body: envelope.body,
+        backing: thread_mailbox::MailBacking::Store {
+            id: envelope.id,
+            sent_at: envelope.sent_at,
+        },
+    }
+}
+
+/// The prompt an external ACP thread (Codex, issue 132) gets for mail claimed
+/// from its inbox: the same envelope sections a native thread gets, so the
+/// thread view renders the same mail header, minus the trailer that points at
+/// the native-only `send_message` tool (the envelope's `session_id` is the
+/// sender's `name@rig`, which `agent-mail send` replies to).
+pub fn external_mail_prompt(mail: Vec<Envelope>) -> String {
+    let messages = mail.into_iter().map(mailbox_message).collect::<Vec<_>>();
+    thread_mailbox::format_mailbox_sections(&messages, false)
 }
 
 /// Whether `project` holds a worktree inside (or containing) one of
@@ -2305,7 +2320,7 @@ mod workspace_directive_tests {
         let home = tempfile::tempdir().unwrap();
         let mailroom = Mailroom::new(home.path().to_path_buf());
         mailroom.init("amo").unwrap();
-        for name in ["watch-c8", "jobs", "task-foo"] {
+        for name in ["watch-c8", "jobs", "codex-b64c6a60cb96", "task-foo"] {
             let to = Address::parse(&format!("{name}@amo")).unwrap();
             let envelope = mailroom
                 .compose(&to, "katgpt-rs-54@amo", "not mine".to_string(), None)
@@ -2315,7 +2330,7 @@ mod workspace_directive_tests {
         assert_eq!(
             orphan_names(&mailroom, &[], &HashSet::default()),
             vec!["task-foo".to_string()],
-            "a reply to a watchdog waiter must not spawn an [M] thread"
+            "a reply to a watchdog waiter, or a Codex thread's job mail, must not spawn an [M] thread"
         );
     }
 

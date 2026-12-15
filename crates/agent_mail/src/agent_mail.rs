@@ -1500,14 +1500,20 @@ impl Mailroom {
     }
 
     /// This agent's mailbox name: `$AGENT_MAIL_NAME`, else the Claude Code
-    /// session name of `$CLAUDE_PID`.
+    /// session name of `$CLAUDE_PID`, else the Codex thread's inbox from
+    /// `$CODEX_THREAD_ID` (issue 132).
     pub fn whoami(&self) -> Result<String> {
         if let Ok(name) = std::env::var("AGENT_MAIL_NAME") {
             return Ok(validate_name(&name)?.to_string());
         }
-        let pid = std::env::var("CLAUDE_PID").context(
-            "set AGENT_MAIL_NAME or pass --as/--from (not inside a Claude Code session)",
-        )?;
+        let pid = match std::env::var("CLAUDE_PID") {
+            Ok(pid) => pid,
+            Err(_) => {
+                return session_record::codex_inbox_from_env().context(
+                    "set AGENT_MAIL_NAME or pass --as/--from (not inside a Claude Code or Codex session)",
+                );
+            }
+        };
         let path = claude_home()?.join("sessions").join(format!("{pid}.json"));
         let session = read_claude_session(&path)
             .with_context(|| format!("no Claude session name in {}", path.display()))?;

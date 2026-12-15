@@ -8,6 +8,7 @@ mod auto_prompt;
 
 mod buffer_codegen;
 mod claude_usage;
+mod codex_mail;
 mod codex_usage;
 mod completion_provider;
 mod config_options;
