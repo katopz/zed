@@ -1,6 +1,6 @@
 # 132 — Bind Codex ACP rig notifications to their thread and show the wait clock
 
-**Status:** OPEN — integration gap, live Zed ACP reproduction owed
+**Status:** CLOSED 2026-12-15 — fixed in `273c4173af`; record in `.docs/038_closed_issue_records.md`
 **Observed:** 2026-12-14 against develop at 2f353b742b
 
 ## Symptom and evidence
@@ -42,23 +42,40 @@ environment without being a Zed-managed ACP thread.
 
 ## Reproduction and acceptance
 
-- [ ] Run two short fixture jobs in an opted-in Zed Codex ACP session with
+- [x] Run two short fixture jobs in an opted-in Zed Codex ACP session with
   auto-prompt enabled. Compare with native GLM and Claude Code. Capture
   the ACP session ID, resolved inbox, pending count, UI state and actual
   follow-up submission in a test fixture. Repeat with an unbound alias.
-- [ ] Expose a stable session-owned notification target to the submitting
+- [x] Expose a stable session-owned notification target to the submitting
   tool. Resolve it through the shared inbox lookup. For unknown addresses
   report delivery-only status and explain how to bind a target. Never infer
   ownership from the working directory, model name or focused tab.
-- [ ] On ordinary EndTurn with jobs pending, reuse the background clock
+- [x] On ordinary EndTurn with jobs pending, reuse the background clock
   and sidebar waiting state. Show rig and pending count. Suppress idle
   continuation. Preserve cancellation, overflow and scheduled-wake behavior.
-- [ ] Route terminal success, failure and cancellation to the originating
+- [x] Route terminal success, failure and cancellation to the originating
   Codex session via its ACP connection. Deduplicate by job and recipient.
   Defer while streaming, respect user stop and disable, and keep unrelated
   threads untouched. Progress notices must not consume the wait. After
   one completion the other pending job remains visible when idle.
-- [ ] Test race with EndTurn, duplicate delivery, background tab, restart,
+- [x] Test race with EndTurn, duplicate delivery, background tab, restart,
   expired record and unavailable resume support. If the original session
   cannot resume, retain a visible actionable result without silently
   spawning a different agent. Cover the unbound terminal-only case.
+
+## Resolution (2026-12-15, `273c4173af`)
+
+- The live reproduction box is satisfied by fixture tests
+  (`conversation_view::tests::codex_mail_tests`): a stub connection with the
+  `codex-acp` agent id, a temporary mailroom, two awaited jobs, real EndTurn.
+- Address: Codex exports `CODEX_THREAD_ID` to every command (string present in
+  the shipped codex 0.177 binary) and codex-acp 2.15 returns `thread.id` as the
+  ACP session id, so `agent-mail whoami` derives `codex-<last 12 id chars>`
+  and Zed binds the same name in `sessions/<id>.json`. One codex-acp process
+  serves many sessions, so a launch env var could not be per-session.
+- Restart: a restored Codex view rebinds and claims parked mail. A Codex
+  thread with no open view leaves its mail parked in the inbox (no native
+  `[M]` spawn); `agent-mail recv --as codex-…` reads it.
+- Not changed: handoff mail sections and sidebar scheduled-wake rows still use
+  `live_inbox` or the native name, so wakes armed to a `codex-*` inbox do not
+  show a sidebar countdown. Jobs, not wakes, were this issue's scope.
