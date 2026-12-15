@@ -322,11 +322,15 @@ impl RigPanel {
                 ),
                 Ok(probe) => {
                     if !probe.quiet {
+                        // Issue 140: no rotation animation here — an animated
+                        // icon redirties the whole window every frame, and on
+                        // this fleet some rig is ~always not-quiet, so the
+                        // panel burned ~1 core redrawing itself at vsync rate.
+                        // A static LoadCircle reads as a pending glyph.
                         indicators.push(
                             Icon::new(IconName::LoadCircle)
                                 .size(IconSize::XSmall)
                                 .color(Color::Muted)
-                                .with_rotate_animation(2)
                                 .into_any_element(),
                         );
                     }
@@ -850,7 +854,6 @@ impl RigPanel {
             }
             .render(cx)
             .cursor_pointer()
-            .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
             .on_click(cx.listener(move |panel, _, _, cx| {
                 panel.open_inbox = match panel.open_inbox.as_deref() {
                     Some(open) if open == click_name => None,
@@ -1019,7 +1022,6 @@ impl RigPanel {
         .selected(open_message)
         .render(cx)
         .cursor_pointer()
-        .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
         .on_click(cx.listener(move |panel, _, _, cx| {
             panel.open_message = match panel.open_message.as_deref() == Some(click_id.as_str()) {
                 true => None,
@@ -1332,18 +1334,19 @@ impl Row {
 
     fn render(self, cx: &App) -> Stateful<Div> {
         let colors = cx.theme().colors();
-        let icon = if self.spinning {
-            Icon::new(IconName::LoadCircle)
-                .size(IconSize::Small)
-                .color(self.icon_color)
-                .with_rotate_animation(2)
-                .into_any_element()
+        // Issue 140: the running-job spinner used `with_rotate_animation`,
+        // which redirties the whole window every animation frame — with a
+        // job ~always running somewhere on the fleet, the panel (and its
+        // expensive mail list) redrew at vsync rate forever, ~1 core. The
+        // static LoadCircle + the RUNNING meta already carry the state.
+        let icon = Icon::new(if self.spinning {
+            IconName::LoadCircle
         } else {
-            Icon::new(self.icon)
-                .size(IconSize::Small)
-                .color(self.icon_color)
-                .into_any_element()
-        };
+            self.icon
+        })
+        .size(IconSize::Small)
+        .color(self.icon_color)
+        .into_any_element();
         let meta_elements = meta_elements(self.meta, self.timestamp, cx);
         let title_line = h_flex()
             .min_w_0()
