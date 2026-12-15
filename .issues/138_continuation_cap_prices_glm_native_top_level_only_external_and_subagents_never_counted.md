@@ -1,7 +1,7 @@
 # 138 — continuation cap prices GLM-native top-level threads only: external agents and subagents are never counted
 
 **Status:** IN PROGRESS — filed 2026-12-15T02:56Z (zed lane @m3, owner directive 2026-12-15: "limit the agent cap only GLM aka zed native agent and dont limit subagent cap for all").
-**Claimed:** zed-56@amo until 2026-12-15T09:00Z
+**Claimed:** zed-56@amo until 2026-12-15T14:00Z
 
 ## Premise
 
