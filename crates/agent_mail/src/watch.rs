@@ -1242,6 +1242,9 @@ fn sync_job_spec(rigs: &crate::Rigs, rig_name: &str) -> crate::jobs::JobSpec {
         title: crate::sync::SYNC_JOB_TITLE.into(),
         argv: vec![bin, "rig".into(), "sync".into()],
         payload_declared: Vec::new(),
+        load_invariant: false,
+        gpu_serial: false,
+        no_cap: false,
         cwd: None,
         needs: crate::jobs::Needs {
             cores: 1.0,
@@ -2278,7 +2281,7 @@ fn defer_refires_over_cap(mailroom: &Mailroom, wakes: Vec<Incident>) -> Vec<Inci
             "deferred",
             &census.provenance_line(),
             &incident.fingerprint,
-            &crate::census::breakdown(&census.armed),
+            &census.breakdown(),
         ) {
             eprintln!("[watch] census journal write failed: {error:#}");
         }

@@ -364,9 +364,317 @@ pub(super) fn job(id: &str, lane: Lane, cores: f64) -> JobSpec {
         movable: false,
         moved_from: None,
         tenant: None,
+        load_invariant: false,
+        gpu_serial: false,
+        no_cap: false,
         env: Default::default(),
         submitted_at: now(),
     }
+}
+
+/// Issue 139 helper: a load-invariant exclusive (the lending seat).
+pub(super) fn li_job(id: &str, cores: f64) -> JobSpec {
+    let mut spec = job(id, Lane::Exclusive, cores);
+    spec.load_invariant = true;
+    spec
+}
+
+#[test]
+fn i139_reserve_scales_per_rig_and_never_exceeds_five() {
+    assert_eq!(super::exclusive_reserve(30.0), 5.0);
+    assert!((super::exclusive_reserve(16.0) - 3.2).abs() < 1e-9);
+    assert!((super::exclusive_reserve(12.0) - 2.4).abs() < 1e-9);
+    assert!((super::exclusive_reserve(6.0) - 1.2).abs() < 1e-9);
+    assert_eq!(super::exclusive_reserve(2.0), 0.4);
+}
+
+#[test]
+fn i139_shared_never_takes_the_reserve_but_an_exclusive_consumes_it() {
+    // Lane free: 30 cores, 25 packed — the 6th five-core ask cannot start
+    // (seat cap 5 would stop it first; this pins the fits() side).
+    let box30 = capacity(30.0, 0.0);
+    let mut reserved = Needs::default();
+    for id in ["s1", "s2", "s3", "s4", "s5"] {
+        let s = job(id, Lane::Shared, 5.0);
+        assert!(
+            super::fits(&s.needs, &box30, &reserved, false),
+            "{id} fits in the shared pool"
+        );
+        reserved.cores += 5.0;
+    }
+    let s6 = job("s6", Lane::Shared, 5.0);
+    assert!(
+        !super::fits(&s6.needs, &box30, &reserved, false),
+        "the reserve is closed to Shared"
+    );
+    // The exclusive lane held: the reserve releases (no double-count) —
+    // 25 cores of shared beside a 5-core LI exclusive on the same box.
+    let box_li = capacity(30.0, 0.0);
+    let mut li_reserved = Needs {
+        cores: 5.0,
+        ..Needs::default()
+    };
+    for id in ["s1", "s2", "s3", "s4", "s5"] {
+        let s = job(id, Lane::Shared, 5.0);
+        assert!(
+            super::fits(&s.needs, &box_li, &li_reserved, true),
+            "{id} fits beside the LI exclusive"
+        );
+        li_reserved.cores += 5.0;
+    }
+    assert!(
+        !super::fits(&s6.needs, &box_li, &li_reserved, true),
+        "25 lent cores is the ceiling — never 30"
+    );
+}
+
+#[test]
+fn i139_li_exclusive_lends_and_shared_flows_beside_it() {
+    // An LI exclusive runs; two shared jobs queue: BOTH start (lending).
+    let running = [li_job("li", 5.0)];
+    let queue = [job("a", Lane::Shared, 5.0), job("b", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["a", "b"],
+        "lending: shared flows beside a load-invariant exclusive"
+    );
+}
+
+#[test]
+fn i139_plain_exclusive_still_drains_everything() {
+    let running = [job("x0", Lane::Exclusive, 5.0)];
+    let queue = [job("a", Lane::Shared, 5.0)];
+    assert!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty(),
+        "the timing contract is verbatim: a plain exclusive drains the box"
+    );
+}
+
+#[test]
+fn i139_li_starts_into_the_reserve_beside_shared_and_waits_when_beyond() {
+    // Shared packed to 25 of 30; a 5-core LI exclusive starts (the reserve
+    // is its to consume); a 10-core one waits (only 5 free).
+    let running = [
+        job("s1", Lane::Shared, 5.0),
+        job("s2", Lane::Shared, 5.0),
+        job("s3", Lane::Shared, 5.0),
+        job("s4", Lane::Shared, 5.0),
+        job("s5", Lane::Shared, 5.0),
+    ];
+    let queue = [li_job("li5", 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["li5"],
+        "the LI seat starts into the reserve without a drain"
+    );
+    let queue = [li_job("li10", 10.0)];
+    assert!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty(),
+        "an ask beyond the free slice waits for a shared job to finish"
+    );
+}
+
+#[test]
+fn i139_plain_head_stops_long_shared_and_keeps_short_backfill() {
+    // Lane held by an LI exclusive; a PLAIN exclusive heads the queue:
+    // long shared stops, short estimated shared still flows (the T7(c)
+    // backfill wave is kept — round-3 amendment), nothing is killed.
+    let running = [li_job("li", 5.0)];
+    let queue = [
+        job("x", Lane::Exclusive, 5.0), // plain head
+        est(job("long", Lane::Shared, 5.0), 7200),
+        est(job("short", Lane::Shared, 5.0), 600),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["short"],
+        "drain: long stops, short backfill flows"
+    );
+}
+
+#[test]
+fn i139_li_queued_keeps_lending_flowing() {
+    // Lane held by an LI exclusive; the queued head is ALSO LI: no drain —
+    // the long shared job behind it still starts (round-3: the old `break`
+    // stalled lending behind a waiting seat).
+    let running = [li_job("li1", 5.0)];
+    let queue = [
+        li_job("li2", 5.0),
+        est(job("long", Lane::Shared, 5.0), 7200),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["long"],
+        "an LI queue head does not trigger the drain"
+    );
+}
+
+#[test]
+fn i139_shared_ahead_of_a_plain_exclusive_still_starts() {
+    // The plain exclusive is NOT the queue head: no drain. The shared job
+    // ahead starts; the exclusive waits for its own empty-box contract.
+    let queue = [job("s", Lane::Shared, 5.0), job("x", Lane::Exclusive, 5.0)];
+    assert_eq!(
+        admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
+        vec!["s"],
+        "the exclusive is not the head — no drain, the shared job starts"
+    );
+}
+
+#[test]
+fn i139_gpu_serial_serializes_while_shared_flows() {
+    let mut g1 = job("g1", Lane::Shared, 5.0);
+    g1.gpu_serial = true;
+    g1.needs.gpu_mem_gb = 16.0;
+    let mut g2 = job("g2", Lane::Shared, 5.0);
+    g2.gpu_serial = true;
+    g2.needs.gpu_mem_gb = 16.0;
+    let mut plain = capacity(30.0, 0.0);
+    plain.gpu_free_gb = Some(64.0);
+    let running = [g1];
+    let queue = [g2.clone(), job("s", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit(&queue, &running, &plain, true, true, &NO_QUOTAS),
+        vec!["s"],
+        "exactly one gpu-serial seat at a time; shared CPU flows beside it"
+    );
+    let queue = [g2];
+    assert_eq!(
+        admit(&queue, &running, &plain, true, true, &NO_QUOTAS).is_empty(),
+        true,
+        "the second gpu-serial job waits"
+    );
+}
+
+#[test]
+fn i139_seat_cap_bounds_the_shared_pool() {
+    let queue = [
+        job("a", Lane::Shared, 5.0),
+        job("b", Lane::Shared, 5.0),
+        job("c", Lane::Shared, 5.0),
+    ];
+    let mut policy = AdmitPolicy::default();
+    policy.max_shared_seats = 2;
+    let started = admit_with(
+        &queue,
+        &[],
+        &capacity(30.0, 0.0),
+        true,
+        true,
+        &NO_QUOTAS,
+        &policy,
+    );
+    assert_eq!(started.len(), 2, "the third five-core ask waits for a seat");
+}
+
+#[test]
+fn i139_thread_caps_lane_scoped_and_submitter_vars_win() {
+    use super::thread_caps_for;
+    // Shared: capped.
+    let shared = job("s", Lane::Shared, 5.0);
+    let caps = thread_caps_for(&shared).expect("shared is capped");
+    assert_eq!(caps.get("RAYON_NUM_THREADS").map(String::as_str), Some("5"));
+    assert_eq!(caps.get("MAKEFLAGS").map(String::as_str), Some("-j5"));
+    assert!(
+        caps.contains_key("VECLIB_MAXIMUM_THREADS"),
+        "accelerate is covered"
+    );
+    // Plain exclusive: NEVER capped (the timing cell keeps its defaults).
+    let plain = job("x", Lane::Exclusive, 5.0);
+    assert!(thread_caps_for(&plain).is_none());
+    // LI exclusive: capped (it co-tenants, so the cap is the point).
+    assert!(thread_caps_for(&li_job("li", 5.0)).is_some());
+    // Opt-out.
+    let mut off = job("s2", Lane::Shared, 5.0);
+    off.no_cap = true;
+    assert!(thread_caps_for(&off).is_none());
+    // Submitter-set vars win.
+    let mut own = job("s3", Lane::Shared, 5.0);
+    own.env.insert("RAYON_NUM_THREADS".into(), "2".into());
+    let caps = thread_caps_for(&own).expect("the other vars still inject");
+    assert!(
+        !caps.contains_key("RAYON_NUM_THREADS"),
+        "a submitter-set var is never overridden"
+    );
+    // Fractional ask floors to a whole thread count.
+    let mut frac = job("s4", Lane::Shared, 2.5);
+    frac.needs.cores = 2.5;
+    let caps = thread_caps_for(&frac).expect("fractional asks still cap");
+    assert_eq!(caps.get("CARGO_BUILD_JOBS").map(String::as_str), Some("2"));
+}
+
+#[test]
+fn i139_servability_refuses_an_ask_beyond_the_reserve() {
+    use super::reserve_servability_refusal;
+    // 30-core rig, reserve 5: 26 cores can never pack → refuse.
+    assert!(reserve_servability_refusal(30, 26.0, Lane::Shared, false).is_some());
+    // 25 fits exactly.
+    assert!(reserve_servability_refusal(30, 25.0, Lane::Shared, false).is_none());
+    // A plain exclusive is exempt (seat math does not bind it).
+    assert!(reserve_servability_refusal(30, 26.0, Lane::Exclusive, false).is_none());
+    // An LI exclusive IS seat-bound.
+    assert!(reserve_servability_refusal(30, 26.0, Lane::Exclusive, true).is_some());
+    // Small rig: the reserve scales down (2-core rig keeps 0.4).
+    assert!(reserve_servability_refusal(2, 1.6, Lane::Shared, false).is_none());
+    assert!(reserve_servability_refusal(2, 2.0, Lane::Shared, false).is_some());
+}
+
+#[test]
+fn i139_old_specs_still_decode() {
+    // The serde-default law: a spec JSON written before issue 139 decodes
+    // with the new fields false — the plain-exclusive reading.
+    let old = r#"{
+        "id": "01old", "lane": "exclusive", "title": "t", "argv": ["true"],
+        "submitted_at": "2026-12-15T00:00:00+00:00"
+    }"#;
+    let spec: JobSpec = serde_json::from_str(old).expect("old spec decodes");
+    assert!(!spec.load_invariant);
+    assert!(!spec.gpu_serial);
+    assert!(!spec.no_cap);
 }
 
 fn capacity(cores: f64, load: f64) -> Capacity {
@@ -383,15 +691,18 @@ fn shared_jobs_admit_by_resources_and_backfill() {
     let queue = [
         job("a", Lane::Shared, 8.0),
         job("b", Lane::Shared, 20.0),
-        job("c", Lane::Shared, 4.0),
+        job("c", Lane::Shared, 2.0),
     ];
-    // 16 cores, load 2: a (8) fits, b (20) cannot, c (4) backfills.
+    // 16 cores, load 2, the issue-139 reserve (min(5, 20%) = 3.2): a (8)
+    // fits (8 <= 16 - 3.2 - 2), b (20) cannot, c (2) fits (2 <= 2.8).
     assert_eq!(
         admit(&queue, &[], &capacity(16.0, 2.0), false, true, &NO_QUOTAS),
         vec!["a", "c"]
     );
-    // Declared reservations count even before the load shows them.
-    let running = [job("r", Lane::Shared, 12.0)];
+    // Declared reservations count even before the load shows them: r(9)
+    // leaves 16 - 3.2 - 9 = 3.8 packable — the big ask refuses, the small
+    // one starts.
+    let running = [job("r", Lane::Shared, 9.0)];
     assert_eq!(
         admit(
             &queue,
@@ -485,26 +796,36 @@ fn blocking_axis_names_cores_memory_then_gpu() {
     gpu_job.needs.mem_gb = 4.0;
     // GPU ask vs None reads gpu-memory only when cores/memory pass.
     assert_eq!(
-        blocking_axis(&gpu_job.needs, &capacity(16.0, 0.0), &Needs::default()),
+        blocking_axis(
+            &gpu_job.needs,
+            &capacity(16.0, 0.0),
+            &Needs::default(),
+            false
+        ),
         Some("gpu-memory")
     );
     // Cores blocks first.
     assert_eq!(
-        blocking_axis(&gpu_job.needs, &capacity(16.0, 16.0), &Needs::default()),
+        blocking_axis(
+            &gpu_job.needs,
+            &capacity(16.0, 16.0),
+            &Needs::default(),
+            false
+        ),
         Some("cores")
     );
     // Memory blocks before GPU.
     let mut tight = capacity(16.0, 0.0);
     tight.mem_free_gb = Some(2.0);
     assert_eq!(
-        blocking_axis(&gpu_job.needs, &tight, &Needs::default()),
+        blocking_axis(&gpu_job.needs, &tight, &Needs::default(), false),
         Some("memory")
     );
     // Everything passing: no axis.
     let mut fine = capacity(16.0, 0.0);
     fine.gpu_free_gb = Some(20.0);
     assert_eq!(
-        blocking_axis(&gpu_job.needs, &fine, &Needs::default()),
+        blocking_axis(&gpu_job.needs, &fine, &Needs::default(), false),
         None
     );
     // Reserved GPU on the running set narrows the free band.
@@ -513,7 +834,7 @@ fn blocking_axis_names_cores_memory_then_gpu() {
         ..Needs::default()
     };
     assert_eq!(
-        blocking_axis(&gpu_job.needs, &fine, &reserved),
+        blocking_axis(&gpu_job.needs, &fine, &reserved, false),
         Some("gpu-memory")
     );
 }
@@ -524,16 +845,16 @@ fn gpu_jobs_need_free_gpu_memory() {
     gpu_job.needs.gpu_mem_gb = 10.0;
     let mut capacity = capacity(16.0, 0.0);
     assert!(
-        !fits(&gpu_job.needs, &capacity, &Needs::default()),
+        !fits(&gpu_job.needs, &capacity, &Needs::default(), false),
         "no GPU"
     );
     capacity.gpu_free_gb = Some(20.0);
-    assert!(fits(&gpu_job.needs, &capacity, &Needs::default()));
+    assert!(fits(&gpu_job.needs, &capacity, &Needs::default(), false));
     let reserved = Needs {
         gpu_mem_gb: 15.0,
         ..Needs::default()
     };
-    assert!(!fits(&gpu_job.needs, &capacity, &reserved));
+    assert!(!fits(&gpu_job.needs, &capacity, &reserved, false));
 }
 
 #[test]
@@ -2811,10 +3132,11 @@ fn fairness_boosts_the_longest_waiting_tenant_inside_a_tier_and_stays_determinis
 
 #[test]
 fn two_tenants_interleave_under_one_tier_as_each_slot_frees() {
-    // Two slots on the rig, each job takes one. a submitted everything
-    // first; b's job must not wait for a's whole stream to drain once b
-    // has become the longest waiter.
-    let room = capacity(2.0, 0.0);
+    // Two slots on the rig, each job takes one (2.5 cores so the
+    // issue-139 reserve — min(5, 20%) = 0.5 — still leaves two 1-core
+    // seats). a submitted everything first; b's job must not wait for a's
+    // whole stream to drain once b has become the longest waiter.
+    let room = capacity(2.5, 0.0);
     let a = |id: &str, at: &str| tenant_job(id, "partner-a", at, 7200);
     let b = |id: &str, at: &str| tenant_job(id, "partner-b", at, 7200);
     let mut state = vec![
@@ -3441,6 +3763,8 @@ fn line(id: &str, lane: &str, est_secs: Option<u64>) -> JobLine {
         needs_caps: Vec::new(),
         movable: false,
         tenant: None,
+        load_invariant: false,
+        gpu_serial: false,
     }
 }
 
@@ -3490,6 +3814,7 @@ fn t7c_short_estimated_shared_jobs_backfill_one_wave_past_a_contention_blocked_e
     let blocked = AdmitPolicy {
         contention_blocked: true,
         now: None,
+        ..AdmitPolicy::default()
     };
     assert_eq!(
         admit_with(&queue, &[], &idle, false, true, &NO_QUOTAS, &blocked),
@@ -3540,6 +3865,7 @@ fn t7a_a_longer_tier_exclusive_yields_to_a_shorter_tier_job_waiting_on_capacity_
     let policy = AdmitPolicy {
         contention_blocked: false,
         now: Some(now),
+        ..AdmitPolicy::default()
     };
     assert!(
         admit_with(&queue(5 * 60), &[], &idle, true, true, &NO_QUOTAS, &policy).is_empty(),

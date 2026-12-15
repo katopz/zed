@@ -122,6 +122,11 @@ pub struct RunEnvironment {
     /// that did not start QUIET is suspect regardless of its numbers.
     #[serde(default)]
     pub quiet_at_start: Option<bool>,
+    /// Issue 139: the injected thread caps (`None` when none were applied
+    /// or on older records) — part of the run's provenance, read beside
+    /// `quiet_at_start` when a cell's numbers are adjudicated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_caps: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl RunEnvironment {
@@ -146,6 +151,7 @@ impl RunEnvironment {
                 .and_then(|target| target.split_once('@').map(|(_, sha)| sha.to_string())),
             manifest_blake3: manifest_blake3.map(str::to_string),
             quiet_at_start: None,
+            thread_caps: None,
         }
     }
 

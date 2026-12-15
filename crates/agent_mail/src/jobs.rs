@@ -267,6 +267,33 @@ pub struct JobSpec {
     /// byte-identical to one written before tenancy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Load-invariant declaration (issue 139): the products are provably
+    /// unaffected by co-tenant contention (deterministic rows + digests).
+    /// Meaningful ONLY on [`Lane::Exclusive`]: the booking KEEPS the
+    /// exclusive seat (lane serialization + the foreign-poison auto-cancel
+    /// defense) and DROPS the quiet requirement — managed Shared jobs admit
+    /// beside it (lending) and it may start into the exclusive reserve
+    /// beside them. A plain Exclusive ignores it; a Shared booking records
+    /// it as an annotation with no admission effect. Absent on specs
+    /// written before 139 — decodes `false`, the plain-Exclusive reading.
+    #[serde(default)]
+    pub load_invariant: bool,
+    /// GPU-serial class (issue 139): serialized among gpu-serial jobs (one
+    /// at a time) while managed Shared CPU work admits beside it. Requires
+    /// an explicit `needs.gpu_mem_gb > 0` at submit — a GPU job that omits
+    /// the ask must not pile onto the GPU. GPU TIMING cells still book
+    /// plain Exclusive. Never a [`Lane`] variant: [`Lane`] is a two-variant
+    /// lowercase serde enum with no catch-all, so a new variant would be
+    /// unreadable by any un-swapped binary — this field decodes absent.
+    #[serde(default)]
+    pub gpu_serial: bool,
+    /// Thread-cap opt-out (issue 139): the executor injects thread-count
+    /// env vars from `needs.cores` on Shared and load-invariant Exclusive
+    /// bookings; `--no-cap` declines the injection. A cell that prices its
+    /// own thread topology (or needs its own float reduction order) sets
+    /// its own vars — which win over the injection regardless.
+    #[serde(default)]
+    pub no_cap: bool,
     /// Extra environment for the job process (issue 096 A(ii): the headless
     /// relaunch sets the hook no-wait flag portably — no `env` binary on
     /// Windows). Skipped on the wire when empty, so older specs are
@@ -516,6 +543,13 @@ pub struct JobLine {
     /// that only reads `text` still sees who holds the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Issue 139: load-invariant exclusive (the lending seat) — `false` on
+    /// probes from older builds, which read every exclusive as plain.
+    #[serde(default)]
+    pub load_invariant: bool,
+    /// Issue 139: GPU-serial seat. `false` on older probes.
+    #[serde(default)]
+    pub gpu_serial: bool,
 }
 
 pub struct JobSummary {
@@ -563,6 +597,14 @@ pub fn pick_rig(
                 return None;
             }
             let free = probe.cores as f64 - probe.load1.unwrap_or(0.0);
+            // Issue 139: the target's Shared-only reserve is assumed
+            // ARMED at pick time (the lane state there is unknown) — the
+            // conservative read, so `auto` never lands a job the seat
+            // math would refuse.
+            let free = match lane {
+                Lane::Shared => free - exclusive_reserve(probe.cores as f64),
+                Lane::Exclusive => free,
+            };
             let unfit = match lane {
                 Lane::Exclusive => usize::from(!(probe.quiet && probe.running.is_empty())),
                 Lane::Shared => usize::from(free < needs.cores),
@@ -895,12 +937,33 @@ pub struct Capacity {
     pub gpu_free_gb: Option<f64>,
 }
 
+/// Issue 139: the per-rig Shared-only reserve — the last slice of the box
+/// Shared admission may never touch, so an Exclusive can start without
+/// waiting for a shared drain. Scales down on small rigs so the default
+/// 5-core ask never starves a rig under 10 cores (bmo: 5.0 of 30; a
+/// 12-core rig: 2.4; a 6-core rig: 1.2).
+pub const EXCLUSIVE_RESERVE_CORES: f64 = 5.0;
+
+pub fn exclusive_reserve(cores: f64) -> f64 {
+    (cores * 0.2).min(EXCLUSIVE_RESERVE_CORES)
+}
+
 /// Whether a shared job fits next to the running ones. Both the measured load
 /// and the declared reservations must leave room: load lags a just-started
 /// job, and reservations miss work nobody declared.
-pub fn fits(needs: &Needs, capacity: &Capacity, reserved: &Needs) -> bool {
+///
+/// `exclusive_running` gates the Shared-only reserve (issue 139): it applies
+/// ONLY while the exclusive lane is free — an Exclusive consumes the reserve
+/// (that is what makes its start instant), and re-applying it while one runs
+/// would double-count its ask (bmo would lend Shared 20 cores instead of 25).
+pub fn fits(needs: &Needs, capacity: &Capacity, reserved: &Needs, exclusive_running: bool) -> bool {
     let busy_cores = capacity.load1.unwrap_or(0.0).max(reserved.cores);
-    let cores_ok = needs.cores <= (capacity.cores - busy_cores).max(0.0);
+    let reserve = if exclusive_running {
+        0.0
+    } else {
+        exclusive_reserve(capacity.cores)
+    };
+    let cores_ok = needs.cores <= (capacity.cores - reserve - busy_cores).max(0.0);
     let mem_ok = capacity
         .mem_free_gb
         .is_none_or(|free| needs.mem_gb + MEM_HEADROOM_GB <= free);
@@ -925,9 +988,19 @@ fn render_capacity() -> Capacity {
 
 /// Issue 079 — which axis of [`fits`] fails first, for the queue-head
 /// render. Pure; the scheduler admits, this only names the blocker.
-pub fn blocking_axis(needs: &Needs, capacity: &Capacity, reserved: &Needs) -> Option<&'static str> {
+pub fn blocking_axis(
+    needs: &Needs,
+    capacity: &Capacity,
+    reserved: &Needs,
+    exclusive_running: bool,
+) -> Option<&'static str> {
     let busy_cores = capacity.load1.unwrap_or(0.0).max(reserved.cores);
-    if needs.cores > (capacity.cores - busy_cores).max(0.0) {
+    let reserve = if exclusive_running {
+        0.0
+    } else {
+        exclusive_reserve(capacity.cores)
+    };
+    if needs.cores > (capacity.cores - reserve - busy_cores).max(0.0) {
         return Some("cores");
     }
     if capacity
@@ -959,6 +1032,70 @@ pub fn ensure_gpu_ask_servable(gpu_mem_gb: f64, gpu_capable: bool) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// Issue 139: per-rig servability for the reserve era — a Shared (or
+/// load-invariant Exclusive) ask bigger than `cores - reserve` can never be
+/// packed beside the Shared-only reserve, so refuse at submit naming both
+/// numbers instead of queueing a forever-wait. A plain Exclusive is
+/// exempt (it takes the whole box and needs no seat math).
+pub fn reserve_servability_refusal(
+    rig_cores: usize,
+    needs_cores: f64,
+    lane: Lane,
+    load_invariant: bool,
+) -> Option<String> {
+    let seat_ask = match lane {
+        Lane::Exclusive => load_invariant,
+        Lane::Shared => true,
+    };
+    if !seat_ask || needs_cores <= 0.0 {
+        return None;
+    }
+    let free = rig_cores as f64 - exclusive_reserve(rig_cores as f64);
+    (needs_cores > free).then(|| {
+        format!(
+            "rig has {rig_cores} cores and keeps {:.1} reserved for exclusive starts —              an ask of {needs_cores} cores can never be packed beside it (issue 139);              lower --cores or use a bigger rig",
+            exclusive_reserve(rig_cores as f64)
+        )
+    })
+}
+
+/// Issue 139: the declared-ask thread caps injected at spawn for Shared and
+/// load-invariant Exclusive bookings — NEVER a plain Exclusive (a timing
+/// cell keeps its default thread environment). Only vars the submitter did
+/// NOT set: the injection lands before `spec.env` is applied, and an argv
+/// `NAME=VALUE` env form wins over everything. Honest limit, disclosed in
+/// the job log: a job whose libraries ignore these vars is NOT capped, and
+/// a thread count can change float reduction order — a job that needs its
+/// own order sets its own vars explicitly and wins.
+pub fn thread_caps_for(spec: &JobSpec) -> Option<std::collections::BTreeMap<String, String>> {
+    let inject = match spec.lane {
+        Lane::Shared => !spec.no_cap,
+        Lane::Exclusive => spec.load_invariant && !spec.no_cap,
+    };
+    if !inject {
+        return None;
+    }
+    let threads = spec.needs.cores.floor().max(1.0);
+    let n = format!("{threads}");
+    let mut caps = std::collections::BTreeMap::new();
+    for var in [
+        "CARGO_BUILD_JOBS",
+        "RAYON_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+    ] {
+        if !spec.env.contains_key(var) {
+            caps.insert(var.to_string(), n.clone());
+        }
+    }
+    if !spec.env.contains_key("MAKEFLAGS") {
+        caps.insert("MAKEFLAGS".to_string(), format!("-j{threads}"));
+    }
+    (!caps.is_empty()).then_some(caps)
 }
 
 /// Tier boundaries for the queue order: estimates under a minute, under a
@@ -1100,7 +1237,7 @@ pub fn admit(
 /// sprint!326 T7 — the dispatcher tune's admission signals. The default is
 /// the pre-T7 behavior (every test of [`admit`] pins it); the scheduler
 /// passes both signals.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AdmitPolicy {
     /// T7(c), the "kick swallowed on a non-quiet box" class: nothing managed
     /// runs, the cooldown has passed, and the rig is still not quiet — the
@@ -1119,7 +1256,27 @@ pub struct AdmitPolicy {
     /// makes a job that can never fit cost the head at most its estimate,
     /// never a deadlock; an unreadable `submitted_at` never holds.
     pub now: Option<chrono::DateTime<chrono::Utc>>,
+    /// Issue 139: the per-rig cap on concurrently-running Shared jobs.
+    /// `Default` is 5 (with the 5-core default ask that bounds the shared
+    /// pool at 25 cores on bmo — the Shared-only reserve's complement).
+    /// Set from the rig's `max_shared_seats` (absent rigs.json key = 5).
+    pub max_shared_seats: usize,
 }
+
+impl Default for AdmitPolicy {
+    fn default() -> Self {
+        Self {
+            contention_blocked: false,
+            now: None,
+            max_shared_seats: DEFAULT_MAX_SHARED_SEATS,
+        }
+    }
+}
+
+/// Issue 139: the default per-rig Shared-seat cap when `rigs.json` does not
+/// name one. With the 5-core default ask this bounds the shared pool at 25
+/// cores on bmo — exactly the 5-core reserve's complement.
+pub const DEFAULT_MAX_SHARED_SEATS: usize = 5;
 
 /// Whether `job` (skipped above an Exclusive head for capacity) still holds
 /// a longer-tier head at `now` — the T7(a) bound, pure.
@@ -1143,15 +1300,40 @@ pub fn admit_with(
     policy: &AdmitPolicy,
 ) -> Vec<String> {
     let mut start = Vec::new();
-    if running.iter().any(|job| job.lane == Lane::Exclusive) {
+    // Issue 139: a PLAIN (timing-contract) exclusive still drains the whole
+    // box — nothing starts while it runs, verbatim. A load-invariant
+    // exclusive keeps the seat (lane serialization + foreign-poison
+    // defense) but does NOT hold the drain: managed Shared jobs lend the
+    // rest of the box beside it.
+    if running
+        .iter()
+        .any(|job| job.lane == Lane::Exclusive && !job.load_invariant)
+    {
         return start;
     }
+    let lane_held = running.iter().any(|job| job.lane == Lane::Exclusive);
+    // The drain rule (issue 139 T5): when the first QUEUED exclusive in
+    // admission order is plain and next-admissible, long Shared jobs stop
+    // starting — they may FINISH, never be killed (forward-only) — so the
+    // box is ready when the lane frees. The short-estimate backfill wave
+    // below stays armed. An LI exclusive ahead in the queue means NO drain:
+    // it is co-tenant-tolerant and the lane serializes anyway, so lending
+    // keeps flowing.
+    let plain_exclusive_head = matches!(
+        queue.first(),
+        Some(job) if job.lane == Lane::Exclusive && !job.load_invariant
+    );
     let mut reserved = Needs::default();
     for job in running {
         reserved.cores += job.needs.cores;
         reserved.mem_gb += job.needs.mem_gb;
         reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
     }
+    let mut shared_seats = running
+        .iter()
+        .filter(|job| job.lane == Lane::Shared)
+        .count();
+    let mut gpu_serial_busy = running.iter().any(|job| job.gpu_serial);
     // Running counts include what this pass has already admitted, so a tenant
     // at 0 running cannot start its whole queue in one sweep.
     let mut running_per_tenant: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1175,9 +1357,36 @@ pub fn admit_with(
             Lane::Exclusive => {
                 let held = !job.urgent
                     && waiting_shorter.is_some_and(|tier| tier < job_tier(job.est_secs));
-                // First in line: everything behind waits, even what would fit.
+                if job.load_invariant {
+                    // Issue 139: the lending seat. Starts into the reserve
+                    // beside managed Shared co-tenants — foreign quiet only
+                    // (the scheduler excludes the running managed trees from
+                    // the probe), the lane must be free (concurrency-1 for
+                    // any exclusive kind), and the ask must fit what the
+                    // shared pool left (the reserve is its to consume).
+                    if !held
+                        && !lane_held
+                        && quiet
+                        && cooled
+                        && job.needs.cores
+                            <= (capacity.cores - capacity.load1.unwrap_or(0.0).max(reserved.cores))
+                                .max(0.0)
+                    {
+                        start.push(job.id.clone());
+                        reserved.cores += job.needs.cores;
+                        reserved.mem_gb += job.needs.mem_gb;
+                        reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
+                    }
+                    // Continue the walk either way: Shared queued behind an
+                    // LI exclusive keep flowing (the old `break` stalled
+                    // lending behind a waiting seat).
+                    continue;
+                }
+                // Plain exclusive: the timing contract, UNCHANGED — the box
+                // empty, foreign-quiet, cooled. Everything behind waits.
                 if !held && running.is_empty() && start.is_empty() && quiet && cooled {
                     start.push(job.id.clone());
+                    return start;
                 }
                 if !held
                     && policy.contention_blocked
@@ -1186,6 +1395,15 @@ pub fn admit_with(
                     && cooled
                 {
                     backfilling = true;
+                    continue;
+                }
+                // Issue 139: the lane is held by a load-invariant exclusive
+                // — this plain exclusive is serialized-waiting, not blocking:
+                // the Shared arm's drain gate stops the long starts, so the
+                // walk continues for the short backfill wave instead of
+                // `break`-ing lending shut (round-3 fix). With the lane
+                // FREE, the old `break` stands: the head blocks the line.
+                if lane_held {
                     continue;
                 }
                 break;
@@ -1198,7 +1416,27 @@ pub fn admit_with(
             {
                 continue;
             }
+            // Issue 139 T5: a plain-exclusive head stops LONG Shared starts
+            // (drain before the timing cell); short estimates still flow —
+            // the T7(c) backfill wave is kept, never deleted.
+            Lane::Shared
+                if plain_exclusive_head
+                    && !job
+                        .est_secs
+                        .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS) =>
+            {
+                continue;
+            }
             Lane::Shared => {
+                // Issue 139: the GPU-serial seat is busy — exactly one
+                // gpu-serial job at a time; Shared CPU work is unaffected.
+                if job.gpu_serial && gpu_serial_busy {
+                    continue;
+                }
+                // Issue 139: the per-rig Shared-seat cap.
+                if shared_seats >= policy.max_shared_seats {
+                    continue;
+                }
                 let running_of = job
                     .tenant
                     .as_deref()
@@ -1219,13 +1457,17 @@ pub fn admit_with(
                 {
                     continue;
                 }
-                if fits(&job.needs, capacity, &reserved) {
+                if fits(&job.needs, capacity, &reserved, lane_held) {
                     reserved.cores += job.needs.cores;
                     reserved.mem_gb += job.needs.mem_gb;
                     reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
                     if let Some(tenant) = job.tenant.as_deref() {
                         *running_per_tenant.entry(tenant).or_default() += 1;
                     }
+                    if job.gpu_serial {
+                        gpu_serial_busy = true;
+                    }
+                    shared_seats += 1;
                     start.push(job.id.clone());
                 } else if let Some(now) = policy.now
                     && holds_longer_head(job, now)
@@ -1556,9 +1798,26 @@ impl Mailroom {
         // One contention read serves both signals: `quiet` (the Exclusive
         // head may start) and T7(c)'s `contention_blocked` (it may not, for a
         // reason outside the queue).
-        let contention_quiet =
-            (needs_quiet && running.is_empty()).then(|| rig::contention(&[], &[]).quiet());
-        let quiet = contention_quiet == Some(true);
+        //
+        // Issue 139: the read EXCLUDES the running managed trees (their
+        // recorded roots) when any exist, so a load-invariant exclusive's
+        // start test is FOREIGN-quiet only — managed Shared co-tenants are
+        // the lending, not contention. With nothing managed running this is
+        // byte-identical to the old `contention(&[], &[])`; a plain
+        // Exclusive still requires `running.is_empty()` in `admit_with`, so
+        // its semantics are unchanged.
+        let quiet = if needs_quiet {
+            let mut roots: Vec<u32> = Vec::new();
+            for path in json_files(&self.jobs_dir("running")) {
+                if let Some(record) = read_json::<JobRecord>(&path) {
+                    roots.push(record.executor_pid);
+                    roots.extend(record.child_pid);
+                }
+            }
+            rig::contention(&roots, &[]).quiet()
+        } else {
+            false
+        };
         let cooled = fs::metadata(self.jobs_dir("last_exclusive_end"))
             .and_then(|metadata| metadata.modified())
             .ok()
@@ -1572,9 +1831,16 @@ impl Mailroom {
             // `--gpu-mem` ask must not queue forever against `None`.
             gpu_free_gb: rig::gpu_free_gb(),
         };
+        let contention_blocked = needs_quiet && running.is_empty() && !quiet;
         let policy = AdmitPolicy {
-            contention_blocked: contention_quiet == Some(false),
+            contention_blocked,
             now: Some(chrono::Utc::now()),
+            max_shared_seats: self
+                .rigs()
+                .ok()
+                .and_then(|rigs| rigs.rigs.get(&rigs.self_rig).cloned())
+                .and_then(|rig| rig.max_shared_seats)
+                .unwrap_or(DEFAULT_MAX_SHARED_SEATS),
         };
         let start = admit_with(&queue, &running, &capacity, quiet, cooled, &quotas, &policy);
         for id in &start {
@@ -1781,6 +2047,9 @@ impl Mailroom {
         write_json(&record_path, &record)?;
         fs::remove_file(&starting).ok();
         let rig_name = self.rigs().map(|rigs| rigs.self_rig).unwrap_or_default();
+        // Issue 139: declared-ask thread caps — computed once, logged, and
+        // recorded with the run's provenance.
+        let thread_caps = thread_caps_for(&record.spec);
         let mut environment = RunEnvironment::capture(
             &rig_name,
             record.spec.worktree.as_deref(),
@@ -1790,6 +2059,7 @@ impl Mailroom {
                 .as_ref()
                 .map(|verify| verify.manifest_blake3.as_str()),
         );
+        environment.thread_caps = thread_caps.clone();
         // Clean-environment evidence (issue 056): a timed cell that did not
         // start QUIET is suspect however its numbers turn out. Own pid is
         // excluded — the executor itself is not a contender.
@@ -1873,6 +2143,16 @@ impl Mailroom {
             for line in &tree_lines {
                 let _ = writeln!(log, "# tree: {line}");
             }
+            // Issue 139: the injected thread caps, in the log header where
+            // every red-run adjudicator reads the box state.
+            if let Some(caps) = &thread_caps {
+                let rendered = caps
+                    .iter()
+                    .map(|(var, value)| format!("{var}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = writeln!(log, "# thread-caps: {rendered}");
+            }
             if let Some(checkout) = &checkout {
                 let _ = writeln!(
                     log,
@@ -1921,6 +2201,12 @@ impl Mailroom {
             if let Some(root) = &checkout.root {
                 command.env("AGENT_MAIL_MIRROR_ROOT", root);
                 command.env("AGENT_MAIL_MIRROR_TARGETS", checkout.target_dirs_env());
+            }
+        }
+        // Issue 139: inject BEFORE spec.env so a submitter-set var wins.
+        if let Some(caps) = &thread_caps {
+            for (var, value) in caps {
+                command.env(var, value);
             }
         }
         command.envs(&record.spec.env);
@@ -2616,10 +2902,37 @@ impl Mailroom {
         est_secs: Option<u64>,
         urgent: Option<bool>,
     ) -> Result<String> {
+        self.set_job(id, est_secs, urgent, None, None, None, None, None)
+    }
+
+    /// Issue 139: the full queued-job reclass — estimate/urgent (the old
+    /// `set_job_est` shape) plus seat asks: `--cores`, `--mem`, lane moves,
+    /// `--load-invariant`, `--gpu-serial`. QUEUED jobs only (running jobs
+    /// cannot be re-seated — no spawn-time env exists post-start, and the
+    /// poison watch is bound to the record's lane); refusals leave the spec
+    /// byte-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_job(
+        &self,
+        id: &str,
+        est_secs: Option<u64>,
+        urgent: Option<bool>,
+        cores: Option<f64>,
+        mem_gb: Option<f64>,
+        lane: Option<Lane>,
+        load_invariant: Option<bool>,
+        gpu_serial: Option<bool>,
+    ) -> Result<String> {
         validate_name(id)?;
         anyhow::ensure!(
-            est_secs.is_some() || urgent.is_some(),
-            "nothing to set: pass --est and/or --urgent/--deurgent"
+            est_secs.is_some()
+                || urgent.is_some()
+                || cores.is_some()
+                || mem_gb.is_some()
+                || lane.is_some()
+                || load_invariant.is_some()
+                || gpu_serial.is_some(),
+            "nothing to set: pass --est/--urgent/--deurgent and/or --cores/--mem/--lane/--load-invariant/--gpu-serial"
         );
         let id = &resolve_job_id(&self.jobs_dir(""), id)?;
         let queued = self.jobs_dir("queue").join(format!("{id}.json"));
@@ -2631,6 +2944,35 @@ impl Mailroom {
         }
         if let Some(urgent) = urgent {
             spec.urgent = urgent;
+        }
+        if let Some(cores) = cores {
+            spec.needs.cores = cores;
+        }
+        if let Some(mem_gb) = mem_gb {
+            spec.needs.mem_gb = mem_gb;
+        }
+        if let Some(lane) = lane {
+            spec.lane = lane;
+        }
+        if let Some(load_invariant) = load_invariant {
+            if load_invariant && spec.lane != Lane::Exclusive {
+                anyhow::bail!("--load-invariant is an Exclusive-lane declaration (issue 139)");
+            }
+            spec.load_invariant = load_invariant;
+        }
+        if gpu_serial == Some(true) {
+            if spec.lane != Lane::Shared {
+                anyhow::bail!("--gpu-serial books on the Shared lane (issue 139)");
+            }
+            if spec.needs.gpu_mem_gb <= 0.0 {
+                anyhow::bail!(
+                    "--gpu-serial needs an explicit --gpu-mem > 0 at submit or reclass \
+                     (issue 139: a GPU job that omits the ask must not pile onto the GPU)"
+                );
+            }
+            spec.gpu_serial = true;
+        } else if gpu_serial == Some(false) {
+            spec.gpu_serial = false;
         }
         write_json(&queued, &spec)?;
         let mut queue: Vec<JobSpec> = json_files(&self.jobs_dir("queue"))
@@ -2723,9 +3065,16 @@ impl Mailroom {
                         format!("rig {name} is unreachable — no fit check, no move")
                     })?;
                 let free = probe.cores as f64 - probe.load1.unwrap_or(0.0);
+                // Issue 139: a Shared job must fit beside the target's
+                // Shared-only reserve (assumed armed — the lane state at
+                // the destination is unknown).
+                let free = match spec.lane {
+                    Lane::Shared => free - exclusive_reserve(probe.cores as f64),
+                    Lane::Exclusive => free,
+                };
                 anyhow::ensure!(
                     spec.lane == Lane::Exclusive || free >= spec.needs.cores,
-                    "rig {name} has {free:.1} free cores, job needs {}",
+                    "rig {name} has {free:.1} packable cores (after the issue-139 reserve), job needs {}",
                     spec.needs.cores
                 );
                 name.to_string()
@@ -3163,6 +3512,8 @@ impl Mailroom {
                 needs_caps: record.spec.needs.caps.clone(),
                 movable: record.spec.movable,
                 tenant: record.spec.tenant.clone(),
+                load_invariant: record.spec.load_invariant,
+                gpu_serial: record.spec.gpu_serial,
             });
         }
         let mut queued: Vec<JobSpec> = json_files(&self.jobs_dir("queue"))
@@ -3177,8 +3528,16 @@ impl Mailroom {
             .first()
             .filter(|head| head.lane == Lane::Shared)
             .and_then(|head| {
-                blocking_axis(&head.needs, &render_capacity(), &reserved)
-                    .map(|axis| format!(" · BLOCKED: {axis}"))
+                let exclusive_running = running_specs
+                    .iter()
+                    .any(|spec| spec.lane == Lane::Exclusive);
+                blocking_axis(
+                    &head.needs,
+                    &render_capacity(),
+                    &reserved,
+                    exclusive_running,
+                )
+                .map(|axis| format!(" · BLOCKED: {axis}"))
             });
         for (position, spec) in queued.iter().enumerate() {
             let tier = job_tier(spec.est_secs);
@@ -3220,6 +3579,8 @@ impl Mailroom {
                 needs_caps: spec.needs.caps.clone(),
                 movable: spec.movable,
                 tenant: spec.tenant.clone(),
+                load_invariant: spec.load_invariant,
+                gpu_serial: spec.gpu_serial,
             });
         }
         // The standing per-tenant census (issue 088): finished jobs still in

@@ -263,6 +263,9 @@ mod tests {
             urgent: false,
             movable: false,
             moved_from: None,
+            load_invariant: false,
+            gpu_serial: false,
+            no_cap: false,
         }
     }
 

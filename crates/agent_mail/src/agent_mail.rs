@@ -334,6 +334,11 @@ pub struct Rig {
     /// `init` never writes the key back for them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tenant_quotas: tenant::TenantQuotas,
+    /// Issue 139: the cap on concurrently-running Shared jobs. Absent on
+    /// unconfigured rigs — decodes `None` and reads as
+    /// [`crate::jobs::DEFAULT_MAX_SHARED_SEATS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shared_seats: Option<usize>,
 }
 
 impl Default for Rig {
@@ -345,6 +350,7 @@ impl Default for Rig {
             accepts_jobs: true,
             caps: Vec::new(),
             tenant_quotas: BTreeMap::new(),
+            max_shared_seats: None,
         }
     }
 }

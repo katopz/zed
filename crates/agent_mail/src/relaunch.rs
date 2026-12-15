@@ -316,6 +316,9 @@ pub fn relaunch_spec(
         movable: false,
         moved_from: None,
         tenant: None,
+        load_invariant: false,
+        gpu_serial: false,
+        no_cap: false,
         env: std::collections::BTreeMap::from([(HOOK_NO_WAIT_ENV.to_string(), "1".to_string())]),
         submitted_at: now.to_rfc3339(),
     }

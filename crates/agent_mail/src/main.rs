@@ -48,6 +48,8 @@ USAGE:
                                    starvation line (jobs above the 30m backfill cap while
                                    the box is not quiet, issue 100)
   agent-mail rig run <RIG|auto> [--shared|--exclusive] [--key K] [--title T] [--cores N]
+                                   [--mem GB] [--gpu-mem GB] [--load-invariant] [--gpu-serial]
+                                   [--no-cap]
                 [--mem GB] [--gpu-mem GB] [--needs cuda,metal] [--timeout 2h]
                 [--est 30m] [--urgent] [--worktree repo@sha] [--mirror lib@sha2,...]
                 [--allow-big-mirror] [--cwd DIR]
@@ -118,9 +120,14 @@ USAGE:
                                    keep answers a POISON mail's decide window: the runner
                                    never auto-cancels the run (sprint!326 T5); cancel re-runs.
   agent-mail rig set <RIG> <ID> [--est 30m] [--urgent|--deurgent]
-                                   re-tier a queued job in place: new order without a
-                                   cancel — id, key, and notifies all survive. This is how
-                                   the orchestrator rearranges a jammed queue.
+                                   [--cores N] [--mem GB] [--shared|--exclusive]
+                                   [--load-invariant] [--gpu-serial]
+                                   re-tier or re-class a QUEUED job in place: new order or
+                                   new seat ask without a cancel — id, key, and notifies
+                                   all survive. This is how the orchestrator rearranges a
+                                   jammed queue (issue 139: --load-invariant on an
+                                   exclusive keeps the seat + poison defense but drops
+                                   the quiet requirement; --gpu-serial needs --gpu-mem).
   agent-mail rig sync [--dry-run] [--root PATH]
                                    fast-forward this rig's ~/git clones (issue 086); dirty,
                                    unpushed and live-checkout clones are only reported. The
@@ -420,8 +427,15 @@ fn run(args: Vec<String>) -> Result<i32> {
             Some("set") => {
                 let target = args.next().context("which rig?")?;
                 let id = args.next().context("which job id?")?;
-                let (est_secs, urgent) = parse_set_flags(&mut args)?;
-                let action = agent_mail::jobs::JobAction::Set { est_secs, urgent };
+                // seats=false: the remote `set` path re-tiers only — the
+                // seat flags would need the remote binary to carry issue
+                // 139, and an old binary refuses unknown flags loud (the
+                // `set-local` lane owns seat reclasses).
+                let flags = parse_set_flags(&mut args, false)?;
+                let action = agent_mail::jobs::JobAction::Set {
+                    est_secs: flags.est_secs,
+                    urgent: flags.urgent,
+                };
                 println!("{}", room.job_on_rig(&target, &id, action)?);
                 Ok(0)
             }
@@ -466,8 +480,20 @@ fn run(args: Vec<String>) -> Result<i32> {
             }
             Some("set-local") => {
                 let id = args.next().context("job id")?;
-                let (est_secs, urgent) = parse_set_flags(&mut args)?;
-                println!("{}", room.set_job_est(&id, est_secs, urgent)?);
+                let flags = parse_set_flags(&mut args, true)?;
+                println!(
+                    "{}",
+                    room.set_job(
+                        &id,
+                        flags.est_secs,
+                        flags.urgent,
+                        flags.cores,
+                        flags.mem_gb,
+                        flags.lane,
+                        flags.load_invariant,
+                        flags.gpu_serial,
+                    )?
+                );
                 println!("{END_MARKER}");
                 Ok(0)
             }
@@ -599,8 +625,12 @@ fn run(args: Vec<String>) -> Result<i32> {
                 if !dry_run {
                     match agent_mail::sync::window_verdict(&room) {
                         agent_mail::sync::WindowVerdict::Held(title) => {
-                            println!("DEFERRED — an Exclusive job holds this rig's window: {title}");
-                            println!("(sprint!509: the sync never moves clones under an exclusive run; the watchdog re-queues after it closes)");
+                            println!(
+                                "DEFERRED — an Exclusive job holds this rig's window: {title}"
+                            );
+                            println!(
+                                "(sprint!509: the sync never moves clones under an exclusive run; the watchdog re-queues after it closes)"
+                            );
                             return Ok(0);
                         }
                         agent_mail::sync::WindowVerdict::Clear => {}
@@ -752,27 +782,54 @@ fn run(args: Vec<String>) -> Result<i32> {
 
 use agent_mail::jobs::END_MARKER;
 
-/// Shared flag parser for `rig set` and `rig set-local`: `--est DURATION`
-/// and/or `--urgent`/`--deurgent`, at least one of them.
-fn parse_set_flags(args: &mut std::vec::IntoIter<String>) -> Result<(Option<u64>, Option<bool>)> {
-    let mut est_secs = None;
-    let mut urgent = None;
+/// Shared flag parser for `rig set` and `rig set-local`: `--est DURATION`,
+/// `--urgent`/`--deurgent`, and the issue-139 seat reclass flags
+/// (`--cores/--mem/--shared/--exclusive/--load-invariant/--gpu-serial`), at
+/// least one of them. Only LOCAL reclasses carry the seat flags — the
+/// cross-rig `rig set` path forwards to a remote binary that may predate
+/// issue 139, so remote re-tiering stays on the old flags.
+#[derive(Default)]
+struct SetFlags {
+    est_secs: Option<u64>,
+    urgent: Option<bool>,
+    cores: Option<f64>,
+    mem_gb: Option<f64>,
+    lane: Option<agent_mail::jobs::Lane>,
+    load_invariant: Option<bool>,
+    gpu_serial: Option<bool>,
+}
+
+fn parse_set_flags(args: &mut std::vec::IntoIter<String>, seats: bool) -> Result<SetFlags> {
+    let mut flags = SetFlags::default();
+    let mut any = false;
     while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().with_context(|| format!("{name} needs a value"));
+        any = true;
         match arg.as_str() {
             "--est" => {
-                est_secs = Some(
-                    agent_mail::jobs::parse_duration(
-                        &args.next().context("--est needs a duration")?,
-                    )?
-                    .as_secs(),
+                flags.est_secs = Some(agent_mail::jobs::parse_duration(&value("--est")?)?.as_secs())
+            }
+            "--urgent" => flags.urgent = Some(true),
+            "--deurgent" => flags.urgent = Some(false),
+            "--cores" if seats => {
+                flags.cores = Some(
+                    value("--cores")?
+                        .parse()
+                        .context("--cores needs a number")?,
                 )
             }
-            "--urgent" => urgent = Some(true),
-            "--deurgent" => urgent = Some(false),
+            "--mem" if seats => {
+                flags.mem_gb = Some(value("--mem")?.parse().context("--mem needs GB")?)
+            }
+            "--shared" if seats => flags.lane = Some(agent_mail::jobs::Lane::Shared),
+            "--exclusive" if seats => flags.lane = Some(agent_mail::jobs::Lane::Exclusive),
+            "--load-invariant" if seats => flags.load_invariant = Some(true),
+            "--gpu-serial" if seats => flags.gpu_serial = Some(true),
             other => bail!("unexpected argument {other:?}"),
         }
     }
-    Ok((est_secs, urgent))
+    anyhow::ensure!(any, "nothing to set");
+    Ok(flags)
 }
 
 /// `--urgent` is the only queue jumper and a human approves each one: the
@@ -914,11 +971,17 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     let mut args = args.into_iter();
     let target = args.next().context("rig run needs a rig name or `auto`")?;
     let mut lane = Lane::Shared;
+    // Issue 139: the owner's seat law — every booking declares 5 cores by
+    // default (the old 1.0 ask reserved a seat the box could not see).
+    // Grandfather: queued specs keep their recorded needs (serde).
     let mut needs = Needs {
-        cores: 1.0,
+        cores: 5.0,
         mem_gb: 1.0,
         ..Needs::default()
     };
+    let mut load_invariant = false;
+    let mut gpu_serial = false;
+    let mut no_cap = false;
     let (mut key, mut title, mut cwd, mut notify, mut timeout, mut worktree) =
         (None, None, None, None, None, None);
     // Issue 095: `--mirror lib@sha2,...` pins the primary's siblings too.
@@ -1012,6 +1075,9 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                     .parse()
                     .context("--cores needs a number")?
             }
+            "--load-invariant" => load_invariant = true,
+            "--gpu-serial" => gpu_serial = true,
+            "--no-cap" => no_cap = true,
             "--mem" => needs.mem_gb = value("--mem")?.parse().context("--mem needs GB")?,
             "--gpu-mem" => {
                 needs.gpu_mem_gb = value("--gpu-mem")?.parse().context("--gpu-mem needs GB")?
@@ -1144,6 +1210,49 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         room.ensure_worktree_resolvable(&rig_name, worktree, mirror.as_deref())
             .context("not queued")?;
     }
+    // Issue 139: submit-time servability — an ask that can never be packed
+    // beside the Shared-only reserve refuses HERE, naming both numbers, the
+    // same fail-loud class as `ensure_gpu_ask_servable`. The probe is
+    // submit-time (one targeted status read); a rig that cannot be probed
+    // skips the check here and the admission-side `fits` still refuses the
+    // start forever — never a silent pass, just a later one.
+    let probe_cores = agent_mail::rig::status(room, std::slice::from_ref(&rig_name))
+        .ok()
+        .and_then(|results| {
+            results
+                .iter()
+                .find(|(name, outcome, _)| name == &rig_name && outcome.is_ok())
+                .map(|(_, outcome, _)| outcome.as_ref().expect("checked ok").cores)
+        });
+    if let Some(rig_cores) = probe_cores
+        && let Some(refusal) = agent_mail::jobs::reserve_servability_refusal(
+            rig_cores,
+            needs.cores,
+            lane,
+            load_invariant,
+        )
+    {
+        bail!("refusing to queue: {refusal}");
+    }
+    // Issue 139: an explicit GPU declaration only — a --gpu-serial booking
+    // without --gpu-mem would pile onto the GPU unaccounted.
+    if gpu_serial {
+        anyhow::ensure!(
+            lane == Lane::Shared,
+            "--gpu-serial books on the Shared lane (issue 139)"
+        );
+        anyhow::ensure!(
+            needs.gpu_mem_gb > 0.0,
+            "--gpu-serial needs an explicit --gpu-mem GB > 0 (issue 139: the GPU seat is              accounted, never implied)"
+        );
+    }
+    if load_invariant {
+        anyhow::ensure!(
+            lane == Lane::Exclusive,
+            "--load-invariant is an Exclusive-lane declaration (issue 139); a Shared job is \
+             co-tenant by construction"
+        );
+    }
     let title = title.unwrap_or_else(|| argv.join(" ").chars().take(80).collect());
     ensure_urgent_title(urgent, &title)?;
     let movable = movable.unwrap_or_else(|| {
@@ -1177,6 +1286,9 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         movable,
         moved_from: None,
         tenant: tenant.clone(),
+        load_invariant,
+        gpu_serial,
+        no_cap,
         env: Default::default(),
         submitted_at: chrono::Utc::now().to_rfc3339(),
     };
@@ -1495,17 +1607,38 @@ mod tests {
                     .map(String::from)
                     .collect::<Vec<_>>()
                     .into_iter(),
+                false,
             )
         };
-        assert_eq!(parse(vec!["--est", "30m"]).unwrap(), (Some(1_800), None));
-        assert_eq!(parse(vec!["--urgent"]).unwrap(), (None, Some(true)));
-        assert_eq!(
-            parse(vec!["--est", "45s", "--deurgent"]).unwrap(),
-            (Some(45), Some(false))
-        );
-        assert!(parse(vec![]).unwrap().0.is_none());
+        let parsed = parse(vec!["--est", "30m"]).unwrap();
+        assert_eq!(parsed.est_secs, Some(1_800));
+        assert_eq!(parsed.urgent, None);
+        let parsed = parse(vec!["--urgent"]).unwrap();
+        assert_eq!(parsed.urgent, Some(true));
+        let parsed = parse(vec!["--est", "45s", "--deurgent"]).unwrap();
+        assert_eq!((parsed.est_secs, parsed.urgent), (Some(45), Some(false)));
+        assert!(parse(vec![]).is_err(), "empty flags are refused");
         assert!(parse(vec!["--est"]).is_err(), "--est needs a duration");
         assert!(parse(vec!["--top"]).is_err(), "unknown flags are refused");
+        // Seat flags are set-local only (an old remote binary refuses them
+        // loud, so the remote path parses with seats=false).
+        assert!(
+            parse(vec!["--cores", "5"]).is_err(),
+            "seat flags are refused on the remote lane"
+        );
+        let seat_parse = |args: Vec<&str>| {
+            parse_set_flags(
+                &mut args
+                    .into_iter()
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+                true,
+            )
+        };
+        let parsed = seat_parse(vec!["--cores", "5", "--load-invariant"]).unwrap();
+        assert_eq!(parsed.cores, Some(5.0));
+        assert_eq!(parsed.load_invariant, Some(true));
     }
 
     #[test]

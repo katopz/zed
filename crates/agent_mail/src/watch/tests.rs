@@ -1537,6 +1537,8 @@ fn queued_line(id: &str, position: usize) -> crate::jobs::JobLine {
         needs_caps: Vec::new(),
         movable: true,
         tenant: None,
+        load_invariant: false,
+        gpu_serial: false,
     }
 }
 
@@ -1560,6 +1562,8 @@ fn an_idle_rig_queues_a_fitting_shared_job_as_one_incident() {
         needs_caps: Vec::new(),
         movable: false,
         tenant: None,
+        load_invariant: false,
+        gpu_serial: false,
     });
     busy.queued.push(queued_line("job-a", 1));
     let mut quiet = probe("amo");
@@ -1699,6 +1703,8 @@ fn pinned_jobs_fire_once_per_pair_and_movable_ones_each() {
         needs_caps: Vec::new(),
         movable: false,
         tenant: None,
+        load_invariant: false,
+        gpu_serial: false,
     });
     let mut pinned_a = queued_line("pin-a", 1);
     pinned_a.movable = false;
