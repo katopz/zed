@@ -1493,6 +1493,19 @@ pub const CONTEXT_WINDOW_HEADROOM_TOKENS: usize = 2_000;
 
 /// `agent_servers::CODEX_ID`; auto_prompt does not depend on agent_servers.
 const CODEX_AGENT_ID: &str = "codex-acp";
+/// `agent::ZED_AGENT_ID`; auto_prompt does not depend on agent.
+const NATIVE_AGENT_ID: &str = "Zed Agent";
+
+/// Issue 117's `## Summary` contract binds the agents whose sessions carry
+/// the fleet's AGENTS.md: the native agent and Codex. Other ACP agents on the
+/// native decide path never received it, so asking them for a Summary only
+/// burns a turn and resumes a thread that chose to stop.
+fn bound_by_summary_contract(thread: &acp_thread::AcpThread) -> bool {
+    matches!(
+        thread.connection().agent_id().as_ref(),
+        NATIVE_AGENT_ID | CODEX_AGENT_ID
+    )
+}
 
 /// The overflow gate for a thread on the native decide path (native agent and
 /// non-Claude ACP agents such as Codex): the configured gate, lowered to fit
@@ -2033,11 +2046,16 @@ fn decide_precheck(
     // one gets ONE same-thread request for it; a second such stop is
     // accepted with a loud marker the boss treats as a false stop.
     let summary_verdict = stop_summary_verdict(last_assistant_message.as_deref());
-    match summary_guard(
-        summary_verdict,
-        chain::summary_reprompt_sent(&session_id_str),
-        owes_overflow_summary,
-    ) {
+    let guard = if bound_by_summary_contract(thread.read(cx)) {
+        summary_guard(
+            summary_verdict,
+            chain::summary_reprompt_sent(&session_id_str),
+            owes_overflow_summary,
+        )
+    } else {
+        SummaryGuard::Proceed
+    };
+    match guard {
         SummaryGuard::Proceed => chain::set_summary_reprompt_sent(&session_id_str, false),
         SummaryGuard::Reprompt => {
             chain::set_summary_reprompt_sent(&session_id_str, true);

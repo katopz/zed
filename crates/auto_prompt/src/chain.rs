@@ -547,9 +547,20 @@ pub(crate) async fn stub_thread_from_steps(
     project: &gpui::Entity<project::Project>,
     cx: &mut gpui::TestAppContext,
 ) -> gpui::Entity<acp_thread::AcpThread> {
+    stub_thread_from_steps_as(acp_thread::StubAgentConnection::new(), steps, project, cx).await
+}
+
+/// [`stub_thread_from_steps`] on a caller-configured stub (e.g. another agent id).
+#[cfg(test)]
+pub(crate) async fn stub_thread_from_steps_as(
+    connection: acp_thread::StubAgentConnection,
+    steps: Vec<Option<agent_client_protocol::schema::v1::ToolCall>>,
+    project: &gpui::Entity<project::Project>,
+    cx: &mut gpui::TestAppContext,
+) -> gpui::Entity<acp_thread::AcpThread> {
     use acp_thread::AgentConnection as _;
 
-    let connection = std::rc::Rc::new(acp_thread::StubAgentConnection::new());
+    let connection = std::rc::Rc::new(connection);
     let thread = cx
         .update(|cx| {
             connection.new_session(

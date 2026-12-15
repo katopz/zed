@@ -4237,10 +4237,66 @@ async fn bare_mail_turn_over_the_gate_owes_the_overflow_summary(cx: &mut gpui::T
 /// and marked instead of standing as a clean stop.
 #[gpui::test]
 async fn stop_without_summary_reprompts_once_then_stops(cx: &mut gpui::TestAppContext) {
+    for agent_id in [NATIVE_AGENT_ID, CODEX_AGENT_ID] {
+        let thread = summary_less_stop_thread(agent_id, cx).await;
+        let session = thread.read_with(cx, |thread, _| thread.session_id().to_string());
+
+        let first = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
+        match first {
+            AutoPromptDecision::DispatchNow(action) => {
+                assert_eq!(action.next_prompt, MISSING_SUMMARY_PROMPT);
+                assert!(
+                    !action.force_new_thread,
+                    "the Summary is asked on the same thread"
+                );
+            }
+            other => panic!("{agent_id}: expected the Summary re-prompt, got {other:?}"),
+        }
+        assert!(crate::chain::summary_reprompt_sent(&session));
+
+        let second = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
+        assert!(
+            matches!(second, AutoPromptDecision::NoAction),
+            "{agent_id}: the second stop without a Summary is accepted, got {second:?}"
+        );
+        assert!(
+            !crate::chain::summary_reprompt_sent(&session),
+            "the marker resets the guard for the next turn"
+        );
+    }
+}
+
+/// i117 scope: an ACP agent outside the fleet's Summary contract (anything
+/// but the native agent and Codex) is never asked for one.
+#[gpui::test]
+async fn stop_without_summary_skips_agents_outside_the_contract(cx: &mut gpui::TestAppContext) {
+    // The Proceed path goes on to the model lookup.
+    cx.update(language_model::LanguageModelRegistry::test);
+    let thread = summary_less_stop_thread("custom-acp-agent", cx).await;
+    let session = thread.read_with(cx, |thread, _| thread.session_id().to_string());
+
+    let decision = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
+    if let AutoPromptDecision::DispatchNow(action) = &decision {
+        assert_ne!(action.next_prompt, MISSING_SUMMARY_PROMPT);
+    }
+    assert!(!crate::chain::summary_reprompt_sent(&session));
+}
+
+/// A stop whose turn wrote no `## Summary`: a bare tool-result tail.
+async fn summary_less_stop_thread(
+    agent_id: &'static str,
+    cx: &mut gpui::TestAppContext,
+) -> gpui::Entity<acp_thread::AcpThread> {
     use agent_client_protocol::schema::v1 as acp_v1;
 
     let project = crate::chain::test_project(cx).await;
-    let thread = crate::chain::stub_thread_from_steps(vec![None], &project, cx).await;
+    let thread = crate::chain::stub_thread_from_steps_as(
+        acp_thread::StubAgentConnection::new().with_agent_id(agent_id.into()),
+        vec![None],
+        &project,
+        cx,
+    )
+    .await;
     thread.update(cx, |thread, cx| {
         thread.push_user_content_block(None, "fix the parser".into(), cx);
         thread
@@ -4252,27 +4308,7 @@ async fn stop_without_summary_reprompts_once_then_stops(cx: &mut gpui::TestAppCo
             )
             .expect("tool call upsert");
     });
-    let session = thread.read_with(cx, |thread, _| thread.session_id().to_string());
-
-    let first = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
-    match first {
-        AutoPromptDecision::DispatchNow(action) => {
-            assert_eq!(action.next_prompt, MISSING_SUMMARY_PROMPT);
-            assert!(!action.force_new_thread, "the Summary is asked on the same thread");
-        }
-        other => panic!("expected the Summary re-prompt, got {other:?}"),
-    }
-    assert!(crate::chain::summary_reprompt_sent(&session));
-
-    let second = cx.update(|cx| decide(&thread, true, &acp::StopReason::EndTurn, cx));
-    assert!(
-        matches!(second, AutoPromptDecision::NoAction),
-        "the second stop without a Summary is accepted, got {second:?}"
-    );
-    assert!(
-        !crate::chain::summary_reprompt_sent(&session),
-        "the marker resets the guard for the next turn"
-    );
+    thread
 }
 
 /// i117: a stop that does carry the Summary never takes the re-prompt path.
@@ -4307,7 +4343,10 @@ async fn stop_with_summary_skips_the_summary_guard(cx: &mut gpui::TestAppContext
 fn overflow_gate_fits_openai_and_reported_windows() {
     // Codex runs OpenAI models with a 258k window: a 320k configured gate
     // must fork at 256k.
-    assert_eq!(overflow_gate_for(320_000, true, None), OPENAI_CONTEXT_OVERFLOW_TOKENS);
+    assert_eq!(
+        overflow_gate_for(320_000, true, None),
+        OPENAI_CONTEXT_OVERFLOW_TOKENS
+    );
     assert_eq!(overflow_gate_for(200_000, true, None), 200_000);
     // A reported window caps any agent on this path, with headroom.
     assert_eq!(overflow_gate_for(320_000, false, Some(258_000)), 256_000);
@@ -4329,11 +4368,16 @@ fn census_line_rides_inside_the_provenance_block() {
         None,
     );
     let with_census = with_census_line(&prompt, "threads: 2 active (+5 dormant) / cap 3");
-    assert!(with_census.contains("> **Fleet census:** threads: 2 active (+5 dormant) / cap 3 at handoff"));
+    assert!(
+        with_census
+            .contains("> **Fleet census:** threads: 2 active (+5 dormant) / cap 3 at handoff")
+    );
     let stamp = with_census
         .find(HANDOFF_PROVENANCE_MARKER)
         .expect("provenance stamp");
-    let census = with_census.find("> **Fleet census:**").expect("census line");
+    let census = with_census
+        .find("> **Fleet census:**")
+        .expect("census line");
     let block_end = stamp + with_census[stamp..].find("\n\n").expect("block end");
     assert!(stamp < census && census < block_end);
     let section = with_census
@@ -4343,5 +4387,8 @@ fn census_line_rides_inside_the_provenance_block() {
     let stripped = strip_handoff_provenance(section);
     assert!(!stripped.contains("Fleet census"));
     assert!(stripped.starts_with("## Summary"));
-    assert_eq!(with_census_line("no stamp here", "threads: 9 active (+0 dormant) / cap 3"), "no stamp here");
+    assert_eq!(
+        with_census_line("no stamp here", "threads: 9 active (+0 dormant) / cap 3"),
+        "no stamp here"
+    );
 }
