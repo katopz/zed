@@ -12,6 +12,8 @@ The continuation cap (i124, `max_active_continuation_threads`, default 3) exists
 
 **Owner law (2026-12-15):** the cap prices **only GLM (Zed-native) top-level threads**. **Subagents are never counted and never capped, for every model** — their fan-out stays governed per-parent by the i122 per-lane stream cap alone. This issue writes both halves into the census as enforced invariants, not incidental structure.
 
+**Live evidence (amo journal 2026-12-15T02:05Z, zed-56@amo):** `stop parked` + `sweep switched-off` at `6 active (+3 dormant) / cap 3`; the generating rows include Claude Code sessions `56a72bc8` and `8c5d7ecb`, so the box stood a GLM thread down while external agents filled the cap.
+
 ## The discriminators (both already in the tree)
 
 - Native (GLM / "Zed Agent") vs external: `ThreadView::as_native_connection(cx)` (`crates/agent_ui/src/conversation_view/thread_view.rs`) — `acp_thread.connection().downcast::<agent::NativeAgentConnection>()`; `Some` = native, `None` = external/custom. The same fact at the agent level is `Agent::is_native()` (`crates/agent_ui/src/agent_ui.rs:569`).

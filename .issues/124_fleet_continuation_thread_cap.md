@@ -1,6 +1,6 @@
 # 124 — fleet continuation-thread admission cap: per-lane fan-out is fixed (i122), the fleet-level gate is missing, so N armed chains burn the 5-hour window overnight
 
-**Status:** IMPLEMENTED e801960a8e + i127 72fc1a6db9; wake-delivery admission landed in a7172d114a — awaiting live confirmation: after install, `Zed.log` shows `[admission] continuation cap reached` and the journal's active counts stay ≤ cap + 1 (the accepted race)
+**Status:** IMPLEMENTED e801960a8e + i127 72fc1a6db9 + a7172d114a; LIVE 2026-12-15 on amo: admission fires (36 `[admission]` lines), but the journal still read 5–6 active against cap 3 (17 of 151 entries), partly Claude Code sessions priced as GLM — closes after i138 deploys and the journal holds ≤ cap + 1
 
 ## Symptom (owner report, 2026-12-11 morning)
 
@@ -85,6 +85,11 @@ census, never blind-flip everything back on.
 - [x] tests: cap fires at 3; idle unarmed not counted; zero = unlimited; snapshot roundtrip + staleness; journal lines; sweep order / no re-disable / one-at-a-time re-enable; provenance line placement + strip; config default/override
 - [x] wake DELIVERY admission (gate before a woken turn starts, not at its end). Triggered: the amo journal (2026-12-11 → 12-14) logged active counts of 4–6 against cap 3 in 235 entries. The mail bridge now reads the census snapshot every 5 s; at or over the cap, mail-driven resumes of view-less threads (`mail_budget`) close with the reason `the box is at its continuation-thread cap`. Their mail stays parked in its inbox and resumes once the cap clears, and stall diagnostics name the reason. A missing or stale snapshot admits. Not gated: waking mail for a LIVE idle thread still starts its turn, because claimed mail has no retry drain on that path.
 
+## Live check 2026-12-15 (zed-56@amo, build from 5cc4acebb2 installed 12-15 00:45 local)
+
+- [x] `Zed.log`: 36 `[admission] continuation cap reached — mail-driven resumes wait in their inboxes` lines (13:35–15:00 local)
+- [ ] journal ≤ cap + 1: 151 entries on 12-15 — active 0/1/2/3/4/5/6 = 2/19/64/24/25/15/2. The sweep reacts to every overshoot (32 switched-off / 32 re-enabled), but 5–6 still occurs. The 6-active rows (02:05Z) include Claude Code sessions `56a72bc8` and `8c5d7ecb` (`~/.claude/projects/*/<id>.jsonl`), so external agents were priced against the GLM cap — the i138 class. Re-measure after i138 deploys; whatever overshoot remains comes from paths that are not gated by design (user-started turns, mail to a live idle thread)
+
 ## Follow-up
 
 - i127 (fixed 72fc1a6db9): admission now prices ACTIVE threads only (dormant wake/job waiters listed, never priced), the census spans every window with one leader publishing + sweeping, and blocked successors are resubmitted automatically under the cap. The "Armed" definitions below are superseded by active/dormant.
@@ -95,7 +100,7 @@ census, never blind-flip everything back on.
 - **Blocked successor is not submitted.** Created with the full handoff (Summary intact) + banner, but `auto_submit: false`: submitting would burn the very turn the gate exists to prevent. Sending it (or re-enabling) is the re-admission.
 - **Sweep lives in Zed, not the boss.** Only Zed holds the toggle; the boss reads the snapshot, shows the row and gates its re-fires. The two converge on the same census file.
 - **Race:** ±1 overshoot accepted (no lock); the sweep converges.
-- **Open questions answered for v1:** cap scope = per-box (the boss gate uses its own box's snapshot as the fleet proxy; fleet-wide summing via `RigProbe` is follow-up); subagent streams are NOT counted (only top-level conversation views, i122 governs per-parent fan-out); idle auto-archive = not in this issue (idle threads cost nothing in the census now).
+- **Open questions answered for v1:** cap scope = per-box (the boss gate uses its own box's snapshot as the fleet proxy; fleet-wide summing via `RigProbe` is follow-up); subagent streams are NOT counted (only top-level conversation views, i122 governs per-parent fan-out) — since i138 this is the producer-enforced price predicate (`PriceClass` in `agent_mail::census`), and external agents (Claude Code reviewers, custom ACP) are excluded too; idle auto-archive = not in this issue (idle threads cost nothing in the census now).
 
 ## Open questions (owner)
 
