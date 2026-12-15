@@ -1,6 +1,6 @@
 # 040 — boss open-work scan legibility: the three phantom-count classes (i135–i137)
 
-Status: LANDED 2026-12-15 (zed lane zed-9e2b8908@amo) — `d89adfd498` (i135), the i136 commit, `60b1cac1bc` (i137). Records live in `zed/.issues/135` + `.issues/137` (kept open one advisory box each); this page is the durable class summary.
+Status: LANDED 2026-12-15 (zed lane zed-9e2b8908@amo) — `d89adfd498` (i135), the i136 commit, `60b1cac1bc` (i137). Issue files closed 2026-12-15 (rows in `.docs/038`); this page is the durable class summary.
 
 ## Why
 
