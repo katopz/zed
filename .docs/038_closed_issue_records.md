@@ -6,6 +6,14 @@ durable record lives in this row + the linked commits. Convention per the
 workspace's noise-reduction rule: work lands → the record is documented
 (here or in its own `.docs/NNN` page) → the issue file is removed.
 
+## Removed 2026-12-15 (zed lane zed-eb@amo — owner directive "fix and close all issues")
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 140 | Zed Dev burned ~1 core on the main thread after a fresh launch. Root cause: the rig panel's `with_rotate_animation` on the not-quiet rig indicator and every running-job row re-dirtied the window on every animation frame, and on this fleet a rig is almost always not quiet. Static `LoadCircle` icons replace both animations; measured 105.3% → 3.6% CPU on the owner's data clone. The upstream filing is moot because the loop lives in the fork-only `rig_panel`. Holder zed-8763b365 yielded the lease (mail 01a27a52). | `6fbed3507d`, `75880f7e14` | this row; the evidence trail is `git log --follow -- .issues/140_zed_dev_main_thread_burn_fresh_boot.md` |
+| 138 | the continuation cap priced Claude Code reviewers and other external ACP agents against the GLM window. `PriceClass` (`agent_mail::census`) is classified in `armed_thread` and partitioned once in `Census::new`, so every gate, the sweep, the snapshot and the provenance line price Zed-native top-level threads only. Subagents are never priced for any model, external agents are listed as excluded, and the journal and provenance line say what was skipped. The global AGENTS.md law already reads this way. The lease (zed-56, expired 14:00Z) was taken over with the WIP left untouched since 08:41Z. | `b6f519a39e` | this row; `price_class_never_prices_a_subagent_or_an_external_agent`, `external_and_subagent_threads_never_occupy_a_cap_slot`, `snapshots_without_price_classes_read_as_priced`, `test_continuation_census_never_prices_external_threads` |
+| 124 | the fleet continuation-thread cap. Every gate has landed (fork admission, stop-time park, sweep, wake-delivery admission, provenance line, journal). The live overshoot of 5–6 active against cap 3 on 12-15 was partly Claude Code sessions priced as GLM, which is the i138 class fixed above. The re-measure is carried forward below. | `e801960a8e`, `72fc1a6db9`, `a7172d114a`, `b6f519a39e` | this row |
+
 ## Removed 2026-12-15 (zed lane zed-85@amo, issue 117)
 
 | issue | verdict | landed in | durable record |
@@ -138,6 +146,9 @@ Evidence window: amo `Zed.log` + `Zed.log.old`, 2026-12-12 17:07 → 2026-12-14 
 | flaky `test_scheduled_mail_due_within_a_tick_is_not_armed` (raced a 100ms real-wall-clock window between the schedule and the poller's due reads; bit under load) — the 105-session deferred follow-up | `Mailroom` clock injection: `MailClock` + `with_clock`/`now`; the scheduling lane (`deliver` future-filter, `promote_due`, the bridge's `spool_wakes` arm-after horizon) reads the room clock, everything else keeps the wall clock; hook sub-mailrooms inherit it. The test steps a `SteppedClock` (both phases deterministic, 5/5 green) and now also pins the promote+claim leg past due | this commit | this row |
 
 ## Carried-forward watch/deferred items (from the removed files)
+
+- **124/138's live re-measure**: after the next Zed Dev rebuild and relaunch (the owner's lifecycle, because a relaunch kills every hosted agent thread), check that `~/.agent-mail/continuation_census.log` holds active ≤ cap + 1 per entry, and that external Claude Code sessions show up only as `!external` breakdown rows. Any overshoot left comes from paths that are ungated by design (user-started turns, mail to a live idle thread).
+- **140's live instance**: the owner's running Zed Dev (pid 18510, built 12-15 00:45) keeps the redraw burn until the same rebuild and relaunch picks up `6fbed3507d`.
 
 - **007's live GOAT check**: verify no failed-thread cascade during the next natural all-slots-rate-limited event, and that the persisted-health v1→v2 migration survives a real restart against a pre-Quaternary file. Unblock: that event itself (or a deliberate off-hours quota-exhaustion window) — not fabricatable without burning real quota. The two regression guards added with the fixes are the standing coverage until then.
 - **012's tombstone**: do not retry `gemini.google.com` via CDP without a captcha-solving story; the provider code was removed once already.
