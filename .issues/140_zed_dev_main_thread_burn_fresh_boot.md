@@ -33,6 +33,14 @@
 
 Anywhere the restart receipt says the killed sessions were "all idle" at quit, the corrected wording is **"S-state at quit (not verified idle)"** — S only proves sleeping, and an agent waiting on an API reply is also asleep. If any owner later finds a lost turn, the quit is where it came from; the census file preserved pre-restart is the verification source. Carried here so the correction survives the mail trail.
 
+
+## T+2h11m re-sample (2026-12-15 ~11:18Z, filing lane)
+
+- pid 18510 still alive, **58.0% CPU at 2h11m elapsed** (was 104–110% through the first ~12 min, 106% at ~T+1h35m per the rig's heavy read) — the burn DECAYS over hours rather than holding a flat core.
+- Fresh 3s sample (`/tmp/zed-burn-sample-18510-t2h.txt`): the SAME fingerprint persists — identical entry offsets (`main → +0x5e60178 → +0x525fc9c → +0x5ec4b20`) and the cycle frame `0x2528e34` still present — but its weight fell to **74/1487 (~5%)** from **1376/2058 (~67%)**; the deep-cycle frame `0x2415278` now 59 hits. The loop yields/idles between spins at the tail; it is the LAUNCH WINDOW that carries the full-core burn.
+- Symbolication attempt CLOSED for this build: the Dev app UUID `20C490CA-…` ≠ the freshly-built local debug binary `B4B8614D-…` (`/Users/katopz/git/zed/target/debug/zed`, completed 10:47Z) — different bytes, no address mapping. Naming paths of record: (a) owner folds the draft (may already carry the naming), (b) reproduce the fresh-boot scenario with a symbol-bearing build in the app seat — that replaces the burn instance, a burn-lifecycle decision that stays with the owner while the burn rides per the superseding decision; (c) upstream dSYM for the Dev build (none shipped).
+- Escalation-framework read: the decay confirms the owner's call — box-degrading far off; the 12:00Z rides-branch record stands unchanged.
+
 ## Owner-held evidence still to fold
 
 - [ ] Fold the two prior samples (owner-held, mail 01a278fd references) into this row.
