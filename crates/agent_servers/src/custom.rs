@@ -243,6 +243,20 @@ impl AgentServer for CustomAgentServer {
                     if let Ok(api_key) = std::env::var("OPEN_AI_API_KEY") {
                         extra_env.insert("OPEN_AI_API_KEY".into(), api_key);
                     }
+                    // codex-acp sends `thread/resume` without a model, so Codex resumes on
+                    // its own config default and warns that the session was recorded with
+                    // another model before Zed re-applies the picker default. The adapter
+                    // forwards `CODEX_CONFIG` into every `thread/start`/`thread/resume`
+                    // `config`, so seeding the saved model there makes Codex resume on it.
+                    let default_model = default_config_options
+                        .get(CODEX_MODEL_CONFIG_ID)
+                        .and_then(|value| value.as_value_id());
+                    let existing_config = std::env::var(CODEX_CONFIG_ENV_VAR).ok();
+                    if let Some(codex_config) =
+                        codex_config_with_default_model(existing_config.as_deref(), default_model)
+                    {
+                        extra_env.insert(CODEX_CONFIG_ENV_VAR.into(), codex_config);
+                    }
                 }
                 GEMINI_ID => {
                     extra_env.insert("SURFACE".to_owned(), "zed".to_owned());
@@ -288,6 +302,36 @@ impl AgentServer for CustomAgentServer {
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
     }
+}
+
+const CODEX_CONFIG_ENV_VAR: &str = "CODEX_CONFIG";
+const CODEX_MODEL_CONFIG_ID: &str = "model";
+
+/// Returns the `CODEX_CONFIG` value that carries `default_model`, or `None` to leave the
+/// environment untouched: an explicit Codex `model` and an unparsable or non-object
+/// config both belong to the user.
+fn codex_config_with_default_model(
+    existing_config: Option<&str>,
+    default_model: Option<&str>,
+) -> Option<String> {
+    let default_model = default_model.filter(|model| !model.is_empty())?;
+    let mut config = match existing_config {
+        Some(existing_config) if !existing_config.trim().is_empty() => {
+            match serde_json::from_str::<serde_json::Value>(existing_config) {
+                Ok(serde_json::Value::Object(config)) => config,
+                Ok(_) | Err(_) => return None,
+            }
+        }
+        _ => serde_json::Map::new(),
+    };
+    if config.contains_key(CODEX_MODEL_CONFIG_ID) {
+        return None;
+    }
+    config.insert(
+        CODEX_MODEL_CONFIG_ID.to_owned(),
+        serde_json::Value::String(default_model.to_owned()),
+    );
+    Some(serde_json::Value::Object(config).to_string())
 }
 
 fn api_key_for_gemini_cli(cx: &mut App) -> Task<Result<String>> {
@@ -395,6 +439,50 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    #[test]
+    fn codex_config_carries_the_saved_default_model() {
+        assert_eq!(
+            codex_config_with_default_model(None, Some("gpt-6.3-astra")).as_deref(),
+            Some(r#"{"model":"gpt-6.3-astra"}"#)
+        );
+        assert_eq!(
+            codex_config_with_default_model(Some("  "), Some("gpt-6.3-astra")).as_deref(),
+            Some(r#"{"model":"gpt-6.3-astra"}"#)
+        );
+        let merged = codex_config_with_default_model(
+            Some(r#"{"model_provider":"openai"}"#),
+            Some("gpt-6.3-astra"),
+        )
+        .expect("an existing config without a model gains the default");
+        let merged: serde_json::Value =
+            serde_json::from_str(&merged).expect("merged config is JSON");
+        assert_eq!(
+            merged,
+            serde_json::json!({"model_provider": "openai", "model": "gpt-6.3-astra"})
+        );
+    }
+
+    #[test]
+    fn codex_config_leaves_user_owned_values_alone() {
+        assert_eq!(codex_config_with_default_model(None, None), None);
+        assert_eq!(codex_config_with_default_model(None, Some("")), None);
+        assert_eq!(
+            codex_config_with_default_model(
+                Some(r#"{"model":"gpt-6.2-sol"}"#),
+                Some("gpt-6.3-astra")
+            ),
+            None
+        );
+        assert_eq!(
+            codex_config_with_default_model(Some("not json"), Some("gpt-6.3-astra")),
+            None
+        );
+        assert_eq!(
+            codex_config_with_default_model(Some("[1]"), Some("gpt-6.3-astra")),
+            None
+        );
     }
 
     #[gpui::test]
