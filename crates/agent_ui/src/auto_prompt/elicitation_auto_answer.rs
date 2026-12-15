@@ -155,7 +155,10 @@ pub(crate) fn effective_countdown_secs(
     )
 }
 
-fn resolve_countdown_secs(user_setting: Option<u64>, config: &auto_prompt::AutoPromptConfig) -> u64 {
+fn resolve_countdown_secs(
+    user_setting: Option<u64>,
+    config: &auto_prompt::AutoPromptConfig,
+) -> u64 {
     user_setting
         .unwrap_or_else(|| config.elicitation_countdown_secs())
         .max(1)
@@ -439,6 +442,27 @@ pub(crate) fn classify(
     Some((AnswerPolicy::FirstOptionAtDeadline, question))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG: std::cell::RefCell<Option<auto_prompt::AutoPromptConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Pins the config `arm_if_enabled` reads on this (test) thread, so timer
+/// tests do not depend on the developer's real `auto_prompt.json`.
+#[cfg(test)]
+pub(crate) fn set_test_config(config: Option<auto_prompt::AutoPromptConfig>) {
+    TEST_CONFIG.with(|slot| *slot.borrow_mut() = config);
+}
+
+fn auto_answer_config() -> auto_prompt::AutoPromptConfig {
+    #[cfg(test)]
+    if let Some(config) = TEST_CONFIG.with(|slot| slot.borrow().clone()) {
+        return config;
+    }
+    auto_prompt::load_config_cached().unwrap_or_default()
+}
+
 /// Arm the auto-answer for a pending elicitation on a thread whose
 /// auto-prompt is enabled. No-op when the feature is disabled in config, the
 /// elicitation is not an answerable form, or there is nothing to answer.
@@ -452,7 +476,7 @@ pub fn arm_if_enabled(
     elicitation_id: &ElicitationEntryId,
     cx: &mut gpui::Context<ConversationView>,
 ) {
-    let config = auto_prompt::load_config_cached().unwrap_or_default();
+    let config = auto_answer_config();
     if !config.elicitation_auto_answer_enabled {
         log::debug!("[auto_prompt::elicitation_auto_answer] skipping — disabled in config");
         return;

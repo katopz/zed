@@ -1659,3 +1659,269 @@ async fn test_agent_resume_clears_a_job_wait(cx: &mut TestAppContext) {
         "the job wait clears once the agent resumes"
     );
 }
+
+/// Issue 134 fixture: a Codex `request_user_input` form as `codex-acp` sends
+/// it — session-scoped, one `oneOf` question ending in "None of the above",
+/// an optional `<id>_note` text field, `required` = the question ids, and
+/// `_meta.codex.autoResolutionMs`.
+fn codex_request_user_input(session_id: acp_v2::SessionId) -> acp_v2::CreateElicitationRequest {
+    let schema = acp_v2::ElicitationSchema::new()
+        .property(
+            "scope",
+            acp_v2::StringPropertySchema::new()
+                .title("Which scope should the refactor cover?")
+                .one_of(vec![
+                    acp_v2::EnumOption::new("crate_only", "This crate only (Recommended)"),
+                    acp_v2::EnumOption::new("workspace", "The whole workspace"),
+                    acp_v2::EnumOption::new("none_of_the_above", "None of the above"),
+                ]),
+            true,
+        )
+        .property(
+            "scope_note",
+            acp_v2::StringPropertySchema::new().title("Anything else?"),
+            false,
+        );
+    let mut codex_meta = serde_json::Map::new();
+    codex_meta.insert("autoResolutionMs".to_string(), json!(10_000));
+    let mut meta = acp_v2::Meta::new();
+    meta.insert("codex".to_string(), serde_json::Value::Object(codex_meta));
+    acp_v2::CreateElicitationRequest::new(
+        acp_v2::ElicitationFormMode::new(
+            acp_v2::ElicitationSessionScope::new(session_id)
+                .tool_call_id(acp_v2::ToolCallId::new("codex-item-1")),
+            schema,
+        ),
+        "Which scope should the refactor cover?",
+    )
+    .meta(meta)
+}
+
+struct ArmedElicitationFixture {
+    thread: Entity<AcpThread>,
+    elicitation_id: acp_thread::ElicitationEntryId,
+    responses: Rc<RefCell<Vec<acp_v2::CreateElicitationResponse>>>,
+    responded_events: Rc<std::cell::Cell<usize>>,
+    _subscription: gpui::Subscription,
+}
+
+/// Opens a thread on a stub agent with `agent_id`, enables Auto-Prompt on it
+/// with the default config pinned (no real `auto_prompt.json`), and raises
+/// the Codex-shaped form mid-turn.
+async fn arm_codex_shaped_elicitation<'a>(
+    agent_id: &str,
+    cx: &'a mut TestAppContext,
+) -> (ArmedElicitationFixture, &'a mut VisualTestContext) {
+    init_test(cx);
+    crate::auto_prompt::elicitation_auto_answer::set_test_config(Some(
+        auto_prompt::AutoPromptConfig::default(),
+    ));
+
+    let connection = StubAgentConnection::new().with_agent_id(AgentId::new(agent_id));
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+        acp_v1::ToolCall::new(
+            acp_v1::ToolCallId::new("codex-item-1"),
+            "request_user_input",
+        )
+        .kind(acp_v1::ToolKind::Other)
+        .status(acp_v1::ToolCallStatus::InProgress),
+    )]);
+    let (conversation_view, cx) =
+        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+    add_to_workspace(conversation_view.clone(), cx);
+    active_thread(&conversation_view, cx).update(cx, |view, cx| {
+        view.fork.auto_prompt_enabled = true;
+        cx.notify();
+    });
+
+    message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+        editor.set_text("Refactor the config loader", window, cx);
+    });
+    active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+    cx.run_until_parked();
+
+    let thread = active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+    let responded_events = Rc::new(std::cell::Cell::new(0));
+    let subscription = cx.update(|_, cx| {
+        let responded_events = responded_events.clone();
+        cx.subscribe(&thread, move |_, event, _| {
+            if matches!(event, AcpThreadEvent::ElicitationResponded(_)) {
+                responded_events.set(responded_events.get() + 1);
+            }
+        })
+    });
+
+    let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+    let (elicitation_id, response_task) = thread.update(cx, |thread, cx| {
+        thread
+            .request_elicitation_with_id(codex_request_user_input(session_id), cx)
+            .expect("the Codex-shaped form should be accepted")
+    });
+    let responses = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|_, cx| {
+        let responses = responses.clone();
+        cx.spawn(async move |_| {
+            let response = response_task.await;
+            responses.borrow_mut().push(response);
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+
+    (
+        ArmedElicitationFixture {
+            thread,
+            elicitation_id,
+            responses,
+            responded_events,
+            _subscription: subscription,
+        },
+        cx,
+    )
+}
+
+fn accepted_content(
+    response: &acp_v2::CreateElicitationResponse,
+) -> std::collections::BTreeMap<String, acp_v2::ElicitationContentValue> {
+    match &response.action {
+        acp_v2::ElicitationAction::Accept(accept) => accept.content.clone().unwrap_or_default(),
+        other => panic!("expected an Accept response, got {other:?}"),
+    }
+}
+
+/// Issue 134: an untouched Codex choice is still pending at 9 s, submits the
+/// FIRST option's value (no note) exactly once at the 10 s default, and never
+/// again afterwards.
+#[gpui::test]
+async fn test_codex_choice_submits_first_option_at_countdown(cx: &mut TestAppContext) {
+    let (fixture, cx) = arm_codex_shaped_elicitation(agent_servers::CODEX_ID, cx).await;
+
+    let label = crate::auto_prompt::elicitation_auto_answer::countdown_text(
+        &fixture.elicitation_id,
+        Instant::now(),
+    );
+    assert!(
+        label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("submits “crate_only” in")),
+        "the card must name the option it will submit, got {label:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_secs(9));
+    cx.run_until_parked();
+    assert!(
+        fixture.responses.borrow().is_empty(),
+        "a Codex choice must stay pending at 9 s"
+    );
+    assert_eq!(fixture.responded_events.get(), 0);
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    {
+        let responses = fixture.responses.borrow();
+        assert_eq!(responses.len(), 1, "the countdown must submit at 10 s");
+        let content = accepted_content(&responses[0]);
+        assert_eq!(
+            content,
+            std::collections::BTreeMap::from([(
+                "scope".to_string(),
+                acp_v2::ElicitationContentValue::from("crate_only"),
+            )]),
+            "exactly the first displayed option's value, with no note"
+        );
+    }
+    assert_eq!(fixture.responded_events.get(), 1);
+    assert!(
+        crate::auto_prompt::elicitation_auto_answer::countdown_text(
+            &fixture.elicitation_id,
+            Instant::now()
+        )
+        .is_none(),
+        "the countdown must be disarmed after dispatch"
+    );
+
+    cx.executor().advance_clock(Duration::from_secs(120));
+    cx.run_until_parked();
+    assert_eq!(fixture.responses.borrow().len(), 1);
+    assert_eq!(
+        fixture.responded_events.get(),
+        1,
+        "the auto-answer must fire exactly once"
+    );
+    crate::auto_prompt::elicitation_auto_answer::set_test_config(None);
+}
+
+/// Issue 134: a manual answer before the deadline wins; the countdown must
+/// not submit a second, stale answer.
+#[gpui::test]
+async fn test_codex_choice_manual_answer_prevents_auto_submit(cx: &mut TestAppContext) {
+    let (fixture, cx) = arm_codex_shaped_elicitation(agent_servers::CODEX_ID, cx).await;
+
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    let manual_answer = std::collections::BTreeMap::from([(
+        "scope".to_string(),
+        acp_v2::ElicitationContentValue::from("workspace"),
+    )]);
+    fixture.thread.update(cx, |thread, cx| {
+        thread.respond_to_elicitation(
+            &fixture.elicitation_id,
+            acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
+                acp_v2::ElicitationAcceptAction::new().content(manual_answer.clone()),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    let responses = fixture.responses.borrow();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(accepted_content(&responses[0]), manual_answer);
+    assert_eq!(
+        fixture.responded_events.get(),
+        1,
+        "no automatic answer may follow the manual one"
+    );
+    crate::auto_prompt::elicitation_auto_answer::set_test_config(None);
+}
+
+/// Issue 134 regression guard: a non-Codex agent keeps the Reasoned policy —
+/// with no reasoner answer it falls back to the first option at the same
+/// countdown, carrying the default-selection note in the free-text field.
+#[gpui::test]
+async fn test_non_codex_choice_keeps_reasoned_policy(cx: &mut TestAppContext) {
+    let (fixture, cx) = arm_codex_shaped_elicitation("claude-acp", cx).await;
+
+    let label = crate::auto_prompt::elicitation_auto_answer::countdown_text(
+        &fixture.elicitation_id,
+        Instant::now(),
+    );
+    assert!(
+        label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("auto-answer in")),
+        "a non-Codex form keeps the reasoned label, got {label:?}"
+    );
+
+    cx.executor().advance_clock(Duration::from_secs(9));
+    cx.run_until_parked();
+    assert!(fixture.responses.borrow().is_empty());
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let responses = fixture.responses.borrow();
+    assert_eq!(responses.len(), 1);
+    let content = accepted_content(&responses[0]);
+    assert_eq!(
+        content.get("scope"),
+        Some(&acp_v2::ElicitationContentValue::from("crate_only"))
+    );
+    assert!(
+        content.contains_key("scope_note"),
+        "the reasoned fallback explains the default in the free-text field"
+    );
+    assert_eq!(fixture.responded_events.get(), 1);
+    crate::auto_prompt::elicitation_auto_answer::set_test_config(None);
+}
