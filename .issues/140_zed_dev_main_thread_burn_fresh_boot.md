@@ -41,6 +41,12 @@ Anywhere the restart receipt says the killed sessions were "all idle" at quit, t
 - Symbolication attempt CLOSED for this build: the Dev app UUID `20C490CA-…` ≠ the freshly-built local debug binary `B4B8614D-…` (`/Users/katopz/git/zed/target/debug/zed`, completed 10:47Z) — different bytes, no address mapping. Naming paths of record: (a) owner folds the draft (may already carry the naming), (b) reproduce the fresh-boot scenario with a symbol-bearing build in the app seat — that replaces the burn instance, a burn-lifecycle decision that stays with the owner while the burn rides per the superseding decision; (c) upstream dSYM for the Dev build (none shipped).
 - Escalation-framework read: the decay confirms the owner's call — box-degrading far off; the 12:00Z rides-branch record stands unchanged.
 
+## T+2h53m — the burn SELF-RESOLVED (2026-12-15 12:00Z, the 12:00Z wake verification)
+
+- pid 18510 at 12:00:12Z: **S state, 4.9% CPU, 2h53m elapsed** — idle-class without any intervention. The full arc on THIS instance: 104–110% (launch window, first ~12 min) → 106% (~T+1h35m) → 58% (T+2h11m, ~5% sample duty) → **4.9% (T+2h53m)**. The burn is a start-path episode that decays to baseline over ~2.5–3h; instance A's 3.5h+ sustained read and this instance's ~3h resolution bracket the tail together.
+- Consequences: the live-observation phase CLOSES — no further samples owed on this instance. The 12:00Z re-decision is moot-by-resolution (nothing to kill; the escalation concern lapses). The open items stay exactly two: the named-cycle step (needs a symbol-bearing build in the app seat at a FRESH trigger — the repro path, owner-lifecycle) and the upstream filing once named. The preserved samples (`/tmp/zed-burn-sample-18510.txt` launch-window, `/tmp/zed-burn-sample-18510-t2h.txt` decay-tail) remain the evidence set.
+- Watch state: burn watch CLOSED (self-resolved); the fingerprint row above stands as the diagnosis of record.
+
 ## Owner-held evidence still to fold
 
 - [x] Fold the two prior samples (owner-held, mail 01a278fd references) into this row — DONE by owner@m3, commit c6764055fa (instance A 85-96% continuous 3.5h+; fresh-boot instance B 55.2→63.1% non-decaying; verdict b8498da5).
