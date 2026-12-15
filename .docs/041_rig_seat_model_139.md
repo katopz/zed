@@ -1,6 +1,6 @@
 # 041 — rig seat model: 5-core shared seats, reserved exclusive headroom, load-invariant lending
 
-**Status:** LANDED 2026-12-15 — implementation + live acceptance in the same arc; the working record is `.issues/139_rig_seat_model_5core_shared_lending.md` (verdict trail, task boxes, T9 pass rows). This doc is the short permanent pointer; the issue carries the detail.
+**Status:** CLOSED 2026-12-15 — implementation + live acceptance + close-out (b32fef7b43); issue 139 fixed and its file removed (full record at c98e430150: `git show c98e430150:.issues/139_rig_seat_model_5core_shared_lending.md`).
 
 ## What shipped
 
@@ -21,6 +21,9 @@
 - Reclass round trip on a live queued spec (5.0→3.0→5.0); wrong-lane reclass refused typed.
 - Downstream: the i1332 lane measured its scaling knee (c\*=8) THROUGH the seat model and re-booked its six 2d4h arms `--shared --cores 8 --est 12h` — ≈264 box-hours returned to multiplexing.
 
-## Not in this landing (tracked in 139)
+## Close-out (b32fef7b43)
 
-JobAction::Set widening (remote seat reclass), T8 mis-classification hint (GPU-aware), running-job reclass, 4090/m3 binary swaps at next sync.
+- Remote seat reclass — `JobAction::Set { seats: SeatReclass }`: `rig set` forwards seat flags only when set (estimate-only sets unchanged for pre-139 targets; seat flags against one refuse loud). Reclass re-checks reserve servability.
+- T8 mis-classification hint — Exclusive/GPU-serial ≥ 1 h at mean job-tree CPU < 50% → one-shot log line + record field + FYI mail + `HINT low-cpu` render. CPU-only, disclosed (no sudo-free macOS GPU probe).
+- Drain arms at the next-admissible plain exclusive (not only the head); `drain_reason` + seat columns in `rig status`.
+- Still deferred: running-job reclass (observed-usage seat ask); 4090/m3 binary swaps at next sync.
