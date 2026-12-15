@@ -1,6 +1,6 @@
 # 041 — rig seat model: 5-core shared seats, reserved exclusive headroom, load-invariant lending
 
-**Status:** CLOSED 2026-12-15 — implementation + live acceptance + close-out (b32fef7b43); issue 139 fixed and its file removed (full record at c98e430150: `git show c98e430150:.issues/139_rig_seat_model_5core_shared_lending.md`).
+**Status:** CLOSED 2026-12-15 — implementation + live acceptance + close-out (eb895516fd); issue 139 fixed and its file removed (full record at d259639054: `git show d259639054:.issues/139_rig_seat_model_5core_shared_lending.md`). The archived issue cites the pre-rebase hash b32fef7b43, which is eb895516fd on develop.
 
 ## What shipped
 
@@ -21,7 +21,7 @@
 - Reclass round trip on a live queued spec (5.0→3.0→5.0); wrong-lane reclass refused typed.
 - Downstream: the i1332 lane measured its scaling knee (c\*=8) THROUGH the seat model and re-booked its six 2d4h arms `--shared --cores 8 --est 12h` — ≈264 box-hours returned to multiplexing.
 
-## Close-out (b32fef7b43)
+## Close-out (eb895516fd)
 
 - Remote seat reclass — `JobAction::Set { seats: SeatReclass }`: `rig set` forwards seat flags only when set (estimate-only sets unchanged for pre-139 targets; seat flags against one refuse loud). Reclass re-checks reserve servability.
 - T8 mis-classification hint — Exclusive/GPU-serial ≥ 1 h at mean job-tree CPU < 50% → one-shot log line + record field + FYI mail + `HINT low-cpu` render. CPU-only, disclosed (no sudo-free macOS GPU probe).
