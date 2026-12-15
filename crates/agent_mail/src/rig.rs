@@ -769,6 +769,26 @@ pub fn descendants(rows: &[ProcessRow], roots: &[u32]) -> std::collections::Hash
     }
 }
 
+/// Issue 139 T8: the summed CPU% (100 = one core) of the process trees
+/// rooted at `roots` right now, `None` when the process table is blind.
+/// Sampled repeatedly, it catches short-lived children (a cargo wave) that
+/// an accumulated-CPU read of the survivors would miss.
+pub fn tree_cpu_pct(roots: &[u32], payload_markers: &[String]) -> Option<f64> {
+    let table = process_table();
+    if table.blind.is_some() {
+        return None;
+    }
+    let tree = job_tree(&table.rows, roots, payload_markers);
+    Some(
+        table
+            .rows
+            .iter()
+            .filter(|row| tree.contains(&row.pid))
+            .map(|row| row.cpu_pct)
+            .sum(),
+    )
+}
+
 pub fn contention(exclude_trees: &[u32], payload_markers: &[String]) -> Contention {
     let processes = process_table();
     let mut roots = exclude_trees.to_vec();
@@ -912,7 +932,8 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         with_declared_markers(payload_markers(&jobs.payload_argv), &jobs.payload_declared);
     let contention = contention(&jobs.managed_pids, &markers);
     let starvation =
-        crate::jobs::starvation_reason(&jobs.queued, jobs.running.len(), contention.quiet());
+        crate::jobs::starvation_reason(&jobs.queued, jobs.running.len(), contention.quiet())
+            .or_else(|| crate::jobs::drain_reason(&jobs.queued, jobs.running.len()));
     let not_quiet_because = quiet_reasons(contention.not_quiet_because, jobs.running.len());
     RigProbe {
         rig,

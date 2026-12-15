@@ -138,6 +138,7 @@ fn a_cancelled_record_names_its_canceller() {
         poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
+        misclassification_hint: None,
         environment: None,
         measured: None,
         verify_outcome: None,
@@ -199,6 +200,7 @@ fn an_actorless_cancel_marker_is_named_not_invented() {
         poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
+        misclassification_hint: None,
         environment: None,
         measured: None,
         verify_outcome: None,
@@ -249,6 +251,7 @@ fn cancel_job_stamps_the_actor_beside_the_marker() {
         poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
+        misclassification_hint: None,
         environment: None,
         measured: None,
         verify_outcome: None,
@@ -562,6 +565,204 @@ fn i139_shared_ahead_of_a_plain_exclusive_still_starts() {
         admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
         vec!["s"],
         "the exclusive is not the head — no drain, the shared job starts"
+    );
+}
+
+#[test]
+fn i139_drain_arms_at_the_next_admissible_plain_exclusive() {
+    // Lane held by an LI exclusive; a short-tier Shared job sits ahead of
+    // the plain exclusive, a long Shared job behind it. The one ahead
+    // starts; the long one behind is drained (it used to start because the
+    // drain only looked at the queue head); a short one behind backfills.
+    let running = [li_job("li", 5.0)];
+    let queue = [
+        est(job("ahead", Lane::Shared, 5.0), 7200),
+        job("x", Lane::Exclusive, 5.0),
+        est(job("long", Lane::Shared, 5.0), 7200),
+        est(job("short", Lane::Shared, 5.0), 600),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["ahead", "short"],
+        "drain holds only the long Shared behind the plain exclusive"
+    );
+    // An LI exclusive in the same position arms no drain.
+    let queue = [
+        li_job("li2", 5.0),
+        est(job("long", Lane::Shared, 5.0), 7200),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["long"]
+    );
+}
+
+#[test]
+fn i139_drain_reason_names_the_plain_exclusive_and_held_count() {
+    let mut li = line("li", "Exclusive", Some(600));
+    li.load_invariant = true;
+    let queue = [
+        li,
+        line("01xyz000", "Exclusive", Some(600)),
+        line("long", "Shared", Some(7200)),
+        line("unest", "Shared", None),
+        line("short", "Shared", Some(600)),
+    ];
+    let reason = super::drain_reason(&queue, 2).unwrap();
+    assert!(reason.contains("plain exclusive 01xyz000"), "{reason}");
+    assert!(reason.contains("2 running job(s)"), "{reason}");
+    assert!(reason.contains("2 long Shared job(s)"), "{reason}");
+    assert!(super::drain_reason(&queue, 0).is_none(), "nothing runs");
+    assert!(
+        super::drain_reason(&queue[..1], 1).is_none(),
+        "an LI exclusive arms no drain"
+    );
+}
+
+#[test]
+fn i139_seat_reclass_round_trip_and_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let mut spec = job("q-seat", Lane::Shared, 5.0);
+    spec.submitted_at = "2026-12-15T01:00:00+00:00".into();
+    let path = room.jobs_dir("queue").join("q-seat.json");
+    write_json(&path, &spec).unwrap();
+    let read = || -> JobSpec { read_json(&path).unwrap() };
+    let seats = |seats: SeatReclass| room.set_job("q-seat", None, None, &seats);
+
+    let verdict = seats(SeatReclass {
+        cores: Some(1.0),
+        mem_gb: Some(4.0),
+        ..SeatReclass::default()
+    })
+    .unwrap();
+    assert!(verdict.contains("Shared 1c"), "{verdict}");
+    assert_eq!((read().needs.cores, read().needs.mem_gb), (1.0, 4.0));
+
+    // Wrong-lane declarations refuse and leave the spec untouched.
+    let before = read();
+    assert!(
+        seats(SeatReclass {
+            load_invariant: Some(true),
+            ..SeatReclass::default()
+        })
+        .is_err()
+    );
+    assert!(
+        seats(SeatReclass {
+            gpu_serial: Some(true),
+            ..SeatReclass::default()
+        })
+        .is_err(),
+        "gpu-serial needs an explicit --gpu-mem ask"
+    );
+    assert!(
+        seats(SeatReclass {
+            cores: Some(100_000.0),
+            ..SeatReclass::default()
+        })
+        .is_err(),
+        "a reclass past the reserve refuses like the submit does"
+    );
+    assert_eq!(read().needs.cores, before.needs.cores);
+    assert_eq!(read().load_invariant, before.load_invariant);
+
+    // Lane move to Exclusive + LI, then back to Shared drops the LI flag.
+    seats(SeatReclass {
+        lane: Some(Lane::Exclusive),
+        load_invariant: Some(true),
+        ..SeatReclass::default()
+    })
+    .unwrap();
+    assert_eq!(
+        (read().lane, read().load_invariant),
+        (Lane::Exclusive, true)
+    );
+    seats(SeatReclass {
+        lane: Some(Lane::Shared),
+        ..SeatReclass::default()
+    })
+    .unwrap();
+    assert_eq!((read().lane, read().load_invariant), (Lane::Shared, false));
+    assert!(seats(SeatReclass::default()).is_err(), "nothing to set");
+}
+
+#[test]
+fn i139_remote_set_wire_forwards_only_the_set_seat_flags() {
+    // An estimate-only `rig set` adds nothing a pre-139 target cannot parse.
+    assert!(SeatReclass::default().flags().is_empty());
+    assert!(SeatReclass::default().is_empty());
+    let full = SeatReclass {
+        cores: Some(3.0),
+        mem_gb: Some(2.5),
+        lane: Some(Lane::Exclusive),
+        load_invariant: Some(true),
+        gpu_serial: Some(true),
+    };
+    assert_eq!(
+        full.flags(),
+        [
+            "--cores",
+            "3",
+            "--mem",
+            "2.5",
+            "--exclusive",
+            "--load-invariant",
+            "--gpu-serial"
+        ]
+    );
+    let shared = SeatReclass {
+        lane: Some(Lane::Shared),
+        ..SeatReclass::default()
+    };
+    assert_eq!(shared.flags(), ["--shared"]);
+}
+
+#[test]
+fn i139_misclassification_hint_fires_only_for_idle_seat_holders() {
+    use super::{MISCLASSIFICATION_AFTER, misclassification_hint};
+    let hour = MISCLASSIFICATION_AFTER;
+    let young = hour - Duration::from_secs(1);
+    let exclusive = job("01excl00", Lane::Exclusive, 5.0);
+    let hint = misclassification_hint(&exclusive, hour, Some(10.0)).unwrap();
+    assert!(hint.contains("01excl00"), "{hint}");
+    assert!(hint.contains("--load-invariant"), "{hint}");
+    assert!(
+        hint.contains("CPU-only"),
+        "the GPU blind spot is disclosed: {hint}"
+    );
+    assert!(misclassification_hint(&exclusive, young, Some(10.0)).is_none());
+    assert!(misclassification_hint(&exclusive, hour, Some(80.0)).is_none());
+    assert!(
+        misclassification_hint(&exclusive, hour, None).is_none(),
+        "no samples, no judgement"
+    );
+    let li = li_job("01li0000", 5.0);
+    let hint = misclassification_hint(&li, hour, Some(10.0)).unwrap();
+    assert!(hint.contains("book --shared"), "{hint}");
+    let mut gpu = job("01gpu000", Lane::Shared, 5.0);
+    gpu.gpu_serial = true;
+    let hint = misclassification_hint(&gpu, hour, Some(10.0)).unwrap();
+    assert!(hint.contains("--gpu-serial"), "{hint}");
+    let shared = job("01shr000", Lane::Shared, 5.0);
+    assert!(
+        misclassification_hint(&shared, hour, Some(1.0)).is_none(),
+        "plain Shared holds no seat to mis-classify"
     );
 }
 
@@ -1369,18 +1570,19 @@ fn rig_status_lines_carry_the_mirror_sibling_count() {
         }
     };
     assert!(
-        line(&mirrored.id).ends_with("Shared · hours · est - · gate, mirror: 2 siblings · for -"),
+        line(&mirrored.id)
+            .ends_with("Shared 1c · hours · est - · gate, mirror: 2 siblings · for -"),
         "{}",
         line(&mirrored.id)
     );
     assert!(
-        line(&single.id).ends_with("Shared · hours · est - · one, mirror: 1 sibling · for -"),
+        line(&single.id).ends_with("Shared 1c · hours · est - · one, mirror: 1 sibling · for -"),
         "{}",
         line(&single.id)
     );
     // A plain job's line is byte-identical to the old format.
     assert!(
-        line(&plain.id).ends_with("Shared · hours · est - · plain · for -"),
+        line(&plain.id).ends_with("Shared 1c · hours · est - · plain · for -"),
         "{}",
         line(&plain.id)
     );
@@ -2327,6 +2529,7 @@ fn an_orphaned_job_group_holds_the_reservation_until_it_exits() {
         poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
+        misclassification_hint: None,
         environment: None,
         measured: None,
         verify_outcome: None,
@@ -2387,6 +2590,7 @@ fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
         poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
+        misclassification_hint: None,
         environment: None,
         measured: None,
         verify_outcome: None,
@@ -2444,6 +2648,7 @@ fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
         poison_tolerated: Vec::new(),
         vm_exempt: Vec::new(),
         vm_shared: Vec::new(),
+        misclassification_hint: None,
         environment: None,
         measured: None,
         verify_outcome: None,
@@ -3452,6 +3657,7 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
             poison_tolerated: Vec::new(),
             vm_exempt: Vec::new(),
             vm_shared: Vec::new(),
+            misclassification_hint: None,
             environment: None,
             measured: None,
             verify_outcome: None,
@@ -3487,7 +3693,7 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
     assert_eq!(
         first_party.text,
         format!(
-            "#2 {} Shared · hours · est - · {} · for -",
+            "#2 {} Shared 1c · hours · est - · {} · for -",
             short(&plain.id),
             plain.title
         )
@@ -3500,7 +3706,7 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
     assert_eq!(partner.tenant.as_deref(), Some("partner-b"));
     assert!(
         partner.text.starts_with(&format!(
-            "#1 {} Shared · tenant partner-b · hours · est 10m · partner probe",
+            "#1 {} Shared 1c · tenant partner-b · hours · est 10m · partner probe",
             short(&queued.id)
         )),
         "{}",

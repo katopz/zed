@@ -65,19 +65,65 @@ pub const KEY_VERDICT_END: &str = "key-verdict-end";
 /// Ends `rig log-local` / `rig cancel-local` output over SSH.
 pub const END_MARKER: &str = "agent-mail-end";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Issue 139: the seat half of a queued-job reclass (`rig set`/`set-local`
+/// `--cores/--mem/--shared|--exclusive/--load-invariant/--gpu-serial`).
+/// Every field is optional and absent by default, and the cross-rig wire
+/// emits a flag ONLY for a field that is set — so an estimate-only `rig set`
+/// stays byte-identical to what a pre-139 target binary parses, and a seat
+/// reclass against a pre-139 target is refused loud (unknown flag), never
+/// silently dropped.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SeatReclass {
+    pub cores: Option<f64>,
+    pub mem_gb: Option<f64>,
+    pub lane: Option<Lane>,
+    pub load_invariant: Option<bool>,
+    pub gpu_serial: Option<bool>,
+}
+
+impl SeatReclass {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The `set-local` flags this reclass forwards over the wire.
+    pub fn flags(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        if let Some(cores) = self.cores {
+            flags.extend(["--cores".to_string(), cores.to_string()]);
+        }
+        if let Some(mem_gb) = self.mem_gb {
+            flags.extend(["--mem".to_string(), mem_gb.to_string()]);
+        }
+        match self.lane {
+            Some(Lane::Shared) => flags.push("--shared".into()),
+            Some(Lane::Exclusive) => flags.push("--exclusive".into()),
+            None => {}
+        }
+        if self.load_invariant == Some(true) {
+            flags.push("--load-invariant".into());
+        }
+        if self.gpu_serial == Some(true) {
+            flags.push("--gpu-serial".into());
+        }
+        flags
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum JobAction {
     Log(usize),
     Cancel,
     /// sprint!326 T5: answer a POISON mail's decide window with "keep" —
     /// the runner never auto-cancels the run. Poison stays in the ledger.
     Keep,
-    /// Re-tier a queued job in place: a new estimate and/or urgent flag.
-    /// Nothing else changes — id, key, command, notify all stay, so the
-    /// submitter's bookkeeping survives the reordering.
+    /// Re-tier and/or re-seat a queued job in place: a new estimate, urgent
+    /// flag, and the issue-139 seat asks. Id, key, command, notify all stay,
+    /// so the submitter's bookkeeping survives the reordering.
     Set {
         est_secs: Option<u64>,
         urgent: Option<bool>,
+        seats: SeatReclass,
     },
     /// Re-home a QUEUED job to another rig (issue 085). Id, key, notify,
     /// estimate, title and urgent flag all stay; `moved_from` records the
@@ -464,6 +510,11 @@ pub struct JobRecord {
     /// adjudicator sees the run lost its foreign-load guarantee.
     #[serde(default)]
     pub vm_shared: Vec<Poison>,
+    /// Issue 139 T8: set once an Exclusive or GPU-serial booking ran past
+    /// [`MISCLASSIFICATION_AFTER`] at a low mean CPU — the seat may be
+    /// mis-classified. Advisory only; never changes admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misclassification_hint: Option<String>,
     /// Provenance of the machine that ran the job (issue 055).
     #[serde(default)]
     pub environment: Option<RunEnvironment>,
@@ -1055,10 +1106,68 @@ pub fn reserve_servability_refusal(
     let free = rig_cores as f64 - exclusive_reserve(rig_cores as f64);
     (needs_cores > free).then(|| {
         format!(
-            "rig has {rig_cores} cores and keeps {:.1} reserved for exclusive starts —              an ask of {needs_cores} cores can never be packed beside it (issue 139);              lower --cores or use a bigger rig",
+            "rig has {rig_cores} cores and keeps {:.1} reserved for exclusive starts — \
+             an ask of {needs_cores} cores can never be packed beside it (issue 139); \
+             lower --cores or use a bigger rig",
             exclusive_reserve(rig_cores as f64)
         )
     })
+}
+
+/// Issue 139 T8: how long a seat-holding booking runs before its mean CPU
+/// is judged.
+pub const MISCLASSIFICATION_AFTER: Duration = Duration::from_secs(60 * 60);
+/// Issue 139 T8: mean job-tree CPU (percent of one core) below which a
+/// seat-holding booking looks idle to the CPU axis.
+pub const MISCLASSIFICATION_LOW_CPU_PCT: f64 = 50.0;
+
+/// Issue 139 T8, the mis-classification hint: an Exclusive (either kind) or
+/// GPU-serial booking that has run at least [`MISCLASSIFICATION_AFTER`] with
+/// a mean job-tree CPU under [`MISCLASSIFICATION_LOW_CPU_PCT`] holds a seat
+/// its load does not show. Pure; `None` when the job is not seat-holding,
+/// too young, unsampled, or busy. CPU-ONLY: macOS exposes no sudo-free
+/// per-process GPU utilisation, so a GPU-bound job reads idle here — the
+/// hint says so instead of guessing.
+pub fn misclassification_hint(
+    spec: &JobSpec,
+    elapsed: Duration,
+    mean_cpu_pct: Option<f64>,
+) -> Option<String> {
+    let seat_holding = spec.lane == Lane::Exclusive || spec.gpu_serial;
+    let mean_cpu_pct = mean_cpu_pct?;
+    if !seat_holding
+        || elapsed < MISCLASSIFICATION_AFTER
+        || mean_cpu_pct >= MISCLASSIFICATION_LOW_CPU_PCT
+    {
+        return None;
+    }
+    let advice = match (spec.lane, spec.load_invariant) {
+        (Lane::Exclusive, false) => {
+            "if it is not a timing cell, book --shared (or --exclusive --load-invariant to keep the \
+             seat and its poison defense while lending the box)"
+        }
+        (Lane::Exclusive, true) => "if it needs no lane serialization, book --shared",
+        (Lane::Shared, _) => "if it does not need the GPU-serial seat, drop --gpu-serial",
+    };
+    Some(format!(
+        "{} held its {} seat {} min at a mean {mean_cpu_pct:.0}% CPU (< {MISCLASSIFICATION_LOW_CPU_PCT:.0}%): \
+         {advice}. CPU-only read — macOS has no sudo-free per-process GPU probe, so GPU-bound \
+         work looks idle here; ignore if the job is GPU work (issue 139 T8)",
+        short(&spec.id),
+        seat_label(spec),
+        elapsed.as_secs() / 60,
+    ))
+}
+
+/// Issue 139: the seat a booking holds, for the queue render and the
+/// reclass verdict — `Exclusive 5c LI`, `Shared 3c gpu-serial`.
+pub fn seat_label(spec: &JobSpec) -> String {
+    let tag = match (spec.lane, spec.load_invariant, spec.gpu_serial) {
+        (Lane::Exclusive, true, _) => " LI",
+        (Lane::Shared, _, true) => " gpu-serial",
+        _ => "",
+    };
+    format!("{:?} {}c{tag}", spec.lane, spec.needs.cores)
 }
 
 /// Issue 139: the declared-ask thread caps injected at spawn for Shared and
@@ -1312,17 +1421,15 @@ pub fn admit_with(
         return start;
     }
     let lane_held = running.iter().any(|job| job.lane == Lane::Exclusive);
-    // The drain rule (issue 139 T5): when the first QUEUED exclusive in
-    // admission order is plain and next-admissible, long Shared jobs stop
-    // starting — they may FINISH, never be killed (forward-only) — so the
-    // box is ready when the lane frees. The short-estimate backfill wave
-    // below stays armed. An LI exclusive ahead in the queue means NO drain:
-    // it is co-tenant-tolerant and the lane serializes anyway, so lending
-    // keeps flowing.
-    let plain_exclusive_head = matches!(
-        queue.first(),
-        Some(job) if job.lane == Lane::Exclusive && !job.load_invariant
-    );
+    // The drain rule (issue 139 T5): once the walk passes a queued PLAIN
+    // exclusive that could not start (the head, or the next-admissible one
+    // behind Shared jobs of a shorter tier), long Shared jobs queued BEHIND
+    // it stop starting — running ones FINISH, never killed (forward-only) —
+    // so the box is ready when the lane frees. The short-estimate backfill
+    // wave stays armed. An LI exclusive arms NO drain: it is
+    // co-tenant-tolerant and the lane serializes anyway, so lending keeps
+    // flowing. Mirrored by [`drain_reason`] for the status render.
+    let mut draining = false;
     let mut reserved = Needs::default();
     for job in running {
         reserved.cores += job.needs.cores;
@@ -1388,6 +1495,7 @@ pub fn admit_with(
                     start.push(job.id.clone());
                     return start;
                 }
+                draining = true;
                 if !held
                     && policy.contention_blocked
                     && running.is_empty()
@@ -1420,7 +1528,7 @@ pub fn admit_with(
             // (drain before the timing cell); short estimates still flow —
             // the T7(c) backfill wave is kept, never deleted.
             Lane::Shared
-                if plain_exclusive_head
+                if draining
                     && !job
                         .est_secs
                         .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS) =>
@@ -1507,6 +1615,36 @@ pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -
             head.lane.as_deref().unwrap_or("?"),
         )
     })
+}
+
+/// Issue 139 T5, the drain read for `rig status`: names the queued plain
+/// exclusive the box is draining for and how many long Shared jobs behind
+/// it are held. Pure, informational; mirrors the `draining` gate in
+/// [`admit_with`] (the first plain exclusive in queue order arms it, and
+/// only Shared jobs above the backfill cap behind it are held). Silent when
+/// nothing runs — the exclusive then starts on quiet, or
+/// [`starvation_reason`] names why it cannot.
+pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
+    if running_jobs == 0 {
+        return None;
+    }
+    let mut from_exclusive = queued
+        .iter()
+        .skip_while(|job| !(job.lane.as_deref() == Some("Exclusive") && !job.load_invariant));
+    let exclusive = from_exclusive.next()?;
+    let held = from_exclusive
+        .filter(|job| {
+            job.lane.as_deref() == Some("Shared")
+                && !job
+                    .est_secs
+                    .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS)
+        })
+        .count();
+    Some(format!(
+        "drain: plain exclusive {} waits for {running_jobs} running job(s) to finish; {held} long Shared job(s) behind it hold (≤{}m estimates still backfill)",
+        short(&exclusive.id),
+        BACKFILL_MAX_EST_SECS / 60,
+    ))
 }
 
 /// Whether a queued job cannot start while its rig is not quiet and nothing
@@ -1835,12 +1973,7 @@ impl Mailroom {
         let policy = AdmitPolicy {
             contention_blocked,
             now: Some(chrono::Utc::now()),
-            max_shared_seats: self
-                .rigs()
-                .ok()
-                .and_then(|rigs| rigs.rigs.get(&rigs.self_rig).cloned())
-                .and_then(|rig| rig.max_shared_seats)
-                .unwrap_or(DEFAULT_MAX_SHARED_SEATS),
+            max_shared_seats: self.max_shared_seats(),
         };
         let start = admit_with(&queue, &running, &capacity, quiet, cooled, &quotas, &policy);
         for id in &start {
@@ -1899,6 +2032,16 @@ impl Mailroom {
     }
 
     /// Body of the kicker: re-run the scheduler until nothing is queued.
+    /// This rig's Shared-seat cap (issue 139): its `rigs.json` row, or
+    /// [`DEFAULT_MAX_SHARED_SEATS`] when unset.
+    fn max_shared_seats(&self) -> usize {
+        self.rigs()
+            .ok()
+            .and_then(|rigs| rigs.rigs.get(&rigs.self_rig).cloned())
+            .and_then(|rig| rig.max_shared_seats)
+            .unwrap_or(DEFAULT_MAX_SHARED_SEATS)
+    }
+
     pub fn kick_until_drained(&self) -> Result<()> {
         let pid_path = self.home().join("jobs").join("kicker.pid");
         fs::write(&pid_path, std::process::id().to_string())?;
@@ -2035,6 +2178,7 @@ impl Mailroom {
             poison_tolerated: Vec::new(),
             vm_exempt: Vec::new(),
             vm_shared: Vec::new(),
+            misclassification_hint: None,
             environment: None,
             measured: None,
             verify_outcome: None,
@@ -2276,6 +2420,12 @@ impl Mailroom {
         let timeout = record.spec.timeout_secs.map(Duration::from_secs);
         let cancel_path = running_dir.join(format!("{id}.cancel"));
         let mut last_probe = Instant::now();
+        // Issue 139 T8: job-tree CPU samples for the mis-classification
+        // hint, taken on the poison cadence while the hint is unset.
+        let samples_cpu = record.spec.lane == Lane::Exclusive || record.spec.gpu_serial;
+        let mut last_cpu_sample = Instant::now();
+        let mut cpu_pct_sum = 0.0;
+        let mut cpu_samples = 0u32;
         // sprint!326 T5: why the runner itself is cancelling — a verified-
         // foreign first sight cancels immediately; a notified agent's decide
         // window expiring without a keep cancels at the window's end.
@@ -2327,6 +2477,35 @@ impl Mailroom {
                 kill_tree(child.id());
                 child.wait().ok();
                 break ("timeout", None);
+            }
+            if samples_cpu
+                && record.misclassification_hint.is_none()
+                && last_cpu_sample.elapsed() >= POISON_PROBE_EVERY
+            {
+                last_cpu_sample = Instant::now();
+                if let Some(cpu_pct) = rig::tree_cpu_pct(
+                    &[child.id()],
+                    &rig::with_declared_markers(
+                        rig::payload_markers(&record.spec.argv),
+                        &record.spec.payload_declared,
+                    ),
+                ) {
+                    cpu_pct_sum += cpu_pct;
+                    cpu_samples += 1;
+                }
+                let mean_cpu_pct = (cpu_samples > 0).then(|| cpu_pct_sum / f64::from(cpu_samples));
+                if let Some(hint) =
+                    misclassification_hint(&record.spec, started.elapsed(), mean_cpu_pct)
+                {
+                    writeln!(log_write, "# hint: {hint}").ok();
+                    record.misclassification_hint = Some(hint.clone());
+                    write_json(&record_path, &record)?;
+                    self.job_mail_kind(
+                        NoticeKind::Progress,
+                        &record.spec,
+                        format!("job {} on {rig_name}: {hint}", short(id)),
+                    );
+                }
             }
             if record.spec.lane == Lane::Exclusive && last_probe.elapsed() >= POISON_PROBE_EVERY {
                 last_probe = Instant::now();
@@ -2902,7 +3081,7 @@ impl Mailroom {
         est_secs: Option<u64>,
         urgent: Option<bool>,
     ) -> Result<String> {
-        self.set_job(id, est_secs, urgent, None, None, None, None, None)
+        self.set_job(id, est_secs, urgent, &SeatReclass::default())
     }
 
     /// Issue 139: the full queued-job reclass — estimate/urgent (the old
@@ -2911,27 +3090,16 @@ impl Mailroom {
     /// cannot be re-seated — no spawn-time env exists post-start, and the
     /// poison watch is bound to the record's lane); refusals leave the spec
     /// byte-identical.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_job(
         &self,
         id: &str,
         est_secs: Option<u64>,
         urgent: Option<bool>,
-        cores: Option<f64>,
-        mem_gb: Option<f64>,
-        lane: Option<Lane>,
-        load_invariant: Option<bool>,
-        gpu_serial: Option<bool>,
+        seats: &SeatReclass,
     ) -> Result<String> {
         validate_name(id)?;
         anyhow::ensure!(
-            est_secs.is_some()
-                || urgent.is_some()
-                || cores.is_some()
-                || mem_gb.is_some()
-                || lane.is_some()
-                || load_invariant.is_some()
-                || gpu_serial.is_some(),
+            est_secs.is_some() || urgent.is_some() || !seats.is_empty(),
             "nothing to set: pass --est/--urgent/--deurgent and/or --cores/--mem/--lane/--load-invariant/--gpu-serial"
         );
         let id = &resolve_job_id(&self.jobs_dir(""), id)?;
@@ -2945,22 +3113,28 @@ impl Mailroom {
         if let Some(urgent) = urgent {
             spec.urgent = urgent;
         }
-        if let Some(cores) = cores {
+        if let Some(cores) = seats.cores {
             spec.needs.cores = cores;
         }
-        if let Some(mem_gb) = mem_gb {
+        if let Some(mem_gb) = seats.mem_gb {
             spec.needs.mem_gb = mem_gb;
         }
-        if let Some(lane) = lane {
+        if let Some(lane) = seats.lane {
             spec.lane = lane;
+            // A lane move drops the other lane's declaration: load-invariant
+            // means nothing on Shared, and the GPU-serial seat rides Shared.
+            match lane {
+                Lane::Shared => spec.load_invariant = false,
+                Lane::Exclusive => spec.gpu_serial = false,
+            }
         }
-        if let Some(load_invariant) = load_invariant {
+        if let Some(load_invariant) = seats.load_invariant {
             if load_invariant && spec.lane != Lane::Exclusive {
                 anyhow::bail!("--load-invariant is an Exclusive-lane declaration (issue 139)");
             }
             spec.load_invariant = load_invariant;
         }
-        if gpu_serial == Some(true) {
+        if seats.gpu_serial == Some(true) {
             if spec.lane != Lane::Shared {
                 anyhow::bail!("--gpu-serial books on the Shared lane (issue 139)");
             }
@@ -2971,8 +3145,18 @@ impl Mailroom {
                 );
             }
             spec.gpu_serial = true;
-        } else if gpu_serial == Some(false) {
+        } else if seats.gpu_serial == Some(false) {
             spec.gpu_serial = false;
+        }
+        // The submit-time servability refusal, re-checked: a reclass must
+        // not turn a servable booking into a forever-wait.
+        if let Some(refusal) = reserve_servability_refusal(
+            std::thread::available_parallelism().map_or(1, |cores| cores.get()),
+            spec.needs.cores,
+            spec.lane,
+            spec.load_invariant,
+        ) {
+            anyhow::bail!(refusal);
         }
         write_json(&queued, &spec)?;
         let mut queue: Vec<JobSpec> = json_files(&self.jobs_dir("queue"))
@@ -2991,13 +3175,14 @@ impl Mailroom {
         // without ever starting a job itself.
         self.schedule_jobs().ok();
         Ok(format!(
-            "re-tiered queued job {} (est {}, {}urgent): now #{position} in the queue",
+            "re-tiered queued job {} (est {}, {}urgent, {}): now #{position} in the queue",
             short(id),
             spec.est_secs.map_or_else(|| "-".into(), format_secs),
             match spec.urgent {
                 true => "",
                 false => "not ",
-            }
+            },
+            seat_label(&spec),
         ))
     }
 
@@ -3375,7 +3560,11 @@ impl Mailroom {
                 JobAction::Log(lines) => self.job_log(id, lines),
                 JobAction::Cancel => self.cancel_job(id),
                 JobAction::Keep => self.keep_job(id),
-                JobAction::Set { est_secs, urgent } => self.set_job_est(id, est_secs, urgent),
+                JobAction::Set {
+                    est_secs,
+                    urgent,
+                    seats,
+                } => self.set_job(id, est_secs, urgent, &seats),
                 JobAction::Move { target, force } => self.move_job_local(id, &target, force),
             };
         }
@@ -3396,7 +3585,11 @@ impl Mailroom {
                 self.cancel_actor("cli").name
             ),
             JobAction::Keep => format!("rig keep-local {id}"),
-            JobAction::Set { est_secs, urgent } => {
+            JobAction::Set {
+                est_secs,
+                urgent,
+                seats,
+            } => {
                 let mut parts = vec!["rig".to_string(), "set-local".into(), id.to_string()];
                 if let Some(secs) = est_secs {
                     parts.push("--est".into());
@@ -3409,6 +3602,7 @@ impl Mailroom {
                     Some(false) => parts.push("--deurgent".into()),
                     None => {}
                 }
+                parts.extend(seats.flags());
                 parts.join(" ")
             }
             JobAction::Move { target, force } => {
@@ -3477,9 +3671,9 @@ impl Mailroom {
             summary.running.push(JobLine {
                 id: record.spec.id.clone(),
                 text: format!(
-                    "{} {:?} {} min{} · {}{} · for {}{}",
+                    "{} {} {} min{} · {}{} · for {}{}{}",
                     short(&record.spec.id),
-                    record.spec.lane,
+                    seat_label(&record.spec),
                     elapsed,
                     crate::tenant::column(record.spec.tenant.as_deref()),
                     record.spec.title,
@@ -3493,7 +3687,11 @@ impl Mailroom {
                             .poisoned
                             .last()
                             .and_then(|poison| poison.source.as_deref()),
-                    )
+                    ),
+                    match record.misclassification_hint {
+                        Some(_) => " · HINT low-cpu (see log)",
+                        None => "",
+                    },
                 ),
                 title: Some(record.spec.title.clone()),
                 lane: Some(format!("{:?}", record.spec.lane)),
@@ -3524,6 +3722,8 @@ impl Mailroom {
         sort_queue(&mut queued);
         // Issue 079: when the queue HEAD would not fit, name the blocking
         // axis on its line — a waiting job must be legible, not silent.
+        // Issue 139 T2: the cores blocker names the seat arithmetic, and a
+        // full Shared-seat cap is a blocker of its own.
         let head_block = queued
             .first()
             .filter(|head| head.lane == Lane::Shared)
@@ -3531,13 +3731,32 @@ impl Mailroom {
                 let exclusive_running = running_specs
                     .iter()
                     .any(|spec| spec.lane == Lane::Exclusive);
-                blocking_axis(
-                    &head.needs,
-                    &render_capacity(),
-                    &reserved,
-                    exclusive_running,
-                )
-                .map(|axis| format!(" · BLOCKED: {axis}"))
+                let shared_seats = running_specs
+                    .iter()
+                    .filter(|spec| spec.lane == Lane::Shared)
+                    .count();
+                let max_shared_seats = self.max_shared_seats();
+                if shared_seats >= max_shared_seats {
+                    return Some(format!(
+                        " · BLOCKED: shared seats {shared_seats}/{max_shared_seats}"
+                    ));
+                }
+                let capacity = render_capacity();
+                blocking_axis(&head.needs, &capacity, &reserved, exclusive_running).map(|axis| {
+                    match axis {
+                        "cores" => format!(
+                            " · BLOCKED: cores (ask {}, reserved {}, reserve {} of {})",
+                            head.needs.cores,
+                            reserved.cores,
+                            match exclusive_running {
+                                true => 0.0,
+                                false => exclusive_reserve(capacity.cores),
+                            },
+                            capacity.cores,
+                        ),
+                        axis => format!(" · BLOCKED: {axis}"),
+                    }
+                })
             });
         for (position, spec) in queued.iter().enumerate() {
             let tier = job_tier(spec.est_secs);
@@ -3553,10 +3772,10 @@ impl Mailroom {
             summary.queued.push(JobLine {
                 id: spec.id.clone(),
                 text: format!(
-                    "#{} {} {:?}{} · {}{} · est {} · {}{} · for {}{}",
+                    "#{} {} {}{} · {}{} · est {} · {}{} · for {}{}",
                     position + 1,
                     short(&spec.id),
-                    spec.lane,
+                    seat_label(spec),
                     crate::tenant::column(spec.tenant.as_deref()),
                     urgent_tag,
                     tier.as_str(),

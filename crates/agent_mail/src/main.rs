@@ -427,14 +427,13 @@ fn run(args: Vec<String>) -> Result<i32> {
             Some("set") => {
                 let target = args.next().context("which rig?")?;
                 let id = args.next().context("which job id?")?;
-                // seats=false: the remote `set` path re-tiers only — the
-                // seat flags would need the remote binary to carry issue
-                // 139, and an old binary refuses unknown flags loud (the
-                // `set-local` lane owns seat reclasses).
-                let flags = parse_set_flags(&mut args, false)?;
+                // Seat flags forward only when set (`SeatReclass::flags`):
+                // a pre-139 target refuses them loud, never drops them.
+                let flags = parse_set_flags(&mut args)?;
                 let action = agent_mail::jobs::JobAction::Set {
                     est_secs: flags.est_secs,
                     urgent: flags.urgent,
+                    seats: flags.seats,
                 };
                 println!("{}", room.job_on_rig(&target, &id, action)?);
                 Ok(0)
@@ -480,19 +479,10 @@ fn run(args: Vec<String>) -> Result<i32> {
             }
             Some("set-local") => {
                 let id = args.next().context("job id")?;
-                let flags = parse_set_flags(&mut args, true)?;
+                let flags = parse_set_flags(&mut args)?;
                 println!(
                     "{}",
-                    room.set_job(
-                        &id,
-                        flags.est_secs,
-                        flags.urgent,
-                        flags.cores,
-                        flags.mem_gb,
-                        flags.lane,
-                        flags.load_invariant,
-                        flags.gpu_serial,
-                    )?
+                    room.set_job(&id, flags.est_secs, flags.urgent, &flags.seats)?
                 );
                 println!("{END_MARKER}");
                 Ok(0)
@@ -785,21 +775,17 @@ use agent_mail::jobs::END_MARKER;
 /// Shared flag parser for `rig set` and `rig set-local`: `--est DURATION`,
 /// `--urgent`/`--deurgent`, and the issue-139 seat reclass flags
 /// (`--cores/--mem/--shared/--exclusive/--load-invariant/--gpu-serial`), at
-/// least one of them. Only LOCAL reclasses carry the seat flags — the
-/// cross-rig `rig set` path forwards to a remote binary that may predate
-/// issue 139, so remote re-tiering stays on the old flags.
+/// least one of them. Both lanes carry the seat flags; the cross-rig wire
+/// forwards a seat flag only when it is set, so an estimate-only `rig set`
+/// still reaches a pre-139 target unchanged.
 #[derive(Default)]
 struct SetFlags {
     est_secs: Option<u64>,
     urgent: Option<bool>,
-    cores: Option<f64>,
-    mem_gb: Option<f64>,
-    lane: Option<agent_mail::jobs::Lane>,
-    load_invariant: Option<bool>,
-    gpu_serial: Option<bool>,
+    seats: agent_mail::jobs::SeatReclass,
 }
 
-fn parse_set_flags(args: &mut std::vec::IntoIter<String>, seats: bool) -> Result<SetFlags> {
+fn parse_set_flags(args: &mut std::vec::IntoIter<String>) -> Result<SetFlags> {
     let mut flags = SetFlags::default();
     let mut any = false;
     while let Some(arg) = args.next() {
@@ -811,20 +797,20 @@ fn parse_set_flags(args: &mut std::vec::IntoIter<String>, seats: bool) -> Result
             }
             "--urgent" => flags.urgent = Some(true),
             "--deurgent" => flags.urgent = Some(false),
-            "--cores" if seats => {
-                flags.cores = Some(
+            "--cores" => {
+                flags.seats.cores = Some(
                     value("--cores")?
                         .parse()
                         .context("--cores needs a number")?,
                 )
             }
-            "--mem" if seats => {
-                flags.mem_gb = Some(value("--mem")?.parse().context("--mem needs GB")?)
+            "--mem" => {
+                flags.seats.mem_gb = Some(value("--mem")?.parse().context("--mem needs GB")?)
             }
-            "--shared" if seats => flags.lane = Some(agent_mail::jobs::Lane::Shared),
-            "--exclusive" if seats => flags.lane = Some(agent_mail::jobs::Lane::Exclusive),
-            "--load-invariant" if seats => flags.load_invariant = Some(true),
-            "--gpu-serial" if seats => flags.gpu_serial = Some(true),
+            "--shared" => flags.seats.lane = Some(agent_mail::jobs::Lane::Shared),
+            "--exclusive" => flags.seats.lane = Some(agent_mail::jobs::Lane::Exclusive),
+            "--load-invariant" => flags.seats.load_invariant = Some(true),
+            "--gpu-serial" => flags.seats.gpu_serial = Some(true),
             other => bail!("unexpected argument {other:?}"),
         }
     }
@@ -1243,7 +1229,8 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         );
         anyhow::ensure!(
             needs.gpu_mem_gb > 0.0,
-            "--gpu-serial needs an explicit --gpu-mem GB > 0 (issue 139: the GPU seat is              accounted, never implied)"
+            "--gpu-serial needs an explicit --gpu-mem GB > 0 (issue 139: the GPU seat is \
+             accounted, never implied)"
         );
     }
     if load_invariant {
@@ -1607,12 +1594,12 @@ mod tests {
                     .map(String::from)
                     .collect::<Vec<_>>()
                     .into_iter(),
-                false,
             )
         };
         let parsed = parse(vec!["--est", "30m"]).unwrap();
         assert_eq!(parsed.est_secs, Some(1_800));
         assert_eq!(parsed.urgent, None);
+        assert!(parsed.seats.is_empty());
         let parsed = parse(vec!["--urgent"]).unwrap();
         assert_eq!(parsed.urgent, Some(true));
         let parsed = parse(vec!["--est", "45s", "--deurgent"]).unwrap();
@@ -1620,25 +1607,15 @@ mod tests {
         assert!(parse(vec![]).is_err(), "empty flags are refused");
         assert!(parse(vec!["--est"]).is_err(), "--est needs a duration");
         assert!(parse(vec!["--top"]).is_err(), "unknown flags are refused");
-        // Seat flags are set-local only (an old remote binary refuses them
-        // loud, so the remote path parses with seats=false).
-        assert!(
-            parse(vec!["--cores", "5"]).is_err(),
-            "seat flags are refused on the remote lane"
-        );
-        let seat_parse = |args: Vec<&str>| {
-            parse_set_flags(
-                &mut args
-                    .into_iter()
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-                    .into_iter(),
-                true,
-            )
-        };
-        let parsed = seat_parse(vec!["--cores", "5", "--load-invariant"]).unwrap();
-        assert_eq!(parsed.cores, Some(5.0));
-        assert_eq!(parsed.load_invariant, Some(true));
+        assert!(parse(vec!["--cores"]).is_err(), "--cores needs a value");
+        // Issue 139 T9(c) follow-up: seat flags parse on both lanes now.
+        let parsed = parse(vec!["--cores", "5", "--exclusive", "--load-invariant"]).unwrap();
+        assert_eq!(parsed.seats.cores, Some(5.0));
+        assert_eq!(parsed.seats.lane, Some(agent_mail::jobs::Lane::Exclusive));
+        assert_eq!(parsed.seats.load_invariant, Some(true));
+        let parsed = parse(vec!["--mem", "8", "--shared", "--gpu-serial"]).unwrap();
+        assert_eq!(parsed.seats.mem_gb, Some(8.0));
+        assert_eq!(parsed.seats.gpu_serial, Some(true));
     }
 
     #[test]
