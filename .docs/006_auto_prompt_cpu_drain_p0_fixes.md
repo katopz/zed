@@ -372,3 +372,40 @@ Zed stays up after the job under the poison law + executor watchdog. Full
 record + the owner-paste upstream report draft: seal-sprints `sprint!532`
 (`3450fe86`). The relaunch script lives at `script/relaunch_burn_verify.sh`
 (this commit).
+
+## Relaunch burn-verify OUTCOME — PASS (2026-12-16)
+
+Payload v3 `a0f547c7dfb` (the HOLD round: collector fixed — the v2 `awk -F.`
+form was vacuous, reading the %CPU tenths digit + path junk as AVG 3.0 on a
+pegged editor; FAIL exits 1; mounted bundle validated before the old app moves
+aside with rollback) executed as amo `13d6d037`. Staging chain byte-verified:
+v3 script sha256 `7180fc67db13f794…ce` identical committed ↔ staged; dmg
+`Zed-c8c3419327f9.dmg` (binary-identical to the `743e7adca1c` pin family,
+docs-only delta). GUI reachability proven pre-submit (`open -a` from a rig
+job, exit 0). The swap SUCCEEDED before the executor died at 14:34Z
+(supervisor crash, disclosed — mounted + installed hash gates both passed,
+old build preserved rollback-able); the verdict was computed by the
+replacement collector `01a27f48-1a03` (sha `cf2cb5735d7d15d6`, measurement
+core byte-identical to v3) continuing the SAME window on the SAME PID to the
+full 45 samples, with the death + gap disclosure inside verdict.txt. Gap
+analysis: the 5-consecutive rule restarts after gaps, so a 3-minute
+mid-Phase-0 gap cannot hide a straddling breach.
+
+**Verdict: PASS — `avg=58.7 peak=146.7 breach5min=0 strays=0 samples=45`**
+(all four pre-registered bars: pooled avg < 100 = 1 core; no 5-consecutive
+> 85% run; zero editor-child strays; 45/45 samples). Peak 146.7 = brief
+restore bursts; the old burn signature (flat 85-100% sustained for hours) is
+absent. The non-pin build (pid 86945, 66-94% CPU, zero pin-hash hits) was
+replaced by the pin build (pid 77117). Honest post-window flag: the tail
+oscillates (31.6/84.2/49.5/67.7/146.7; a 15:14Z probe read 105.5%) — not
+the burn, but not idle either; the executor watchdog + the next exclusive's
+poison-mail check (bar 4) are the live backstops, and the backup
+`Zed Dev.prev.app` stays in the work dir for forensics until bar 4 reads
+clean.
+
+Work dir preserved: `~/zed-relaunch/verify-20261216T142651Z/` (cpu.log 45
+samples, strays.log empty, verdict.txt, zed.pid, meta.txt, prev-app backup).
+Coordination record: seal-sprints `sprint!532` (HOLD round by codex-532@amo,
+defect confirmation + validation gate by decision@m3, payload + execution by
+zed-26632ae6@m3 — Session: zed-26632ae6@m3 landed the payload, decision@m3
+validated `a0f547c7dfb` pre-run and owns this outcome row).
