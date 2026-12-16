@@ -24,6 +24,36 @@ PowerShell — job commands need cmd dialect (`cd /d`, `&&`, no cmdlets),
 with PowerShell entered explicitly via `powershell -File/-Command`
 (jobs cec0f7e4/2d295c4f, 2026-12-07).
 
+## Quirk 5 — thin-LTO crashes rustc at the final link (2026-12-17, jobs 01a280b4/01a280f0/01a280f9)
+
+After `cargo clean --release`, the full rebuild reaches the final `zed` bin
+link and the **rustc process itself dies** with raw NTSTATUS exits -
+`0xc0000005` (ACCESS_VIOLATION, job 01a280b4-ca3e) then `0xc0000409`
+(STACK_BUFFER_OVERRUN, job 01a280f0-d8f7, quiet box) - both at the exact
+same spot, so deterministic, not co-tenancy. Raw NTSTATUS exit codes mean
+the rustc process crashed (a child link.exe failure reports as a normal
+linker error instead); on MSVC the LTO stage runs inside rustc's LLVM, and
+`[profile.release]` sets `lto = "thin"` + `codegen-units = 1` over a ~180 MB
+binary - the classic LLVM stress path. The identical link succeeded on this
+box 2026-11-12 and 2026-12-12 (older trees, same toolchain 1.98.1 + MSVC
+14.41), so some tree delta since Dec 12 trips it.
+
+Workaround (job 01a280f9-4917, exit 0, 37m01s): kill LTO for the build via
+cargo's env profile override, job-local, never committed:
+
+```bat
+set "CARGO_PROFILE_RELEASE_LTO=off"
+cargo build --release --package zed --bin zed
+```
+
+The resulting `zed.exe` (367 MB, non-LTO) is a build-verification artifact:
+bigger and slower at runtime than an LTO build. Do NOT feed it to the
+Desktop swap flow (`script/dev-rebuild-windows.ps1`) as a daily driver.
+Proper fixes to try when someone picks this up: `linker = "rust-lld"`
+mirror-local override (if the crash is actually in link.exe interplay), a
+newer MSVC toolset (14.42+), or a rustc bump; bisecting the tree delta
+(Dec 12 -> Dec 16) is the upstreamable route.
+
 ## The recipe (verified working 2026-11-12, job 01a1cfa6, 41m17s)
 
 1. **Toolchain by cwd, never `--manifest-path`**: rustup resolves the
