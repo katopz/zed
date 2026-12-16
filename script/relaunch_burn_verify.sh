@@ -7,22 +7,21 @@
 # bars. Work dir is durable: $HOME/zed-relaunch/verify-<ts>/ (never /tmp).
 set -eu
 WORK="$HOME/zed-relaunch/verify-$(date -u +%Y%m%dT%H%M%SZ)"
-DMG="$HOME/zed-relaunch/Zed-743e7adca1c.dmg"
+STAGED="$HOME/zed-relaunch/Zed-743e7adca1c.app"
 mkdir -p "$WORK"
 echo "work=$WORK" | tee "$WORK/meta.txt"
-echo "dmg=$DMG" | tee -a "$WORK/meta.txt"
+echo "staged=$STAGED" | tee -a "$WORK/meta.txt"
 
 # --- C2 close proof: the running binary must embed the pin hash post-swap ---
 GREP_PIN() { strings "$1" 2>/dev/null | grep -c 743e7adca1c || true; }
 
-# --- swap: graceful quit, mount, replace (the .docs/034 recipe) ---
+# --- swap: graceful quit, staged .app replace (dmg dropped — the build job
+# stages the bundle directly; r1 failed at bundle-mac's dsymutil log path on
+# the rig job-worktree layout, fixed by the job-side target symlink) ---
 osascript -e 'quit app "Zed Dev"' || true
 sleep 5
-MNT="$(mktemp -d)"
-hdiutil attach "$DMG" -nobrowse -mountpoint "$MNT" -quiet
 rm -rf "/Applications/Zed Dev.app"
-cp -R "$MNT/Zed Dev.app" "/Applications/Zed Dev.app"
-hdiutil detach "$MNT" -quiet
+cp -R "$STAGED" "/Applications/Zed Dev.app"
 # launch via launchd-owned open, NOT a child of this job
 open -a "Zed Dev"
 sleep 20
