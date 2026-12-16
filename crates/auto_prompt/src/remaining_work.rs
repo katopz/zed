@@ -591,11 +591,29 @@ pub(crate) const DEFERRED_ITEM_MARKERS: &[&str] = &[
     "waiting for",
     "needs you",
     "needs the owner",
+    // Fleet gating vocabulary (issue 141): rig availability, work owned by
+    // another lane or claimant, and queue reservations. Terminal summaries
+    // phrased this way previously read as open work and forked forever.
+    "offline",
+    "rig-window",
+    "routed",
+    "yield",
+    "backstop",
+    "sibling-owned",
+    "sheriff",
+    "booked",
+    "golfktp",
+    "not mine",
+    "'s lane",
 ];
 
 /// Substring match that must start at a word boundary, so a negated form
 /// ("unblocked by", "disarmed") never reads as the marker itself.
 pub(crate) fn contains_marker(lower_line: &str, marker: &str) -> bool {
+    // A punctuation-led marker (`'s lane`, `[-]`) carries its own boundary.
+    if marker.starts_with(|first: char| !first.is_alphanumeric()) {
+        return lower_line.contains(marker);
+    }
     lower_line.match_indices(marker).any(|(index, _)| {
         lower_line[..index]
             .chars()
@@ -630,6 +648,18 @@ pub(crate) fn section_all_deferred(section: &str) -> bool {
             .iter()
             .any(|marker| contains_marker(&lower, marker))
     })
+}
+
+/// Phase 2 classification of an overflow handoff summary. The overflow
+/// summary prompt tells the worker to end with a lone `<stop>` line when
+/// nothing remains, and the fork path is the only consumer of that summary,
+/// so the keyword is honored here before any bullet scan (issue 141) —
+/// otherwise a halting worker's summary forks a fresh successor every hop.
+pub(crate) fn overflow_summary_continuation(summary: &str) -> Option<SummaryContinuation> {
+    if message_requests_stop(summary) {
+        return Some(SummaryContinuation::Terminal);
+    }
+    extract_summary_next_steps(summary)
 }
 
 /// Continuation for summaries that declare no remaining work: switch to

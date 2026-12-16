@@ -182,7 +182,7 @@ fn others_armed(
         .unwrap_or_default()
 }
 
-fn journal_in_background(
+pub(super) fn journal_in_background(
     gate: &'static str,
     verdict: &'static str,
     census_line: String,
@@ -332,6 +332,63 @@ pub(super) fn fork_admission(
         census_line,
         banner,
     }
+}
+
+/// Issue 141 owner law: a thread holding a pending scheduled wake (the
+/// sidebar's schedule icon) is never auto-forked — the wake IS its
+/// continuation. Without this, an overflowing chain that had armed custody
+/// wakes forked a fresh successor every few minutes while the wakes moved
+/// along with each handoff. Returns the wake's due time when it blocks.
+pub(super) fn pending_wake_blocks_fork(
+    from_session_id: &acp::SessionId,
+    cx: &App,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let now = chrono::Utc::now();
+    cx.try_global::<agent::MailInboxes>()
+        .and_then(|inboxes| inboxes.scheduled_wake(from_session_id))
+        .filter(|wake| wake.due > now && !wake.is_overdue(now))
+        .map(|wake| wake.due)
+}
+
+/// Automatic forks one lineage (continuation-chain root) may make in a
+/// rolling hour. The fleet-wide 30/hour ceiling never fires on a single
+/// runaway chain at ~16–20 forks/hour, and a runaway must not spend the
+/// budget other lanes need (issue 141).
+pub(crate) const MAX_LINEAGE_FORKS_PER_HOUR: usize = 5;
+const LINEAGE_FORK_WINDOW: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// Rolling fork timestamps per lineage root.
+#[derive(Default)]
+pub(crate) struct LineageForks(collections::HashMap<acp::SessionId, Vec<std::time::Instant>>);
+
+impl Global for LineageForks {}
+
+impl LineageForks {
+    /// Records a fork for `root` at `now`; `false` (and nothing recorded)
+    /// when the lineage already forked [`MAX_LINEAGE_FORKS_PER_HOUR`] times
+    /// within the window.
+    pub(crate) fn admit(&mut self, root: &acp::SessionId, now: std::time::Instant) -> bool {
+        self.0.retain(|_, times| {
+            times.retain(|at| now.saturating_duration_since(*at) < LINEAGE_FORK_WINDOW);
+            !times.is_empty()
+        });
+        let times = self.0.entry(root.clone()).or_default();
+        if times.len() >= MAX_LINEAGE_FORKS_PER_HOUR {
+            return false;
+        }
+        times.push(now);
+        true
+    }
+}
+
+/// Lineage fork ceiling for one automatic fork. Test binaries skip it, like
+/// the fleet-wide ceiling: tests fork one lane repeatedly by design.
+pub(super) fn lineage_fork_allowed(root: &acp::SessionId, cx: &mut App) -> bool {
+    if cfg!(any(test, feature = "test-support")) {
+        return true;
+    }
+    cx.default_global::<LineageForks>()
+        .admit(root, std::time::Instant::now())
 }
 
 /// How the sweep changes toggles this tick.
@@ -663,6 +720,24 @@ pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::As
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lineage_fork_ceiling_binds_one_lineage_and_spares_others() {
+        let mut forks = LineageForks::default();
+        let runaway = acp::SessionId::new("runaway-root");
+        let other = acp::SessionId::new("other-root");
+        let start = std::time::Instant::now();
+        for _ in 0..MAX_LINEAGE_FORKS_PER_HOUR {
+            assert!(forks.admit(&runaway, start));
+        }
+        assert!(!forks.admit(&runaway, start), "the next fork is refused");
+        assert!(
+            forks.admit(&other, start),
+            "other lineages keep their budget"
+        );
+        let later = start + LINEAGE_FORK_WINDOW + std::time::Duration::from_secs(1);
+        assert!(forks.admit(&runaway, later), "the window rolls over");
+    }
 
     fn session(id: &str) -> acp::SessionId {
         acp::SessionId::new(id)

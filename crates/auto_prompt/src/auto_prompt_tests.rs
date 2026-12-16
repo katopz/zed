@@ -4392,3 +4392,74 @@ fn census_line_rides_inside_the_provenance_block() {
         "no stamp here"
     );
 }
+
+/// The sprint!527 handoff summary from issue 141, verbatim in shape: every
+/// remaining bullet is gated, but none carried the old deferral vocabulary.
+const ISSUE_141_INCIDENT_SUMMARY: &str = "## Summary\n\n\
+**(1) Original task:** sprint!527 wake custody.\n\
+**(2) Accomplished:** STEP 0 ran; custody wakes carried.\n\
+**(3) What remains:**\n\
+- Rig-window (4090/amo/bmo offline at this instant): the remainder; booked bmo `01a25bbf`\n\
+- golfktp-routed: the GOLF.md channel items (not mine)\n\
+- Live claims of others (yield): riir-refine 520/521; seal-sprints live leases\n\
+- Box law: m3 interactive-only (`accepts_jobs: false`); the rest stays `zed-06dca408`'s lane\n\
+**(4) Active plan state:** none in flight.\n\
+**(5) Suggested next actions:** none until the 15:50Z wake.\n";
+
+#[test]
+fn issue_141_incident_summary_bullets_classify_terminal() {
+    assert_eq!(
+        extract_summary_next_steps(ISSUE_141_INCIDENT_SUMMARY),
+        Some(SummaryContinuation::Terminal),
+        "fleet gating vocabulary must read as gated work"
+    );
+}
+
+#[test]
+fn issue_141_overflow_summary_stop_keyword_is_terminal() {
+    // Open-looking bullets, but the worker obeyed the overflow prompt's
+    // halt contract with a lone `<stop>`: Phase 2 honors it.
+    let summary = "## Summary\n\n**(3) What remains:**\n- Finish the port\n\n<stop>\n";
+    assert_eq!(
+        crate::remaining_work::overflow_summary_continuation(summary),
+        Some(SummaryContinuation::Terminal)
+    );
+    // Without the keyword the same summary still continues.
+    let open = "## Summary\n\n**(3) What remains:**\n- Finish the port\n";
+    assert!(matches!(
+        crate::remaining_work::overflow_summary_continuation(open),
+        Some(SummaryContinuation::Steps(_))
+    ));
+}
+
+#[test]
+fn issue_141_phase2_with_stop_keyword_halts_instead_of_forking() {
+    let session = "overflow-phase2-issue-141-stop";
+    set_summary_state(session, 1);
+    let summary = format!("{ISSUE_141_INCIDENT_SUMMARY}\n- Finish the port\n\n<stop>\n");
+    let data = overflow_test_data(session, Some(&summary));
+    match context_overflow_outcome(&data) {
+        AutoPromptOutcome::Stopped { .. } => {}
+        other => panic!("a <stop> handoff must halt the chain, got {other:?}"),
+    }
+    clear_summary_for_session(session);
+}
+
+#[test]
+fn issue_141_punctuation_led_marker_matches_after_an_inbox_name() {
+    assert!(crate::remaining_work::contains_marker(
+        "the rest stays zed-06dca408's lane",
+        "'s lane"
+    ));
+    // Word-led markers keep their boundary: "unrouted" is not "routed".
+    assert!(!crate::remaining_work::contains_marker(
+        "unrouted work",
+        "routed"
+    ));
+}
+
+#[test]
+fn issue_141_wake_parks_a_stop_keyword_summary() {
+    let summary = "## Summary\n\n**(3) What remains:**\n- Finish the port\n\n<stop>\n";
+    assert!(wake_parks_turn(Some(summary)));
+}

@@ -764,6 +764,27 @@ pub(crate) fn dispatch_action_with_attempts(
         action.actual_input_tokens
     );
 
+    // Issue 141: an automatic fork never runs over a pending scheduled wake;
+    // the wake resumes the thread (and forks it then, if still needed).
+    if !action.focus_new_thread
+        && let Some(due) = continuation_cap::pending_wake_blocks_fork(&action.from_session_id, cx)
+    {
+        log::warn!(
+            "[auto_prompt] dispatch_action: wake pending for {due} — the wake owns the next turn; no automatic fork (session={:?}, issue 141)",
+            action.from_session_id
+        );
+        set_fork_queued_state(conversation_view, &action.from_session_id, None, cx);
+        continuation_cap::journal_in_background(
+            "fork",
+            "parked-wake",
+            "-".to_string(),
+            action.from_session_id.to_string(),
+            format!("wake due {due}"),
+            cx,
+        );
+        return false;
+    }
+
     // Issue 006 P2: bound concurrent streams. A silent background chain
     // (focus_new_thread == false — run_auto_prompt ORs in is_manual before
     // dispatching) must not stack another generating thread once the cap is
@@ -896,6 +917,28 @@ pub(crate) fn dispatch_action_with_attempts(
         match LanguageModelRegistry::read_global(cx).provider_for_model(&model) {
             Ok(provider) => provider.reset_key_session(&model, cx),
             Err(error) => log::warn!("[auto_prompt] cannot reset key session: {error}"),
+        }
+    }
+
+    // Issue 141: a lineage that keeps forking without progressing stops with
+    // its summary in place instead of spending the fleet-wide fork budget.
+    if !action.focus_new_thread {
+        let lineage = lane_root(&action.from_session_id, cx);
+        if !continuation_cap::lineage_fork_allowed(&lineage, cx) {
+            log::warn!(
+                "[auto_prompt] dispatch_action: lineage {lineage:?} reached {} automatic forks this hour — stopping; the summary stays in {:?} (issue 141)",
+                continuation_cap::MAX_LINEAGE_FORKS_PER_HOUR,
+                action.from_session_id
+            );
+            continuation_cap::journal_in_background(
+                "fork",
+                "stopped-lineage-ceiling",
+                "-".to_string(),
+                action.from_session_id.to_string(),
+                format!("lineage root {lineage}"),
+                cx,
+            );
+            return false;
         }
     }
 
@@ -1073,6 +1116,16 @@ pub(crate) fn dispatch_action_with_attempts(
                         cx,
                     )
                 };
+                // Issue 141: the admission line names the source; this one
+                // names the successor, so a post-mortem can follow the chain.
+                continuation_cap::journal_in_background(
+                    "fork",
+                    "created",
+                    "-".to_string(),
+                    new_thread_id.map_or_else(|| "none".to_string(), |id| format!("{id:?}")),
+                    format!("from {from_session_id}"),
+                    cx,
+                );
                 if let (Some(thread_id), Some(from_session_id)) = (new_thread_id, continued_from) {
                     if let Some(store) = ThreadMetadataStore::try_global(cx) {
                         store.update(cx, |store, cx| {

@@ -3,7 +3,7 @@
 
 use crate::remaining_work::{
     PlanRepoFilter, SummaryContinuation, auto_claim_plan, detect_remaining_plan_tasks,
-    extract_summary_next_steps, looks_like_voluntary_summary,
+    looks_like_voluntary_summary, overflow_summary_continuation,
 };
 use crate::{
     AutoPromptAction, AutoPromptConfig, AutoPromptDecision, AutoPromptDelayReason,
@@ -61,6 +61,13 @@ fn fork_allowed() -> bool {
         return true;
     }
     note_fork_within_ceiling()
+}
+
+/// Census journal line for an overflow stop that refused to fork, so a
+/// post-mortem sees every fork decision, not only the admitted ones
+/// (issue 141).
+fn journal_overflow_stop(session_id: &str, verdict: &str) {
+    crate::journal_census_gate("fork", verdict, "-", session_id, "overflow handoff");
 }
 
 /// Phase 1 request sent to the SAME thread — no `## 1/## 2/## 3` headers
@@ -495,15 +502,6 @@ pub(crate) fn context_overflow_outcome(data: &LlmCallData) -> AutoPromptOutcome 
         // summary, via `skip_phase_1`). The last_assistant_message IS the
         // summary. Create a new thread with the inlined summary.
         clear_summary_for_session(&session_id_str);
-        if !fork_allowed() {
-            log::warn!(
-                "[auto_prompt::context_overflow] fork ceiling reached ({MAX_FORKS_PER_HOUR} forks in a rolling hour) — stopping; the summary stays in this thread (session={session_id_str})"
-            );
-            return AutoPromptOutcome::Stopped {
-                reason: "fork ceiling reached — some fork lineage is forking without progressing"
-                    .to_string(),
-            };
-        }
 
         // Phase 2 (P2.2 native summary hook): broadcast the summary to the
         // agent board so peer agents can see what this agent just concluded.
@@ -534,7 +532,7 @@ pub(crate) fn context_overflow_outcome(data: &LlmCallData) -> AutoPromptOutcome 
         let summary_continuation = data
             .last_assistant_message
             .as_deref()
-            .and_then(extract_summary_next_steps);
+            .and_then(overflow_summary_continuation);
         if matches!(summary_continuation, Some(SummaryContinuation::Terminal)) {
             // Plan 031 silent stop: a terminal summary (all remaining work
             // armed/deferred/owner-gated) ends the chain — plan tasks do NOT
@@ -545,6 +543,7 @@ pub(crate) fn context_overflow_outcome(data: &LlmCallData) -> AutoPromptOutcome 
             log::warn!(
                 "auto_prompt: ContextOverflow Phase 2 — summary is terminal (all remaining work armed/deferred/owner-gated) — stopping; plan tasks do not resurrect a terminal chain"
             );
+            journal_overflow_stop(&session_id_str, "stopped-terminal");
             return AutoPromptOutcome::Stopped {
                 reason: "summary is terminal — all remaining work is armed/deferred/owner-gated"
                     .to_string(),
@@ -620,6 +619,19 @@ pub(crate) fn context_overflow_outcome(data: &LlmCallData) -> AutoPromptOutcome 
             data.title.as_deref(),
             data.last_assistant_message.as_deref(),
         );
+
+        // Counted only for a fork that is about to happen: terminal stops
+        // above must not spend the fleet-wide budget.
+        if !fork_allowed() {
+            log::warn!(
+                "[auto_prompt::context_overflow] fork ceiling reached ({MAX_FORKS_PER_HOUR} forks in a rolling hour) — stopping; the summary stays in this thread (session={session_id_str})"
+            );
+            journal_overflow_stop(&session_id_str, "stopped-ceiling");
+            return AutoPromptOutcome::Stopped {
+                reason: "fork ceiling reached — some fork lineage is forking without progressing"
+                    .to_string(),
+            };
+        }
 
         auto_claim_plan(
             &next_prompt,
@@ -783,16 +795,15 @@ pub(crate) async fn cutoff_context_full_outcome(
     // summaries defer to plan tasks, otherwise continue with the summary's
     // next steps plus the fixed directive. Slash-command originals are
     // preserved so the fresh thread re-activates the skill.
-    if matches!(
-        extract_summary_next_steps(&summary),
-        Some(SummaryContinuation::Terminal)
-    ) {
+    let summary_continuation = overflow_summary_continuation(&summary);
+    if matches!(summary_continuation, Some(SummaryContinuation::Terminal)) {
+        journal_overflow_stop(&session_id_str, "stopped-terminal");
         return AutoPromptOutcome::Stopped {
             reason: "cutoff summary is terminal — all remaining work is armed/deferred/owner-gated"
                 .to_string(),
         };
     }
-    let continuation = match extract_summary_next_steps(&summary) {
+    let continuation = match summary_continuation {
         Some(SummaryContinuation::NothingLeft) => {
             let plan_tasks_remain = detect_remaining_plan_tasks(
                 &data.context_json,

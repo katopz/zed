@@ -814,9 +814,17 @@ impl RenderOnce for ThreadItem {
                                                     .color(Color::Accent),
                                             )
                                             .child(
-                                                Label::new(format!("{} earlier", folder.earlier))
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Accent),
+                                                // A wake shown on the head is
+                                                // the head's alone: handoffs
+                                                // move wakes, so the folded
+                                                // threads hold none (issue 141).
+                                                Label::new(if has_waiting_detail {
+                                                    format!("{} earlier, finished", folder.earlier)
+                                                } else {
+                                                    format!("{} earlier", folder.earlier)
+                                                })
+                                                .size(LabelSize::Small)
+                                                .color(Color::Accent),
                                             )
                                             .hover(move |style| {
                                                 style.bg(chip_hover_color).rounded_sm()

@@ -1477,7 +1477,11 @@ pub fn wake_parks_turn(last_assistant_message: Option<&str>) -> bool {
     else {
         return true;
     };
-    !looks_like_voluntary_summary(text) || summary_declares_terminal(Some(text))
+    // A lone `<stop>` beside an armed wake means the wake owns the next turn
+    // (issue 141), even when the Summary's bullets lack deferral vocabulary.
+    !looks_like_voluntary_summary(text)
+        || message_requests_stop(text)
+        || summary_declares_terminal(Some(text))
 }
 
 /// Whether a native thread's last request ran over the overflow gate while
