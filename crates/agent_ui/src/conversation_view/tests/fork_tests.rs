@@ -1925,3 +1925,53 @@ async fn test_non_codex_choice_keeps_reasoned_policy(cx: &mut TestAppContext) {
     assert_eq!(fixture.responded_events.get(), 1);
     crate::auto_prompt::elicitation_auto_answer::set_test_config(None);
 }
+
+/// The thread timeline stamps each live prompt once and each turn's stop with
+/// its reason, keyed so the dividers find them by prompt ordinal and count.
+#[gpui::test]
+async fn test_thread_timeline_records_prompt_and_stop_times(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let connection = StubAgentConnection::new();
+    let (conversation_view, cx) =
+        setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+    add_to_workspace(conversation_view.clone(), cx);
+    let session_id = conversation_view.read_with(cx, |view, cx| {
+        view.active_thread()
+            .unwrap()
+            .read(cx)
+            .thread
+            .read(cx)
+            .session_id()
+            .clone()
+    });
+
+    for (text, stop_reason) in [
+        ("first", acp_v1::StopReason::EndTurn),
+        ("second", acp_v1::StopReason::Cancelled),
+    ] {
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text(text, window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(session_id.clone(), stop_reason);
+        cx.run_until_parked();
+    }
+
+    cx.update(|_, cx| {
+        let timeline = crate::thread_timeline::timeline(&session_id, cx).expect("timeline loaded");
+        let first_sent = timeline.prompt_sent_at(0).expect("first prompt stamped");
+        let second_sent = timeline.prompt_sent_at(1).expect("second prompt stamped");
+        assert!(first_sent <= second_sent);
+        assert!(timeline.prompt_sent_at(2).is_none());
+
+        let first_stop = timeline.stop_after(1).expect("first turn stop");
+        assert_eq!(first_stop.reason, None);
+        assert!(first_stop.at >= first_sent);
+        let second_stop = timeline.stop_after(2).expect("second turn stop");
+        assert_eq!(second_stop.reason.as_deref(), Some("cancelled"));
+        assert!(crate::thread_timeline::stop_divider_label(second_stop).ends_with("cancelled"));
+    });
+}

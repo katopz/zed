@@ -47,6 +47,8 @@ pub(crate) struct MailPromptEnvelope {
     /// attribute; issue 070) — a due wake must not read past-due against a
     /// non-UTC wall clock.
     pub scheduled_local: Option<String>,
+    /// When the sender posted the mail (`sent_at` attribute, RFC 3339).
+    pub sent_at: Option<String>,
     /// The prompt interrupted a running turn for urgent delivery.
     pub urgent: bool,
     /// Everything before the body: the optional preempt notice, the opening
@@ -167,6 +169,7 @@ impl MailPromptEnvelope {
                 session_id: attributes.get("session_id").cloned(),
                 fyi: false,
                 scheduled_local: attributes.get("scheduled_local").cloned(),
+                sent_at: attributes.get("sent_at").cloned(),
                 urgent,
                 head,
                 tail,
@@ -342,6 +345,8 @@ mod tests {
             parsed.scheduled_local.as_deref(),
             Some("2026-11-19 05:20 +07:00")
         );
+        // The prompt's datetime divider reads `sent_at`.
+        assert_eq!(parsed.sent_at.as_deref(), Some("t"));
         // Lossless splice holds with the extra attributes present.
         assert_eq!(parsed.rewrap(&parsed.body), text);
     }

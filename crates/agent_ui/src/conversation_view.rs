@@ -2009,6 +2009,7 @@ impl ConversationView {
         if !is_current_owner {
             return;
         };
+        crate::thread_timeline::observe_thread_event(thread, event, cx);
         let is_subagent = thread.read(cx).parent_session_id().is_some();
         if !is_subagent && affects_thread_metadata(event) {
             cx.emit(RootThreadUpdated::Activity);

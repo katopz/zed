@@ -314,6 +314,24 @@ pub(super) fn format_weekly_daily_split(window: UsageWindow) -> String {
     )
 }
 
+/// `──── {label} ────`, matching the turn-end separator's rule.
+pub(super) fn render_datetime_divider(label: String) -> AnyElement {
+    h_flex()
+        .w_full()
+        .px_3()
+        .py_0p5()
+        .gap_2()
+        .items_center()
+        .child(Divider::horizontal().flex_1())
+        .child(
+            Label::new(label)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+        )
+        .child(Divider::horizontal().flex_1())
+        .into_any_element()
+}
+
 /// One rate-limit window of an agent's subscription, as a toolbar ring and a
 /// tooltip row.
 #[derive(Clone)]
@@ -2465,6 +2483,7 @@ impl ThreadView {
         if matches!(self.thread.read(cx).status(), ThreadStatus::Generating) {
             return None;
         }
+        let stop_label = self.turn_stop_label(entry_ix, cx);
 
         Some(
             h_flex()
@@ -2474,6 +2493,9 @@ impl ThreadView {
                 .gap_2()
                 .items_center()
                 .child(Divider::horizontal().flex_1())
+                .when_some(stop_label, |this, label| {
+                    this.child(Label::new(label).size(LabelSize::XSmall).color(Color::Muted))
+                })
                 .child(
                     Button::new(("branch-thread", entry_ix), "Branch New Thread")
                         .style(ButtonStyle::Subtle)
@@ -2500,6 +2522,68 @@ impl ThreadView {
                 .child(Divider::horizontal().flex_1())
                 .into_any_element(),
         )
+    }
+
+    /// When the turn closed at `entry_ix` stopped, from the thread timeline.
+    fn turn_stop_label(&self, entry_ix: usize, cx: &App) -> Option<String> {
+        let thread = self.thread.read(cx);
+        let prompt_count = thread
+            .entries()
+            .iter()
+            .take(entry_ix + 1)
+            .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .count();
+        let stop =
+            crate::thread_timeline::timeline(thread.session_id(), cx)?.stop_after(prompt_count)?;
+        Some(crate::thread_timeline::stop_divider_label(stop))
+    }
+
+    /// The stop divider for a last turn that produced no assistant message
+    /// (a tool-only or failed turn), which therefore has no turn-end
+    /// separator to carry it: an idle thread always says when it stopped.
+    pub(super) fn render_final_stop_divider(
+        &self,
+        entry_ix: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        if matches!(thread.status(), ThreadStatus::Generating) {
+            return None;
+        }
+        let entries = thread.entries();
+        let last_prompt = entries
+            .iter()
+            .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)));
+        let turn_has_reply = entries
+            .iter()
+            .skip(last_prompt.map_or(0, |index| index + 1))
+            .any(|entry| matches!(entry, AgentThreadEntry::AssistantMessage(_)));
+        if turn_has_reply {
+            return None;
+        }
+        let label = self.turn_stop_label(entry_ix, cx)?;
+        Some(render_datetime_divider(label))
+    }
+
+    /// The send time shown above a prompt: a mail's own `sent_at`, else the
+    /// time the thread timeline recorded for it.
+    pub(super) fn render_prompt_datetime_divider(
+        &self,
+        prompt_ix: usize,
+        mail_sections: &[crate::mail_prompt::MailPromptEnvelope],
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let sent_at = mail_sections
+            .first()
+            .and_then(|section| section.sent_at.as_deref())
+            .and_then(crate::thread_timeline::parse_sent_at)
+            .or_else(|| {
+                crate::thread_timeline::timeline(self.thread.read(cx).session_id(), cx)?
+                    .prompt_sent_at(prompt_ix)
+            })?;
+        Some(render_datetime_divider(
+            crate::thread_timeline::format_divider_datetime(sent_at),
+        ))
     }
 
     /// Always-visible strip of navigation buttons shown at the top of the

@@ -4901,6 +4901,11 @@ impl AcpThread {
         self.unprompted_turn.replaying_history = replaying;
     }
 
+    /// Fork: whether a load is replaying this session's history right now.
+    pub fn is_replaying_history(&self) -> bool {
+        self.unprompted_turn.replaying_history
+    }
+
     /// Fork: Claude Code starts turns on its own — a background shell
     /// finishing re-wakes the session — and streams them with no prompt
     /// request open. A completion transport derives Running only from Zed's own

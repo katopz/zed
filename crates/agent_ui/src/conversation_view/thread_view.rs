@@ -1195,6 +1195,9 @@ impl ThreadView {
             && project.upgrade().is_some_and(|p| p.read(cx).is_local())
             && agent_id.as_ref() == "Codex";
 
+        let timeline_session = thread.read(cx).session_id().clone();
+        crate::thread_timeline::ensure_loaded(&timeline_session, cx);
+
         // Subscription usage is only meaningful for the Claude and Codex
         // agents, and observing a store is what starts polling for it.
         match agent_id.as_ref() {
@@ -7425,6 +7428,7 @@ impl ThreadView {
                     .px_2()
                     .gap_1p5()
                     .w_full()
+                    .children(self.render_prompt_datetime_divider(prompt_ix, &mail_sections, cx))
                     .child(
                         div()
                             .relative()
@@ -7848,6 +7852,9 @@ impl ThreadView {
             v_flex()
                 .w_full()
                 .child(primary)
+                .when(!is_assistant, |this| {
+                    this.children(self.render_final_stop_divider(entry_ix, cx))
+                })
                 .when(!is_assistant, |this| {
                     this.child(self.render_thread_controls(
                         &thread,
