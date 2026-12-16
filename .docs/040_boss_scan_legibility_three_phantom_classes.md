@@ -17,6 +17,12 @@ The fleet-cache ("Unclaimed actionable issues" in every worker's context) drove 
 - The zed workspace `target/release/agent-mail` is NOT refreshed by `cargo run` — install is `cargo build --release -p agent_mail` (isolated `CARGO_TARGET_DIR`) + explicit `cp` to `~/.cargo/bin/agent-mail` AND `target/release/agent-mail`.
 - A full-fleet `rig status` (no rig name) is the only call that writes `fleet-cache.json`; `rig status <name>` skips the write. The launchd watch tick is `--once` per 60 s.
 
+## Rig refresh ledger
+
+- **amo** 2026-12-15: first deploy (the filing lane), fleet total 176 -> 154.
+- **m3** 2026-12-16 17:55 local: refreshed from `e8c248d892` (i135 + i137 + i141 in one binary; isolated `CARGO_TARGET_DIR=/tmp/i137-m3-refresh`, both install paths). First tick measured: boss open items **230 -> 136**, repo coverage 15 -> 8 - the dark-4090 hard-wait phantoms (84 riir-train files) no longer counted; live-leased files no longer re-offered.
+- bmo + 4090: pending their next binary refresh.
+
 ## Fleet effect
 
 Combined with the status-line-truthing batches in the affected repos (riir-train `c246d0ecc`+`85d68a4bc`, katgpt-rs `bceaf79a7`, riir-infer `c75fe364`+`4ac31a45` — each edit citing the file's own prose), the boss-facing count went **236 → 152** while never hiding a genuinely-open lead: every skip class is anchored to a status line the repo itself wrote. The sprint!509 sync half (`3712b31ee7`) landed in the same pass and is live-verified under amo's sheriff exclusive.
