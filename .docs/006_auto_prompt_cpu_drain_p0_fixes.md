@@ -344,3 +344,31 @@ The orchestrator-call failure budget (`max_llm_retries`) had the same defect
 orchestrator could retry without bound) and moved into `chain.rs` too
 (`increment_llm_failure_count` / `reset_llm_failure_count` now take the
 session id).
+
+
+## 2026-12-16 follow-up — the amo start-path burn + the relaunch decision (verdict AGREE round 3)
+
+The burn this doc's P0 fixes target kept poisoning amo's exclusive cells: Zed Dev
+editor-hot poisoned bench 277-r3 (poison x3, seal-sprints bench 005) and its
+ssh-piped verify child hung 11h02m at a full core (seal-sprints plan 095 WAKE r17).
+After a start-path burn reproduction, Zed Dev on amo was taken down (11 agent
+threads dark) pending this decision.
+
+Verdict session `6a16de97-57c2-4b41-bd2c-e1b1ecb95a92` (3 rounds; m3 lane
+zed-26632ae6@m3): **rebuild from `743e7adca1c` and relaunch under the standing
+poison law.** The pin carries i141 `ed72589b43`, i135 `d89adfd498`, i137
+`60b1cac1bc`, and this doc's P0 family (`66976d6531`, `68f623a217`,
+`93cf3e0b14`, `87f48d95c4`, `cfb60f7b21`) - all verified ancestors. Shape:
+shared bundle job (est 1h) staging the dmg to `~/zed-relaunch/`, then ONE
+exclusive burn-verify job (est 1h30m timeout 2h) that launches via
+`open -a "Zed Dev"` (launchd owns the process; job teardown cannot kill it),
+holds 15 min of zero-active-threads idle, restores threads <=3 per group
+(wakes re-armed from each thread's own live inbox), and runs a 60 s `ps`
+collector + one `sample` at peak tracking Zed BY PID. PASS bars (pre-registered):
+30-min window, Zed CPU < 1 core average AND never > 85% of one core for more
+than 5 min AND no stray ssh/python children AND no poison mail on the next
+exclusive. FAIL = immediate takedown + `sample` evidence into zed `.issues/`.
+Zed stays up after the job under the poison law + executor watchdog. Full
+record + the owner-paste upstream report draft: seal-sprints `sprint!532`
+(`3450fe86`). The relaunch script lives at `script/relaunch_burn_verify.sh`
+(this commit).
