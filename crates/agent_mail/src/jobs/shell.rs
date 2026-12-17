@@ -416,7 +416,11 @@ pub(super) fn shell_probe(line: &str) -> Command {
 /// detached grandchild — the double-run class (01a215d5-d2d6). No-op off
 /// Windows.
 pub(super) fn end_windows_task(id: &str) {
+    // agent-mail is std-only by contract; the smol-preferring lint targets
+    // async gpui code (the execute_job posture). This Windows-only body
+    // carries the same marker so the crate clippy-clears on the 4090.
     #[cfg(windows)]
+    #[allow(clippy::disallowed_methods)]
     crate::command("schtasks")
         .args(["/End", "/TN", &format!("agent-mail-{id}")])
         .stdout(Stdio::null())
