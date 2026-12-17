@@ -693,11 +693,14 @@ pub(crate) fn dispatch_action_with_attempts(
         .unwrap_or(action.approximate_token_count);
     let exceeds_same_thread = effective_tokens > same_thread_threshold;
 
-    // Claude Code compacts on its own, but past the overflow gate its turns
-    // stall near the model ceiling — fork like the native agent does. Other
-    // ACP agents keep relying on same-thread history.
-    let use_new_thread =
-        action.force_new_thread || ((is_native_agent || is_claude_agent) && exceeds_same_thread);
+    // Isolation flip for dispatch (owner decree 2026-12-17, issue 142 follow-up):
+    // every agent forks past the gate. The gate itself is per-thread
+    // (native_overflow_gate / the Claude gate) — half any reported window —
+    // so a Codex thread at 80% of OpenAI's 258k window forks at 129k like
+    // the native agent does at its own gate. The old rule forked only
+    // native+Claude and kept third-party ACP agents same-thread forever,
+    // which is exactly the 258k-window stall the gate exists to prevent.
+    let use_new_thread = action.force_new_thread || exceeds_same_thread;
 
     log::info!(
         "[auto_prompt] dispatch_action: is_native_agent={}, is_claude_agent={is_claude_agent}, actual={:?}, approx={}, effective={effective_tokens}, threshold={same_thread_threshold}, use_new_thread={use_new_thread}, force_new_thread={}",
