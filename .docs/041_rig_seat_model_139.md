@@ -40,6 +40,20 @@ default flipped — **utilization is the default, isolation is the opt-out**.
   sweep flagged: calibration-gate + optimize-game skills (katgpt-rs) book
   `--exclusive` timing cells → update to `--isolated`; leftover-sweep
   sweeps are utilization-tolerant → default lending fine.
+- **Incident, first 16 s of the flip (zed-7f6ce1b5@amo, 04:08Z):** the
+  i1327 bmo seat `2a8b256a` started post-swap through the execute_job
+  stamp → LENDING, and an unmanaged bytepatch-train+cargo storm (the r17
+  poison class, riir-ai i1329) struck ×3 **16 s after seat start** —
+  before the owner's reclass could land (their fallback assumed a pre-swap
+  start = grandfathered quiet; a post-swap start is stamped lending).
+  Owner cancelled at 04:08:53Z and rebooked ISO (`01a28231-635c`).
+  Lessons, both recorded in the end-mail marker design: (1) bench-class
+  seats must be ISO FROM BOOKING — a queued timing cell left as None is a
+  live trap until its owner reclasses/rebooks, and the swap-landing mail
+  to each lane is the forcing function; (2) lending seats disclose, not
+  shield — foreign poison still flags (managed co-tenants never do), and
+  the LENT line plus `co_tenants_peak` tell the adjudicator the numbers
+  are not timing-grade.
 - Deploy: bin-only atomic swap, amo first (running cells grandfathered —
   swap timing no longer matters), then bmo; 4090/m3 at next sync (old
   binary rewrites of a record DROP the unknown field → an isolated job
