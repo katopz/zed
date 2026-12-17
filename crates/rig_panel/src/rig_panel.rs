@@ -24,8 +24,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui::{
-    ActiveTheme, Color, CommonAnimationExt, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    Tooltip, prelude::*,
+    ActiveTheme, Color, Icon, IconButton, IconName, IconSize, Label, LabelSize, Tooltip, prelude::*,
 };
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 use workspace::{StatusItemView, Workspace};
@@ -272,7 +271,9 @@ impl RigPanel {
         let room = self.mailroom.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
-                .background_spawn(async move { room.job_on_rig(&rig_name, &id, JobAction::Cancel) })
+                .background_spawn(async move {
+                    room.job_on_rig(&rig_name, &id, JobAction::Cancel { as_name: None })
+                })
                 .await;
             this.update(cx, |panel, cx| {
                 panel.log = Some(match outcome {
