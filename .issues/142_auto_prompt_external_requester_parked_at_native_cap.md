@@ -1,6 +1,23 @@
 # 142 — Native continuation cap parks Codex before auto_prompt can decide
-**Status:** IN PROGRESS · 2026-12-17 · Zed agent UI · follows 124, 127 and 138
+**Status:** FIX PUSHED · UI CHECKS QUEUED · 2026-12-17 · Zed agent UI · follows 124, 127 and 138
 **Claimed:** codex-142, 1797481144, expires 2026-12-19T04:19:04Z
+
+## Verification at `92abd3f853`
+
+The census and both admissions use the same applicant classification. A delayed
+fork with a missing or mismatched source defaults to priced. Recovery checks
+each blocked successor. The sweep already selects only priced sessions.
+Codex inbox delivery runs separately in `agent_ui/src/codex_mail.rs`. The
+native mail spawn budget and untargeted boss re-fires still reserve capacity
+for native top-level work. Manual requests and stream limits are unchanged.
+
+The 11 census tests passed with defaults off, including admissions below,
+at and above capacity and with no limit. Library Clippy passed with warnings
+denied. The no-default binary test target separately warns at main.rs:303.
+The installed application has not been replaced.
+
+- [ ] Verify the pinned UI Clippy and GPUI run on amo, job `01a2823c-db38-7266-9dbe-019c723e1b0b`. Check the executed test names before closing. Registration reported a delivery-only inbox.
+- [ ] Confirm the rebuilt application records applicant=External and an admitted stop with three active native peers.
 
 ## Observed on m3
 
@@ -42,6 +59,6 @@ count-only predicate. This is a source finding pending runtime reproduction.
 
 - [ ] Record the running build revision. Enable auto-prompt on a Codex ACP thread. Set cap 3 and keep three native top-level threads generating. End the Codex turn normally below the overflow threshold, with open work, no wake and no stop marker.
 - [ ] Assert Codex reaches normal decision handling without END_FLEET_CAP. The decision may still choose to stop. Verify the census excludes Codex and the sweep leaves it enabled.
-- [ ] Use the existing PriceClass policy for applicant eligibility independently of the count of other threads. Exercise external ACP and subagent stops and automatic forks at capacity. Check wake admission and blocked successor recovery for the same distinction.
+- [x] Use the existing PriceClass policy for applicant eligibility independently of the count of other threads. Exercise external ACP and subagent stops and automatic forks at capacity. Check wake admission and blocked successor recovery for the same distinction.
 - [ ] Keep a fourth native automatic continuation blocked at 3/3 and admit it at 2/3. Preserve manual bypass, disabled threads, explicit stops, wake suppression, and independent stream limits.
-- [ ] Log applicant class and gate outcome together so a future incident distinguishes legacy accounting from admission denial.
+- [x] Log applicant class and gate outcome together so a future incident distinguishes legacy accounting from admission denial.
