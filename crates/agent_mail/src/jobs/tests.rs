@@ -683,7 +683,11 @@ fn utilization_lending_exclusives_fill_their_seats() {
         "two more lending seats fill (3 total) and shared fills the rest"
     );
     // At the cap the next lending exclusive waits; shared still flows.
-    let running = [lend_job("x0", 5.0), lend_job("x1", 5.0), lend_job("x2", 5.0)];
+    let running = [
+        lend_job("x0", 5.0),
+        lend_job("x1", 5.0),
+        lend_job("x2", 5.0),
+    ];
     let queue = [ex_job("x3", 5.0), job("a", Lane::Shared, 5.0)];
     assert_eq!(
         admit(

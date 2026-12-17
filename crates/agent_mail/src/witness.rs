@@ -266,7 +266,9 @@ mod tests {
         // and ~2.3% of 8-char hashes are digit-only — re-commit until the
         // head is citable (runs in the same second share the hash, so the
         // flake clustered).
-        let mut head = git(root, &["rev-parse", "--short=8", "HEAD"]).trim().to_string();
+        let mut head = git(root, &["rev-parse", "--short=8", "HEAD"])
+            .trim()
+            .to_string();
         let mut attempt = 0;
         while cited_shas(&head).is_empty() {
             attempt += 1;
@@ -286,7 +288,9 @@ mod tests {
                     &message,
                 ],
             );
-            head = git(root, &["rev-parse", "--short=8", "HEAD"]).trim().to_string();
+            head = git(root, &["rev-parse", "--short=8", "HEAD"])
+                .trim()
+                .to_string();
         }
         let head = head.as_str();
         // A fake remote-tracking ref makes HEAD "pushed".
