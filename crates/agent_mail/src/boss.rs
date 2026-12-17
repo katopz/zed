@@ -925,7 +925,7 @@ pub fn housekeeping_prompt(detail: &str, rig: &str, budget: usize) -> String {
          checklist units, then end the turn with a normal ## Summary (facts only). The summary \
          is the report — never mail a copy to the boss or a sink (`boss@*`, `orchestrator@*`); \
          no reply to this wake is expected. Claim each \
-         item you take with a `**Claimed:** <name>, <unix-ms>, expires <RFC3339 +2h>` line in \
+         item you take with a `**Claimed:** <name>, <unix-seconds>, expires <RFC3339 +48h>` line in \
          the doc you touch, so the fleet sees the lease.\n\
          \n\
          Boss incident(s):\n\

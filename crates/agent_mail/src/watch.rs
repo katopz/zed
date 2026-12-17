@@ -2007,6 +2007,32 @@ pub fn backlog(roots: &[PathBuf], now: chrono::DateTime<chrono::Utc>) -> Vec<Str
         .collect()
 }
 
+/// Renewal labels can contain commas and clock times. Locate the dated
+/// body independently of the label, then order by epoch, never file order.
+fn claim_expiry(line: &str) -> Option<(u64, chrono::DateTime<chrono::FixedOffset>)> {
+    static RENEWAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^Claim renewal\b.*?[^\s,()`*:]+\s*,\s*([0-9]{9,10})\s*,\s*(?i:expires)\s+(\S+)",
+        )
+        .expect("claim renewal regex")
+    });
+    let line = line.trim_start().trim_start_matches('*');
+    let (epoch, token) = if let Some(rest) = line.strip_prefix("Claimed:") {
+        let mut fields = rest.splitn(3, ',');
+        fields.next()?;
+        let epoch = fields.next()?.trim();
+        let expiry = fields.next()?.trim_start().strip_prefix("expires ")?;
+        (epoch, expiry.split_whitespace().next()?)
+    } else if line.starts_with("Claim renewal") {
+        let row = RENEWAL.captures(line)?;
+        (row.get(1)?.as_str(), row.get(2)?.as_str())
+    } else {
+        return None;
+    };
+    let expires = crate::branch_upkeep::parse_expires(token.trim_end_matches([',', '.']))?;
+    Some((epoch.parse().ok()?, expires))
+}
+
 /// The first open task of a plan/issue that is still open and unclaimed.
 pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let status = text
@@ -2076,31 +2102,14 @@ pub fn open_item(text: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Strin
     if tokens.get(1).is_some_and(|token| PARKED.contains(token)) {
         return None;
     }
-    // Issue 137: the live-claim check reads every `**Claimed:**` line — the
-    // one-claim-line law REPLACES the line at renewal while closure rows
-    // accumulate above it, so `"**Lease closed:**" in text` (the old guard)
-    // voided every live claim in a file with history: 6 seal-sprints + 7
-    // riir-train files carried closure rows + a current lease (i720 itself,
-    // plan 383) and counted as claimable while their holders were live. An
-    // expired claim line still counts as claimable-but-stopped via the
-    // expiry check alone; a closure-row-only file has no claim line to read.
-    let live_claim = text.lines().any(|line| {
-        line.trim_start().starts_with("**Claimed:**")
-            && line
-                .split("expires ")
-                .nth(1)
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|at| {
-                    chrono::DateTime::parse_from_rfc3339(at.trim_end_matches([',', '.'])).ok()
-                })
-                // The claim grace (issue 064, verdict-approved): a lease
-                // stays live for 60 min past its expiry — matching the old
-                // occupancy freshness window — so a mid-flight renewal push
-                // or a push-first lost race never reads as
-                // claimed-but-stopped.
-                .is_some_and(|expires| expires > now - chrono::Duration::hours(1))
-    });
-    if live_claim {
+    // Preserve the hour of renewal grace. For a conflicting epoch tie
+    // the later expiry protects both holders until the conflict is resolved.
+    if text
+        .lines()
+        .filter_map(claim_expiry)
+        .max()
+        .is_some_and(|(_, expires)| expires > now - chrono::Duration::hours(1))
+    {
         return None;
     }
     if let Some(task) = text

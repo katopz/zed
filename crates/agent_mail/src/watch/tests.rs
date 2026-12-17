@@ -695,6 +695,35 @@ fn handoff_carries_the_previous_threads_last_paragraph() {
 }
 
 #[test]
+fn backlog_uses_the_newest_lease_even_when_renewals_are_reordered() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T04:30:00Z")
+        .unwrap()
+        .to_utc();
+    let candidate =
+        |claims: &str| open_item(&format!("**Status:** OPEN\n{claims}\n- [ ] work"), now);
+    let base = "**Claimed:** old, 1797200000, expires 2026-12-15T04:30:00Z";
+    let renewal = "**Claim renewal 2 (handoff, 03:30Z):** new, 1797400000, expires 2026-12-18T04:30:00Z — note";
+    let shortened = "**Claim renewal:** new, 1797450000, expires 2026-12-17T03:30Z";
+    assert_eq!(candidate(&format!("{renewal}\n{base}")), None);
+    assert_eq!(candidate(&format!("{base}\n{renewal}")), None);
+    assert_eq!(
+        candidate(&format!("{shortened}\n{renewal}\n{base}")).as_deref(),
+        Some("work"),
+        "the newest epoch wins even if its expiry is earlier, including the grace boundary"
+    );
+    for at in ["2026-12-17T03:31Z", "2026-12-17T05:31+02:00"] {
+        assert_eq!(
+            candidate(&format!("**Claimed:** worker, 1797400000, expires {at}")),
+            None
+        );
+    }
+    assert_eq!(
+        candidate(&format!("Example {renewal}")).as_deref(),
+        Some("work")
+    );
+}
+
+#[test]
 fn backlog_skips_done_and_claimed_items() {
     let now = chrono::Utc::now();
     let future = (now + chrono::Duration::hours(5)).to_rfc3339();

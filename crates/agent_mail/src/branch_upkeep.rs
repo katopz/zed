@@ -56,14 +56,16 @@ fn is_stay_parked(repo: &str, branch: &str) -> bool {
 /// The fleet claim-lease grammar: `**Claimed:** <session>, <epoch>, expires
 /// <ISO-UTC>` on its own line. `2026-12-12T08:52Z` (minutes, no seconds) and
 /// full RFC 3339 both parse.
-fn parse_expires(token: &str) -> Option<i64> {
-    let t = token.trim();
-    let z = t.trim_end_matches('Z');
-    chrono::DateTime::parse_from_rfc3339(&format!("{z}:00Z"))
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(&format!("{z}:00+00:00")))
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(t))
+pub(crate) fn parse_expires(token: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let token = token.trim().trim_matches(['*', '`']);
+    chrono::DateTime::parse_from_rfc3339(token)
+        .or_else(|_| chrono::DateTime::parse_from_str(token, "%Y-%m-%dT%H:%M%#z"))
         .ok()
-        .map(|dt| dt.timestamp())
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(token, "%Y-%m-%dT%H:%M")
+                .ok()
+                .map(|date| date.and_utc().fixed_offset())
+        })
 }
 
 /// Live-lease read of one `**Claimed:**` remainder: unexpired → the
@@ -82,7 +84,7 @@ fn claim_line_live(rest: &str, now: i64) -> Option<String> {
         .next()
         .unwrap_or_default();
     match parse_expires(token) {
-        Some(expires) if expires > now => Some(format!("{session} until {token}")),
+        Some(expires) if expires.timestamp() > now => Some(format!("{session} until {token}")),
         Some(_) => None,
         None => Some(format!(
             "{session} — unparsable expiry '{token}'; treated live (fail-closed)"
