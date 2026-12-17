@@ -4348,13 +4348,28 @@ fn overflow_gate_fits_openai_and_reported_windows() {
         OPENAI_CONTEXT_OVERFLOW_TOKENS
     );
     assert_eq!(overflow_gate_for(200_000, true, None), 200_000);
-    // A reported window caps any agent on this path, with headroom.
-    assert_eq!(overflow_gate_for(320_000, false, Some(258_000)), 256_000);
-    assert_eq!(overflow_gate_for(320_000, true, Some(272_000)), 256_000);
-    // Large windows and missing or bogus sizes leave the configured gate.
+    // A reported window forks at half capacity regardless of the configured
+    // gate (258k window -> 129k), so small-window models never stall near
+    // the ceiling; the OpenAI 256k cap still applies above that.
+    assert_eq!(overflow_gate_for(320_000, false, Some(258_000)), 129_000);
+    assert_eq!(overflow_gate_for(320_000, true, Some(272_000)), 136_000);
+    assert_eq!(overflow_gate_for(200_000, true, Some(258_000)), 129_000);
+    // Large windows leave the configured gate (1M window -> 500k > 320k).
     assert_eq!(overflow_gate_for(320_000, false, Some(1_000_000)), 320_000);
+    // Missing or bogus sizes leave the configured gate.
     assert_eq!(overflow_gate_for(320_000, false, None), 320_000);
     assert_eq!(overflow_gate_for(320_000, false, Some(0)), 320_000);
+}
+
+#[test]
+fn proportional_overflow_gate_forks_at_half_the_window() {
+    // The 50%-of-capacity rule: half the reported window, floored at the
+    // caller's gate for large windows, unchanged for bogus windows.
+    assert_eq!(proportional_overflow_gate(320_000, 258_000), 129_000);
+    assert_eq!(proportional_overflow_gate(200_000, 400_000), 200_000);
+    assert_eq!(proportional_overflow_gate(200_000, 1_000_000), 200_000);
+    assert_eq!(proportional_overflow_gate(320_000, 0), 320_000);
+    assert_eq!(proportional_overflow_gate(320_000, 1_000), 320_000);
 }
 
 #[test]

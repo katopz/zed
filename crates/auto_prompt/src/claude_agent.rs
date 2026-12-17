@@ -513,6 +513,14 @@ fn claude_context_overflow_decision(
     let effective_tokens = thread_ref
         .token_usage()
         .map(acp_thread::TokenUsage::context_tokens);
+    // Same half-window rule as the native path (`overflow_gate_for`): a
+    // reported window forks at 50% capacity regardless of the configured
+    // gate, so small-window models never stall near the ceiling.
+    let threshold = thread_ref
+        .token_usage()
+        .map(|usage| usage.max_tokens as usize)
+        .map(|window| crate::proportional_overflow_gate(threshold, window))
+        .unwrap_or(threshold);
     if !claude_tokens_exceed_overflow(effective_tokens, threshold) {
         return None;
     }

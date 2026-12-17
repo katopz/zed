@@ -1488,7 +1488,8 @@ pub fn wake_parks_turn(last_assistant_message: Option<&str>) -> bool {
 /// its current turn carries no voluntary Summary (i118). Such a stop owes the
 /// overflow Phase 1 summary request: it must never park on a wake or halt the
 /// chain silently, or the thread sits idle over the gate until a human types.
-/// OpenAI models (Codex) stop at a 258k-token window; fork before it.
+/// OpenAI models (Codex) stop at a 258k-token window; the gate also forks at
+/// half any reported window (`proportional_overflow_gate`).
 pub const OPENAI_CONTEXT_OVERFLOW_TOKENS: usize = 256_000;
 
 /// Tokens kept free under a model's reported context window so the Phase 1
@@ -1513,9 +1514,10 @@ fn bound_by_summary_contract(thread: &acp_thread::AcpThread) -> bool {
 
 /// The overflow gate for a thread on the native decide path (native agent and
 /// non-Claude ACP agents such as Codex): the configured gate, lowered to fit
-/// the window the agent reports and, for Codex, OpenAI's window. A configured
-/// 320k gate on a 258k model would otherwise never fork. Claude threads keep
-/// their own gate (`effective_claude_context_overflow_tokens`).
+/// the window the agent reports (never above half the window), and, for
+/// Codex, OpenAI's window. A configured 320k gate on a 258k model would
+/// otherwise never fork. Claude threads keep their own gate
+/// (`effective_claude_context_overflow_tokens`).
 pub fn native_overflow_gate(thread: &acp_thread::AcpThread, configured: usize) -> usize {
     let is_codex = thread.connection().agent_id().as_ref() == CODEX_AGENT_ID;
     let window = thread.token_usage().map(|usage| usage.max_tokens as usize);
@@ -1527,10 +1529,24 @@ fn overflow_gate_for(configured: usize, is_codex: bool, window: Option<usize>) -
     if is_codex {
         gate = gate.min(OPENAI_CONTEXT_OVERFLOW_TOKENS);
     }
-    if let Some(window) = window.filter(|window| *window > 2 * CONTEXT_WINDOW_HEADROOM_TOKENS) {
-        gate = gate.min(window - CONTEXT_WINDOW_HEADROOM_TOKENS);
+    if let Some(window) = window {
+        gate = gate.min(proportional_overflow_gate(gate, window));
     }
     gate
+}
+
+/// Half of a reported context window, when one is known: a full-window gate
+/// (the old `window - headroom` clamp) lets small-window models (OpenAI 258k)
+/// balloon before the fork fires, and turns stall near the ceiling. Forking
+/// at half the window keeps the Phase 1 summary request comfortably inside
+/// the window for every agent that reports usage. Zero or tiny windows fall
+/// back to the caller's gate.
+pub fn proportional_overflow_gate(gate: usize, window: usize) -> usize {
+    if window >= 2 * CONTEXT_WINDOW_HEADROOM_TOKENS {
+        gate.min(window / 2)
+    } else {
+        gate
+    }
 }
 
 pub fn overflow_owes_summary(

@@ -647,8 +647,23 @@ pub(crate) fn dispatch_action_with_attempts(
     let same_thread_threshold = match config.same_thread_token_threshold {
         // Claude follows its own overflow gate (`claude_context_overflow_tokens`,
         // defaulting to `max_context_tokens`) so a manual click forks at the
-        // same point the automatic chain does.
-        _ if is_claude_agent => config.effective_claude_context_overflow_tokens(),
+        // same point the automatic chain does — including the half-window rule.
+        _ if is_claude_agent => conversation_view
+            .active_thread()
+            .map(|thread_view| {
+                let thread = thread_view.read(cx).thread.read(cx);
+                thread
+                    .token_usage()
+                    .map(|usage| usage.max_tokens as usize)
+                    .map(|window| {
+                        auto_prompt::proportional_overflow_gate(
+                            config.effective_claude_context_overflow_tokens(),
+                            window,
+                        )
+                    })
+                    .unwrap_or_else(|| config.effective_claude_context_overflow_tokens())
+            })
+            .unwrap_or_else(|| config.effective_claude_context_overflow_tokens()),
         // Explicit positive override from config/env.
         threshold if threshold > 0 => threshold,
         // Plan 023 C1: auto mode resolves to the overflow gate
@@ -1733,7 +1748,13 @@ fn run_auto_prompt(
     if !is_manual {
         let config = auto_prompt::load_config_cached().unwrap_or_default();
         let overflow_gate_tokens = if is_claude_agent_thread(thread.read(cx)) {
-            config.effective_claude_context_overflow_tokens()
+            let configured = config.effective_claude_context_overflow_tokens();
+            thread
+                .read(cx)
+                .token_usage()
+                .map(|usage| usage.max_tokens as usize)
+                .map(|window| auto_prompt::proportional_overflow_gate(configured, window))
+                .unwrap_or(configured)
         } else {
             auto_prompt::native_overflow_gate(thread.read(cx), config.max_context_tokens)
         };

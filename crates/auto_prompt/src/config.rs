@@ -25,9 +25,9 @@ pub struct AutoPromptConfig {
     /// flow takes over (plan 023). Below it the chain always answers in the
     /// same thread (req 4); above it Phase 1 asks for a summary on the same
     /// thread and Phase 2 forks a continuation thread. On the native decide
-    /// path (native agent, Codex) the gate is lowered per thread to fit the
-    /// model's reported window, and to 256k for Codex (OpenAI's 258k window):
-    /// see `native_overflow_gate`.
+    /// path (native agent, Codex) the gate is lowered per thread to half the
+    /// model's reported window (all agents fork at 50% capacity), and to 256k
+    /// for Codex (OpenAI's 258k window): see `native_overflow_gate`.
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
 
