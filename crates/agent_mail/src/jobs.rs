@@ -1451,6 +1451,20 @@ pub struct AdmitPolicy {
     /// pool at 25 cores on bmo — the Shared-only reserve's complement).
     /// Set from the rig's `max_shared_seats` (absent rigs.json key = 5).
     pub max_shared_seats: usize,
+    /// The per-rig cap on concurrently-running LENDING exclusives (owner
+    /// 2026-12-17: 5+5+5 cores for exclusives beside 5+5+5 for shared).
+    /// Lending seats are co-tenant-tolerant by contract, so they lend to
+    /// each other exactly as they lend to Shared. An ISOLATED exclusive
+    /// still needs the empty box. Set from the rig's `max_exclusive_seats`.
+    pub max_exclusive_seats: usize,
+    /// The drain horizon: seconds until the LAST running job is expected to
+    /// end (the largest of `est - elapsed`, placeholder when un-estimated,
+    /// saturating at 0). While an isolated exclusive waits for the box to
+    /// empty, a job behind it with a DECLARED estimate within the horizon
+    /// backfills: it finishes before the drain does, so it never delays the
+    /// isolated start (EASY backfill). `None` = unknown → no horizon
+    /// backfill (the pre-horizon behavior).
+    pub drain_horizon_secs: Option<u64>,
 }
 
 impl Default for AdmitPolicy {
@@ -1459,7 +1473,33 @@ impl Default for AdmitPolicy {
             contention_blocked: false,
             now: None,
             max_shared_seats: DEFAULT_MAX_SHARED_SEATS,
+            max_exclusive_seats: DEFAULT_MAX_EXCLUSIVE_SEATS,
+            drain_horizon_secs: None,
         }
+    }
+}
+
+/// The default per-rig lending-exclusive cap when `rigs.json` names none:
+/// three 5-core seats, the exclusive half of a 30-core box.
+pub const DEFAULT_MAX_EXCLUSIVE_SEATS: usize = 3;
+
+/// The drain horizon over running jobs as `(est_secs, elapsed_secs)` —
+/// see [`AdmitPolicy::drain_horizon_secs`]. Pure. An empty running set has
+/// no horizon (nothing to drain).
+pub fn drain_horizon(running: impl IntoIterator<Item = (Option<u64>, u64)>) -> Option<u64> {
+    running
+        .into_iter()
+        .map(|(est, elapsed)| est.unwrap_or(EST_PLACEHOLDER_SECS).saturating_sub(elapsed))
+        .max()
+}
+
+/// Whether a job behind a waiting isolated exclusive finishes inside the
+/// drain horizon — the EASY-backfill predicate. Un-estimated jobs never
+/// qualify (their placeholder is a guess, not a bound).
+fn within_horizon(job: &JobSpec, horizon: Option<u64>) -> bool {
+    match (job.est_secs, horizon) {
+        (Some(est), Some(horizon)) => est <= horizon,
+        _ => false,
     }
 }
 
@@ -1504,6 +1544,15 @@ pub fn admit_with(
         return start;
     }
     let mut lane_held = running.iter().any(|job| job.lane == Lane::Exclusive);
+    let mut exclusive_seats = running
+        .iter()
+        .filter(|job| job.lane == Lane::Exclusive)
+        .count();
+    // Set when the walk passed an isolated exclusive waiting for the box to
+    // empty with the lane FREE: from then on only jobs that finish inside
+    // the drain horizon start (EASY backfill), so the isolated start is
+    // never pushed back. Without a horizon this is the old `break`.
+    let mut horizon_only = false;
     // The drain rule (issue 139 T5, narrowed by the isolation flip): only a
     // queued ISOLATED exclusive arms it. Once the walk passes one that could
     // not start, long Shared jobs queued BEHIND it stop starting — running
@@ -1557,7 +1606,8 @@ pub fn admit_with(
                     // must fit what the shared pool left (the reserve is its
                     // to consume).
                     if !held
-                        && !lane_held
+                        && exclusive_seats < policy.max_exclusive_seats
+                        && (!horizon_only || within_horizon(job, policy.drain_horizon_secs))
                         && quiet
                         && cooled
                         && job.needs.cores
@@ -1568,11 +1618,11 @@ pub fn admit_with(
                         reserved.cores += job.needs.cores;
                         reserved.mem_gb += job.needs.mem_gb;
                         reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
-                        // The lane is concurrency-1 for ANY exclusive kind:
-                        // a second lending exclusive queued behind this one
-                        // must not co-start in the same walk (the pre-walk
-                        // lane_held is stale the moment this seat admits).
+                        // The seat count includes this walk's admissions:
+                        // the pre-walk count is stale the moment a seat
+                        // admits, and the reserve releases to Shared.
                         lane_held = true;
+                        exclusive_seats += 1;
                     }
                     // Continue the walk either way: Shared queued behind a
                     // lending exclusive keep flowing (the old `break` stalled
@@ -1604,7 +1654,17 @@ pub fn admit_with(
                 if lane_held {
                     continue;
                 }
+                // Lane free, box not empty: the drain. Jobs that finish
+                // before the running set does still start (EASY backfill);
+                // with no horizon the head blocks the line, as before.
+                if policy.drain_horizon_secs.is_some() {
+                    horizon_only = true;
+                    continue;
+                }
                 break;
+            }
+            Lane::Shared if horizon_only && !within_horizon(job, policy.drain_horizon_secs) => {
+                continue;
             }
             Lane::Shared
                 if backfilling
@@ -1621,7 +1681,8 @@ pub fn admit_with(
                 if draining
                     && !job
                         .est_secs
-                        .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS) =>
+                        .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS)
+                    && !within_horizon(job, policy.drain_horizon_secs) =>
             {
                 continue;
             }
@@ -1737,9 +1798,8 @@ pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
         })
         .count();
     Some(format!(
-        "drain: isolated exclusive {} waits for {running_jobs} running job(s) to finish; {held} long Shared job(s) behind it hold (≤{}m estimates still backfill)",
+        "drain: isolated exclusive {} waits for {running_jobs} running job(s) to finish; {held} long Shared job(s) behind it hold (estimates ending before the running set still backfill)",
         short(&exclusive.id),
-        BACKFILL_MAX_EST_SECS / 60,
     ))
 }
 
@@ -2074,6 +2134,8 @@ impl Mailroom {
             contention_blocked,
             now: Some(chrono::Utc::now()),
             max_shared_seats: self.max_shared_seats(),
+            max_exclusive_seats: self.max_exclusive_seats(),
+            drain_horizon_secs: self.drain_horizon_secs(&running),
         };
         let start = admit_with(&queue, &running, &capacity, quiet, cooled, &quotas, &policy);
         for id in &start {
@@ -2140,6 +2202,41 @@ impl Mailroom {
             .and_then(|rigs| rigs.rigs.get(&rigs.self_rig).cloned())
             .and_then(|rig| rig.max_shared_seats)
             .unwrap_or(DEFAULT_MAX_SHARED_SEATS)
+    }
+
+    /// This rig's lending-exclusive cap: its `rigs.json` row, or
+    /// [`DEFAULT_MAX_EXCLUSIVE_SEATS`] when unset.
+    fn max_exclusive_seats(&self) -> usize {
+        self.rigs()
+            .ok()
+            .and_then(|rigs| rigs.rigs.get(&rigs.self_rig).cloned())
+            .and_then(|rig| rig.max_exclusive_seats)
+            .unwrap_or(DEFAULT_MAX_EXCLUSIVE_SEATS)
+    }
+
+    /// The live [`drain_horizon`]: each running record's estimate against
+    /// its `started_at`; a claim with no record yet (`.starting`) counts
+    /// its full estimate.
+    fn drain_horizon_secs(&self, running: &[JobSpec]) -> Option<u64> {
+        let now = chrono::Utc::now();
+        let mut elapsed_by_id: BTreeMap<String, u64> = BTreeMap::new();
+        for path in json_files(&self.jobs_dir("running")) {
+            let Some(record) = read_json::<JobRecord>(&path) else {
+                continue;
+            };
+            let elapsed = chrono::DateTime::parse_from_rfc3339(&record.started_at)
+                .ok()
+                .map(|started| now.signed_duration_since(started.with_timezone(&chrono::Utc)))
+                .and_then(|elapsed| u64::try_from(elapsed.num_seconds()).ok())
+                .unwrap_or(0);
+            elapsed_by_id.insert(record.spec.id, elapsed);
+        }
+        drain_horizon(running.iter().map(|job| {
+            (
+                job.est_secs,
+                elapsed_by_id.get(&job.id).copied().unwrap_or(0),
+            )
+        }))
     }
 
     pub fn kick_until_drained(&self) -> Result<()> {

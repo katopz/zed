@@ -60,6 +60,31 @@ default flipped — **utilization is the default, isolation is the opt-out**.
   reclassed cross-rig against an old binary silently downgrades to
   lending: keep the window short). Verdict session b18b314f.
 
+## Addendum — exclusive seats + drain-horizon backfill (owner, 2026-12-17 evening)
+
+Live amo panel: one urgent 1h Shared job running, an isolated 8m exclusive
+at the head, a 15m Shared job queued behind it — 25 cores idle. Two defects:
+
+- **Isolated head `break`** — with the lane free, an isolated exclusive that
+  could not start (box not empty) `break`-ed the walk, so even short Shared
+  jobs never backfilled, while `drain_reason` claimed "≤30m still backfill".
+  Fix = EASY backfill: `AdmitPolicy.drain_horizon_secs` = max over running
+  jobs of `est − elapsed` (placeholder when un-estimated, saturating 0).
+  Behind a waiting isolated exclusive, a job with a DECLARED estimate ≤ the
+  horizon starts (it ends before the drain does, so the isolated start is
+  never delayed); long/un-estimated jobs hold. No horizon → old `break`.
+- **Lending lane concurrency-1** — the owner wants 5+5+5 cores of
+  exclusives beside 5+5+5 of shared. Lending exclusives are co-tenant
+  tolerant by contract, so they now lend to each other: `max_exclusive_seats`
+  (rigs.json, default `DEFAULT_MAX_EXCLUSIVE_SEATS = 3`) replaces the
+  `!lane_held` gate. Isolated seats keep the empty-box start; a running
+  isolated seat still freezes the box. `max_exclusive_seats: 1` restores the
+  old lane.
+
+Tests: `utilization_lending_exclusives_fill_their_seats`,
+`drain_horizon_backfills_jobs_that_finish_before_the_running_set` (+3
+re-pinned lane-serialization asserts). 356/356 lib.
+
 ## What shipped
 
 `crates/agent_mail` admission + spawn + CLI (commits `c4d2d44a31` impl, `4bcc98988f`/`74e13ecc8d`/`a338b4965c` records; binaries swapped bin-only atomic-rename on amo + bmo, 2026-12-15):

@@ -339,6 +339,11 @@ pub struct Rig {
     /// [`crate::jobs::DEFAULT_MAX_SHARED_SEATS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shared_seats: Option<usize>,
+    /// The cap on concurrently-running LENDING exclusives (isolated seats
+    /// stay concurrency-1 by contract). Absent decodes `None` and reads as
+    /// [`crate::jobs::DEFAULT_MAX_EXCLUSIVE_SEATS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_exclusive_seats: Option<usize>,
 }
 
 impl Default for Rig {
@@ -351,6 +356,7 @@ impl Default for Rig {
             caps: Vec::new(),
             tenant_quotas: BTreeMap::new(),
             max_shared_seats: None,
+            max_exclusive_seats: None,
         }
     }
 }

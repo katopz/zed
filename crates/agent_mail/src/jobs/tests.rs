@@ -577,17 +577,19 @@ fn utilization_a_queued_pre_flip_exclusive_arms_no_drain() {
         vec!["x1", "long", "short"],
         "a queued pre-flip exclusive arms no drain: the box fills beside it"
     );
-    // Lane serialization: the NEXT exclusive waits for the lane even though
-    // nothing was running when the walk began.
+    // Exclusive seats (owner 2026-12-17): lending exclusives co-start up to
+    // the seat cap in one walk; the seat count includes this walk's starts.
     let queue = [
         ex_job("x1", 5.0),
         ex_job("x2", 5.0),
+        ex_job("x3", 5.0),
+        ex_job("x4", 5.0),
         est(job("long", Lane::Shared, 5.0), 7200),
     ];
     assert_eq!(
         admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
-        vec!["x1", "long"],
-        "only one exclusive admits per walk; shared keeps flowing"
+        vec!["x1", "x2", "x3", "long"],
+        "three lending exclusives admit per walk; the fourth waits; shared keeps flowing"
     );
 }
 
@@ -657,11 +659,32 @@ fn utilization_load_invariant_remains_a_lending_alias() {
 }
 
 #[test]
-fn utilization_lane_serialization_survives_the_flip() {
-    // Lending exclusives still serialize with each other: the lane is
-    // concurrency-1 even when nothing is isolated.
+fn utilization_lending_exclusives_fill_their_seats() {
+    // The amo panel shape (owner 2026-12-17): one lending exclusive running
+    // must not hold the next — lending seats lend to each other — up to the
+    // per-rig exclusive seat cap, while shared fills beside them.
     let running = [lend_job("x0", 5.0)];
-    let queue = [ex_job("x1", 5.0), job("a", Lane::Shared, 5.0)];
+    let queue = [
+        ex_job("x1", 5.0),
+        ex_job("x2", 5.0),
+        job("a", Lane::Shared, 5.0),
+        job("b", Lane::Shared, 5.0),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["x1", "x2", "a", "b"],
+        "two more lending seats fill (3 total) and shared fills the rest"
+    );
+    // At the cap the next lending exclusive waits; shared still flows.
+    let running = [lend_job("x0", 5.0), lend_job("x1", 5.0), lend_job("x2", 5.0)];
+    let queue = [ex_job("x3", 5.0), job("a", Lane::Shared, 5.0)];
     assert_eq!(
         admit(
             &queue,
@@ -672,8 +695,91 @@ fn utilization_lane_serialization_survives_the_flip() {
             &NO_QUOTAS
         ),
         vec!["a"],
-        "the second exclusive waits for the lane; shared still flows"
+        "the fourth lending exclusive waits for a seat; shared still flows"
     );
+    // A rig configured to one seat keeps the old concurrency-1 lane.
+    let mut policy = AdmitPolicy::default();
+    policy.max_exclusive_seats = 1;
+    let running = [lend_job("x0", 5.0)];
+    let queue = [ex_job("x1", 5.0), job("a", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit_with(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS,
+            &policy,
+        ),
+        vec!["a"],
+    );
+    // An isolated exclusive is never a lending seat: it still needs the
+    // empty box, and while it runs nothing starts.
+    let running = [isolated_job("iso", 5.0)];
+    assert!(
+        admit(
+            &[ex_job("x1", 5.0)],
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn drain_horizon_backfills_jobs_that_finish_before_the_running_set() {
+    // The amo panel 2026-12-17: an urgent 1h shared job just started, an
+    // isolated 8m exclusive heads the queue, a 15m shared job sat queued
+    // behind it with 25 idle cores. The 15m job finishes before the
+    // urgent one does, so it cannot delay the isolated start: it backfills.
+    let running = [est(job("urgent", Lane::Shared, 5.0), 3600)];
+    let queue = [
+        est(isolated_job("iso", 4.0), 480),
+        est(job("short", Lane::Shared, 5.0), 900),
+        est(job("long", Lane::Shared, 5.0), 7200),
+        job("unestimated", Lane::Shared, 5.0),
+        est(ex_job("lend", 5.0), 1800),
+        est(ex_job("lend_long", 5.0), 9000),
+    ];
+    let mut policy = AdmitPolicy::default();
+    policy.drain_horizon_secs = drain_horizon([(Some(3600), 0)]);
+    assert_eq!(policy.drain_horizon_secs, Some(3600));
+    assert_eq!(
+        admit_with(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS,
+            &policy,
+        ),
+        vec!["short", "lend"],
+        "only declared estimates inside the horizon backfill; long and un-estimated hold"
+    );
+    // Late in the running job's life the horizon shrinks: the 15m job no
+    // longer fits inside the remaining 10 minutes.
+    policy.drain_horizon_secs = drain_horizon([(Some(3600), 3000)]);
+    assert!(
+        admit_with(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS,
+            &policy,
+        )
+        .is_empty()
+    );
+    // An over-estimate running job leaves no horizon to backfill into.
+    assert_eq!(drain_horizon([(Some(600), 900)]), Some(0));
+    assert_eq!(drain_horizon([(Some(600), 0), (None, 0)]), Some(3600));
+    assert_eq!(drain_horizon(std::iter::empty()), None);
 }
 
 /// The queued→running transition the round-2 verdict caught: a queued
@@ -813,8 +919,8 @@ fn i139_plain_head_stops_long_shared_and_keeps_short_backfill() {
 
 #[test]
 fn i139_li_queued_keeps_lending_flowing() {
-    // Lane held by an LI exclusive; the queued head is ALSO LI: no drain —
-    // the long shared job behind it still starts (round-3: the old `break`
+    // Lane held by an LI exclusive; the queued head is ALSO LI: it takes a
+    // free exclusive seat, no drain — the long shared job behind it starts (round-3: the old `break`
     // stalled lending behind a waiting seat).
     let running = [li_job("li1", 5.0)];
     let queue = [
@@ -830,8 +936,8 @@ fn i139_li_queued_keeps_lending_flowing() {
             true,
             &NO_QUOTAS
         ),
-        vec!["long"],
-        "an LI queue head does not trigger the drain"
+        vec!["li2", "long"],
+        "an LI queue head takes a free exclusive seat and does not trigger the drain"
     );
 }
 
@@ -887,7 +993,7 @@ fn i139_drain_arms_at_the_next_admissible_plain_exclusive() {
             true,
             &NO_QUOTAS
         ),
-        vec!["long"]
+        vec!["li2", "long"]
     );
 }
 
