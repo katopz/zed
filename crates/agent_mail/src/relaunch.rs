@@ -284,6 +284,7 @@ pub fn relaunch_spec(
     JobSpec {
         id: uuid::Uuid::now_v7().to_string(),
         lane: Lane::Shared,
+        isolated: Some(false),
         title: format!(
             "relaunch {inbox} ({}) for wake {}",
             short(&record.session_id),

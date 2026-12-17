@@ -867,11 +867,20 @@ fn work_set_key(works: &[&OpenWork]) -> String {
 const STARVED_CONTENDERS_SHOWN: usize = 3;
 
 /// The queued jobs a not-quiet, managed-idle rig cannot start (issue 109).
+/// Post-isolation-flip, only an isolated exclusive (or a shared job queued
+/// behind one — the drain) starves; the walk state mirrors
+/// `starvation_reason`.
 pub fn starved_jobs(probe: &RigProbe) -> Vec<&crate::jobs::JobLine> {
+    let mut isolated_ahead = false;
     probe
         .queued
         .iter()
-        .filter(|job| crate::jobs::starves_while_not_quiet(job))
+        .filter(|job| {
+            if job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true) {
+                isolated_ahead = true;
+            }
+            crate::jobs::starves_while_not_quiet(job, isolated_ahead)
+        })
         .collect()
 }
 
@@ -1071,7 +1080,7 @@ mod tests {
                 "starvation":"2 queued job(s) above the 30m backfill cap cannot start",
                 "contenders":[{"pid":7,"name":"snmf_t3","cpu_pct":400.0,"rss_gb":2.0,"arm":"resource","cwd":"/git/riir-ai"}],
                 "queued":[
-                  {"id":"head-x","text":"","lane":"Exclusive","position":1,"notify":"a@amo"},
+                  {"id":"head-x","text":"","lane":"Exclusive","position":1,"notify":"a@amo","isolated":true},
                   {"id":"long-s","text":"","lane":"Shared","position":2,"est_secs":10800,"notify":"b@bmo"},
                   {"id":"short-s","text":"","lane":"Shared","position":3,"est_secs":600}]}"#,
         );

@@ -251,6 +251,7 @@ mod tests {
             payload_declared: Vec::new(),
             cwd: None,
             needs: Default::default(),
+            isolated: None,
             key: None,
             notify: None,
             notify_mode: crate::MailMode::Queued,

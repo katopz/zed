@@ -2,6 +2,50 @@
 
 **Status:** CLOSED 2026-12-15 — implementation + live acceptance + close-out (eb895516fd); issue 139 fixed and its file removed (full record at d259639054: `git show d259639054:.issues/139_rig_seat_model_5core_shared_lending.md`). The archived issue cites the pre-rebase hash b32fef7b43, which is eb895516fd on develop.
 
+## Addendum — the isolation flip (owner decree 2026-12-17)
+
+The live amo panel ran one plain-exclusive bench (5c) on a 30-core box at
+load 5.5/30 for its whole 2h30m cell with 6 jobs queued, and the queued
+plain exclusives behind it would have re-frozen the box one-5-core-job-
+at-a-time for ~8h. Verdict-called (REVISE r1 → revisions applied): the
+default flipped — **utilization is the default, isolation is the opt-out**.
+
+- `JobSpec.isolated: Option<bool>` (+ `--isolated` on `rig run` and the
+  `rig set`/`set-local` reclass): `Some(true)` = the verbatim old plain
+  contract (full-box drain while it runs or waits, empty+quiet start,
+  never thread-capped). `Some(false)` = the lending seat (old LI behavior:
+  lane serialization + foreign-poison defense, shared admits beside it,
+  thread-capped).
+- `None` = pre-flip record, grandfathered BY POSITION: RUNNING `None`
+  decodes isolated (a cell that started under the old contract keeps its
+  silence regardless of swap timing), QUEUED `None` decodes lending (the
+  flip applies to already-queued jobs). New submits always write an
+  explicit value. `--load-invariant` stays parsed as a deprecated alias.
+- Drain/starvation narrow to isolated-only (`drain_reason`,
+  `starves_while_not_quiet(job, isolated_ahead)` — the walk-state param
+  mirrors `admit_with`).
+- Lane serialization stays concurrency-1 for all exclusive kinds, and the
+  admit walk now sets `lane_held` when it admits an exclusive (two queued
+  lending exclusives no longer co-start — a pre-existing staleness bug the
+  flip made common-path; pinned by test).
+- Evidence markers (the verdict's silent-fidelity-loss fix): a lending
+  exclusive samples its managed Shared co-tenants each poison probe into
+  `JobRecord.co_tenants_peak`, and the end mail carries `LENT: lending
+  seat — up to N co-tenant(s) ... timing NOT guaranteed`. The poison probe
+  excludes managed trees by design, so co-tenant contamination is NOT
+  flagged as poison — the marker is the disclosure.
+- Timing cells MUST book `--isolated` going forward. Correctness-class
+  exclusives (destructive/cache-wiping work that needs the box untouched,
+  e.g. `git worktree remove` cleanups) also book `--isolated`. Caller
+  sweep flagged: calibration-gate + optimize-game skills (katgpt-rs) book
+  `--exclusive` timing cells → update to `--isolated`; leftover-sweep
+  sweeps are utilization-tolerant → default lending fine.
+- Deploy: bin-only atomic swap, amo first (running cells grandfathered —
+  swap timing no longer matters), then bmo; 4090/m3 at next sync (old
+  binary rewrites of a record DROP the unknown field → an isolated job
+  reclassed cross-rig against an old binary silently downgrades to
+  lending: keep the window short). Verdict session b18b314f.
+
 ## What shipped
 
 `crates/agent_mail` admission + spawn + CLI (commits `c4d2d44a31` impl, `4bcc98988f`/`74e13ecc8d`/`a338b4965c` records; binaries swapped bin-only atomic-rename on amo + bmo, 2026-12-15):

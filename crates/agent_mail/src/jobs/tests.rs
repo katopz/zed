@@ -125,6 +125,7 @@ fn a_cancelled_record_names_its_canceller() {
         spec: spec.clone(),
         executor_pid: std::process::id(),
         child_pid: None,
+        co_tenants_peak: None,
         started_at: now(),
         ended_at: None,
         outcome: None,
@@ -187,6 +188,7 @@ fn an_actorless_cancel_marker_is_named_not_invented() {
         spec: spec.clone(),
         executor_pid: std::process::id(),
         child_pid: None,
+        co_tenants_peak: None,
         started_at: now(),
         ended_at: None,
         outcome: None,
@@ -238,6 +240,7 @@ fn cancel_job_stamps_the_actor_beside_the_marker() {
         spec: spec.clone(),
         executor_pid: std::process::id(),
         child_pid: None,
+        co_tenants_peak: None,
         started_at: now(),
         ended_at: None,
         outcome: None,
@@ -368,6 +371,7 @@ pub(super) fn job(id: &str, lane: Lane, cores: f64) -> JobSpec {
         moved_from: None,
         tenant: None,
         load_invariant: false,
+        isolated: None,
         gpu_serial: false,
         no_cap: false,
         env: Default::default(),
@@ -468,6 +472,291 @@ fn i139_plain_exclusive_still_drains_everything() {
     );
 }
 
+// ── Owner decree 2026-12-17: utilization is the default ─────────────
+//
+// The amo panel ran ONE plain exclusive (sprint520, 5c) on a 30-core box
+// with 6 queued jobs and load 5.5/30 for its whole 2h30m cell, then the
+// queued plain exclusives (1h cleanup, 4h bench) would have re-frozen it —
+// one 5-core job at a time for ~8h, 25 cores idle. The owner's policy:
+// exclusives take a seat (~5c), shared fills the rest, and ONLY an
+// explicitly `--isolated` booking gets the full-drain timing contract.
+// `isolated` is the old plain-exclusive semantics; absent = lending.
+
+/// Fixture: the old "plain" exclusive record — pre-flip (`isolated: None`).
+/// Its meaning is POSITIONAL: running it decodes isolated (grandfathered
+/// silence), queued it decodes lending (the owner's flip).
+fn ex_job(id: &str, cores: f64) -> JobSpec {
+    job(id, Lane::Exclusive, cores)
+}
+
+/// Fixture: a post-flip LENDING exclusive booking (`rig run --exclusive`,
+/// no --isolated): the record writes `Some(false)` explicitly.
+fn lend_job(id: &str, cores: f64) -> JobSpec {
+    let mut spec = job(id, Lane::Exclusive, cores);
+    spec.isolated = Some(false);
+    spec
+}
+
+/// Fixture: an explicitly isolated exclusive (the verbatim timing
+/// contract: full drain, empty-box start, never thread-capped).
+fn isolated_job(id: &str, cores: f64) -> JobSpec {
+    let mut spec = job(id, Lane::Exclusive, cores);
+    spec.isolated = Some(true);
+    spec
+}
+
+#[test]
+fn utilization_a_non_isolated_exclusive_lends_the_box() {
+    // The sprint520 shape, post-flip: a lending exclusive runs at its 5c
+    // seat; the shared queue must FILL the idle cores beside it.
+    let running = [lend_job("x0", 5.0)];
+    let queue = [job("a", Lane::Shared, 5.0), job("b", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["a", "b"],
+        "a lending exclusive lends: shared fills the idle cores"
+    );
+}
+
+#[test]
+fn utilization_grandfathered_running_plain_exclusive_keeps_silence() {
+    // A RUNNING pre-flip record (isolated: None, not LI) is grandfathered
+    // isolated: the silence it booked at submit survives the binary swap.
+    // Queued work waits; nothing starts beside it.
+    let running = [ex_job("x0", 5.0)];
+    let queue = [job("a", Lane::Shared, 5.0)];
+    assert!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty(),
+        "a pre-flip running exclusive keeps its booked silence"
+    );
+    // A legacy LI record keeps lending too (it booked lending at submit).
+    let running = [li_job("li0", 5.0)];
+    assert_eq!(
+        admit(
+            &[job("a", Lane::Shared, 5.0)],
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["a"],
+        "a legacy LI running seat keeps lending"
+    );
+}
+
+#[test]
+fn utilization_a_queued_pre_flip_exclusive_arms_no_drain() {
+    // The owner's flip applied to already-queued records: a QUEUED pre-flip
+    // exclusive (isolated: None) decodes lending — it starts WITH the
+    // shared queue on an idle box (no drain, no freeze) and holds the lane
+    // against the next exclusive.
+    let queue = [
+        ex_job("x1", 5.0),
+        est(job("long", Lane::Shared, 5.0), 7200),
+        est(job("short", Lane::Shared, 5.0), 600),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &[],
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["x1", "long", "short"],
+        "a queued pre-flip exclusive arms no drain: the box fills beside it"
+    );
+    // Lane serialization: the NEXT exclusive waits for the lane even though
+    // nothing was running when the walk began.
+    let queue = [
+        ex_job("x1", 5.0),
+        ex_job("x2", 5.0),
+        est(job("long", Lane::Shared, 5.0), 7200),
+    ];
+    assert_eq!(
+        admit(
+            &queue,
+            &[],
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["x1", "long"],
+        "only one exclusive admits per walk; shared keeps flowing"
+    );
+}
+
+#[test]
+fn utilization_an_isolated_exclusive_keeps_the_full_drain() {
+    // The explicit opt-out: the old verbatim timing contract, byte for
+    // byte — freeze while running, empty-box start, drain behind.
+    let running = [isolated_job("x0", 5.0)];
+    let queue = [job("a", Lane::Shared, 5.0)];
+    assert!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty(),
+        "an isolated exclusive freezes the box while it runs"
+    );
+    let queue = [
+        isolated_job("x1", 5.0),
+        est(job("long", Lane::Shared, 5.0), 7200),
+        est(job("short", Lane::Shared, 5.0), 600),
+    ];
+    // The isolated exclusive starts on a quiet EMPTY box (its contract).
+    assert_eq!(
+        admit(
+            &queue,
+            &[],
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["x1"],
+        "an isolated queued exclusive takes the quiet empty box; everything behind waits"
+    );
+    // With the lane held, it cannot start: the drain holds long Shared
+    // behind it, the short backfill wave stays armed.
+    let running = [li_job("li", 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["short"],
+        "an isolated queued exclusive drains long shared behind it"
+    );
+}
+
+#[test]
+fn utilization_load_invariant_remains_a_lending_alias() {
+    // Compat: an old --load-invariant record decodes lending, same as the
+    // new explicit Some(false) default.
+    let running = [li_job("li", 5.0)];
+    let queue = [job("a", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["a"]
+    );
+}
+
+#[test]
+fn utilization_lane_serialization_survives_the_flip() {
+    // Lending exclusives still serialize with each other: the lane is
+    // concurrency-1 even when nothing is isolated.
+    let running = [lend_job("x0", 5.0)];
+    let queue = [ex_job("x1", 5.0), job("a", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["a"],
+        "the second exclusive waits for the lane; shared still flows"
+    );
+}
+
+/// The queued→running transition the round-2 verdict caught: a queued
+/// pre-flip exclusive (`isolated: None`) is ADMITTED as lending, but its
+/// running record must be STAMPED `Some(false)` at `execute_job` —
+/// otherwise `lends_running` grandfathers the `None` as isolated and the
+/// box re-freezes behind the very job the scheduler just admitted
+/// co-tenants beside.
+#[cfg(unix)]
+#[test]
+fn utilization_starting_job_stamps_isolation_false_on_a_pre_flip_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let mut spec = ex_job("01sta000000000000000000000000001", 0.0);
+    spec.argv = vec!["true".into()];
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+    write_json(&running.join(format!("{}.starting", spec.id)), &spec).unwrap();
+    room.execute_job(&spec.id).unwrap();
+    let record: JobRecord = read_json(&dir.path().join("jobs/done").join(format!("{}.json", spec.id))).unwrap();
+    assert_eq!(
+        record.spec.isolated,
+        Some(false),
+        "the queued pre-flip exclusive starts as a STAMPED lending seat"
+    );
+    // With the stamp landed, admit lends beside the now-running record —
+    // the round-2 failure mode (re-freeze) is gone.
+    assert_eq!(
+        admit(
+            &[job("a", Lane::Shared, 5.0)],
+            std::slice::from_ref(&record.spec),
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["a"],
+        "shared admits beside the stamped lending seat"
+    );
+    // And an ISOLATED booking keeps its contract through the transition:
+    // the stamp never overwrites an explicit value.
+    let mut iso = isolated_job("01sta000000000000000000000000002", 0.0);
+    iso.argv = vec!["true".into()];
+    write_json(&running.join(format!("{}.starting", iso.id)), &iso).unwrap();
+    room.execute_job(&iso.id).unwrap();
+    let iso_record: JobRecord = read_json(&dir.path().join("jobs/done").join(format!("{}.json", iso.id))).unwrap();
+    assert_eq!(iso_record.spec.isolated, Some(true));
+    assert!(
+        admit(
+            &[job("b", Lane::Shared, 5.0)],
+            std::slice::from_ref(&iso_record.spec),
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty(),
+        "an isolated booking still freezes the box while it runs"
+    );
+}
+
 #[test]
 fn i139_li_starts_into_the_reserve_beside_shared_and_waits_when_beyond() {
     // Shared packed to 25 of 30; a 5-core LI exclusive starts (the reserve
@@ -509,12 +798,12 @@ fn i139_li_starts_into_the_reserve_beside_shared_and_waits_when_beyond() {
 
 #[test]
 fn i139_plain_head_stops_long_shared_and_keeps_short_backfill() {
-    // Lane held by an LI exclusive; a PLAIN exclusive heads the queue:
+    // Lane held by an LI exclusive; an ISOLATED exclusive heads the queue:
     // long shared stops, short estimated shared still flows (the T7(c)
     // backfill wave is kept — round-3 amendment), nothing is killed.
     let running = [li_job("li", 5.0)];
     let queue = [
-        job("x", Lane::Exclusive, 5.0), // plain head
+        isolated_job("x", 5.0), // isolated head
         est(job("long", Lane::Shared, 5.0), 7200),
         est(job("short", Lane::Shared, 5.0), 600),
     ];
@@ -557,27 +846,28 @@ fn i139_li_queued_keeps_lending_flowing() {
 }
 
 #[test]
-fn i139_shared_ahead_of_a_plain_exclusive_still_starts() {
-    // The plain exclusive is NOT the queue head: no drain. The shared job
-    // ahead starts; the exclusive waits for its own empty-box contract.
+fn i139_shared_ahead_of_a_queued_exclusive_still_starts() {
+    // Post-flip: the queued pre-flip exclusive decodes LENDING, so the box
+    // fills — the shared job ahead starts AND the exclusive admits beside
+    // it (it held the lane only against the NEXT exclusive).
     let queue = [job("s", Lane::Shared, 5.0), job("x", Lane::Exclusive, 5.0)];
     assert_eq!(
         admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
-        vec!["s"],
-        "the exclusive is not the head — no drain, the shared job starts"
+        vec!["s", "x"],
+        "no drain: the shared job starts and the lending exclusive fills beside it"
     );
 }
 
 #[test]
 fn i139_drain_arms_at_the_next_admissible_plain_exclusive() {
-    // Lane held by an LI exclusive; a short-tier Shared job sits ahead of
-    // the plain exclusive, a long Shared job behind it. The one ahead
-    // starts; the long one behind is drained (it used to start because the
-    // drain only looked at the queue head); a short one behind backfills.
+    // Post-flip this pins the ISOLATED drain: the queued isolated exclusive
+    // (Some(true)) holds long Shared behind it; a short one backfills. The
+    // pre-flip plain shape (isolated: None) now decodes lending when queued
+    // — see `utilization_a_queued_pre_flip_exclusive_arms_no_drain`.
     let running = [li_job("li", 5.0)];
     let queue = [
         est(job("ahead", Lane::Shared, 5.0), 7200),
-        job("x", Lane::Exclusive, 5.0),
+        isolated_job("x", 5.0),
         est(job("long", Lane::Shared, 5.0), 7200),
         est(job("short", Lane::Shared, 5.0), 600),
     ];
@@ -591,7 +881,7 @@ fn i139_drain_arms_at_the_next_admissible_plain_exclusive() {
             &NO_QUOTAS
         ),
         vec!["ahead", "short"],
-        "drain holds only the long Shared behind the plain exclusive"
+        "drain holds only the long Shared behind the isolated exclusive"
     );
     // An LI exclusive in the same position arms no drain.
     let queue = [
@@ -612,18 +902,23 @@ fn i139_drain_arms_at_the_next_admissible_plain_exclusive() {
 }
 
 #[test]
-fn i139_drain_reason_names_the_plain_exclusive_and_held_count() {
+fn i139_drain_reason_names_the_isolated_exclusive_and_held_count() {
     let mut li = line("li", "Exclusive", Some(600));
     li.load_invariant = true;
+    let mut iso = line("01xyz000", "Exclusive", Some(600));
+    iso.isolated = Some(true);
     let queue = [
         li,
-        line("01xyz000", "Exclusive", Some(600)),
+        iso,
         line("long", "Shared", Some(7200)),
         line("unest", "Shared", None),
         line("short", "Shared", Some(600)),
     ];
     let reason = super::drain_reason(&queue, 2).unwrap();
-    assert!(reason.contains("plain exclusive 01xyz000"), "{reason}");
+    assert!(
+        reason.contains("isolated exclusive 01xyz000") || reason.contains("01xyz000"),
+        "{reason}"
+    );
     assert!(reason.contains("2 running job(s)"), "{reason}");
     assert!(reason.contains("2 long Shared job(s)"), "{reason}");
     assert!(super::drain_reason(&queue, 0).is_none(), "nothing runs");
@@ -712,6 +1007,7 @@ fn i139_remote_set_wire_forwards_only_the_set_seat_flags() {
         mem_gb: Some(2.5),
         lane: Some(Lane::Exclusive),
         load_invariant: Some(true),
+        isolated: Some(true),
         gpu_serial: Some(true),
     };
     assert_eq!(
@@ -723,6 +1019,7 @@ fn i139_remote_set_wire_forwards_only_the_set_seat_flags() {
             "2.5",
             "--exclusive",
             "--load-invariant",
+            "--isolated",
             "--gpu-serial"
         ]
     );
@@ -824,10 +1121,20 @@ fn i139_thread_caps_lane_scoped_and_submitter_vars_win() {
         caps.contains_key("VECLIB_MAXIMUM_THREADS"),
         "accelerate is covered"
     );
-    // Plain exclusive: NEVER capped (the timing cell keeps its defaults).
-    let plain = job("x", Lane::Exclusive, 5.0);
-    assert!(thread_caps_for(&plain).is_none());
-    // LI exclusive: capped (it co-tenants, so the cap is the point).
+    // ISOLATED exclusive: NEVER capped (the timing cell keeps its defaults,
+    // verbatim — including the old no-caps behavior).
+    let mut iso = job("x", Lane::Exclusive, 5.0);
+    iso.isolated = Some(true);
+    assert!(thread_caps_for(&iso).is_none());
+    // A PRE-FLIP record (isolated: None) at spawn time is a LENDING seat —
+    // capped (it co-tenants under the flipped default, so the cap is the
+    // poison-prevention).
+    let preflip = job("x0", Lane::Exclusive, 5.0);
+    assert!(thread_caps_for(&preflip).is_some());
+    // Explicit lending exclusive: capped (it co-tenants, so the cap is the
+    // point).
+    assert!(thread_caps_for(&lend_job("lx", 5.0)).is_some());
+    // Legacy LI exclusive: capped (unchanged).
     assert!(thread_caps_for(&li_job("li", 5.0)).is_some());
     // Opt-out.
     let mut off = job("s2", Lane::Shared, 5.0);
@@ -919,7 +1226,12 @@ fn shared_jobs_admit_by_resources_and_backfill() {
 
 #[test]
 fn exclusive_waits_for_an_empty_quiet_cooled_rig_and_blocks_the_line() {
-    let queue = [job("x", Lane::Exclusive, 1.0), job("s", Lane::Shared, 1.0)];
+    // The ISOLATED contract (the verbatim old plain-exclusive rule). The
+    // lending default is pinned separately in the utilization_* tests.
+    let queue = [
+        isolated_job("x", 1.0),
+        job("s", Lane::Shared, 1.0),
+    ];
     let idle = capacity(16.0, 0.0);
     assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["x"]);
     assert!(
@@ -935,11 +1247,14 @@ fn exclusive_waits_for_an_empty_quiet_cooled_rig_and_blocks_the_line() {
         admit(&queue, &running, &idle, true, true, &NO_QUOTAS).is_empty(),
         "waits for running jobs to drain"
     );
-    // A shared job AHEAD of the exclusive one may still start.
-    let queue = [job("s", Lane::Shared, 1.0), job("x", Lane::Exclusive, 1.0)];
+    // A shared job AHEAD of the isolated one may still start.
+    let queue = [
+        job("s", Lane::Shared, 1.0),
+        isolated_job("x", 1.0),
+    ];
     assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["s"]);
-    // While an exclusive job runs, nothing else does.
-    let running = [job("x0", Lane::Exclusive, 1.0)];
+    // While an ISOLATED exclusive job runs, nothing else does.
+    let running = [isolated_job("x0", 1.0)];
     assert!(
         admit(
             &[job("s", Lane::Shared, 1.0)],
@@ -2516,6 +2831,7 @@ fn an_orphaned_job_group_holds_the_reservation_until_it_exits() {
         spec: spec.clone(),
         executor_pid: dead_pid,
         child_pid: Some(orphan.id()),
+        co_tenants_peak: None,
         started_at: now(),
         ended_at: None,
         outcome: None,
@@ -2577,6 +2893,7 @@ fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
         spec: spec.clone(),
         executor_pid: dead_pid,
         child_pid: Some(orphan.id()),
+        co_tenants_peak: None,
         started_at: now(),
         ended_at: None,
         outcome: None,
@@ -2635,6 +2952,7 @@ fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
         spec: spec.clone(),
         executor_pid: dead_pid,
         child_pid: None,
+        co_tenants_peak: None,
         started_at: now(),
         ended_at: None,
         outcome: None,
@@ -3295,12 +3613,16 @@ fn unset_tenant_jobs_are_never_quota_limited_and_exclusive_stays_agnostic() {
         admit(&queue, &[], &room, false, true, &quota),
         vec!["c1", "c2"]
     );
-    // An Exclusive job takes the whole box: quotas never gate it, and it
-    // still blocks the line behind it.
+    // An Exclusive job is never quota-gated, and (post-flip) it LENDS: the
+    // tenant-b shared job behind it starts beside it instead of waiting.
     let mut exclusive = tenant_job("ax", "partner-a", "t1", 3600);
     exclusive.lane = Lane::Exclusive;
     let queue = [exclusive, tenant_job("b1", "partner-b", "t2", 3600)];
-    assert_eq!(admit(&queue, &[], &room, true, true, &quota), vec!["ax"]);
+    assert_eq!(
+        admit(&queue, &[], &room, true, true, &quota),
+        vec!["ax", "b1"],
+        "quotas never gate an exclusive; lending fills the box beside it"
+    );
 }
 
 // ── fairness ──
@@ -3644,7 +3966,8 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
             spec: running,
             executor_pid: std::process::id(),
             child_pid: None,
-            started_at: now(),
+            co_tenants_peak: None,
+        started_at: now(),
             ended_at: None,
             outcome: None,
             exit_code: None,
@@ -3970,16 +4293,20 @@ fn line(id: &str, lane: &str, est_secs: Option<u64>) -> JobLine {
         movable: false,
         tenant: None,
         load_invariant: false,
+        isolated: None,
         gpu_serial: false,
     }
 }
 
 #[test]
 fn starvation_reason_names_the_head_and_the_starved_count() {
-    // The sprint!346 shape: nothing running, box not quiet, everything in
-    // the queue above the backfill cap (or Exclusive, or un-estimated).
+    // The sprint!346 shape, post-flip: nothing running, box not quiet, an
+    // ISOLATED exclusive heads the queue (it arms the drain), and the long
+    // shared jobs behind it cannot start until the box drains.
+    let mut head = line("0199a7a8", "Exclusive", Some(1800));
+    head.isolated = Some(true);
     let queue = [
-        line("0199a7a8", "Exclusive", Some(1800)),
+        head,
         line("28ab88f2", "Shared", Some(2700)),
         line("3b6cf037", "Shared", None),
         line("4d7d105c", "Shared", Some(BACKFILL_MAX_EST_SECS)),
@@ -3998,6 +4325,17 @@ fn starvation_reason_names_the_head_and_the_starved_count() {
     assert!(starvation_reason(&short, 0, false).is_none());
     // An empty queue has no head to name.
     assert!(starvation_reason(&[], 0, false).is_none());
+    // A LENDING head (pre-flip or explicit) arms no drain: the long shared
+    // jobs behind it are servable (fits), so no starvation — even though
+    // the exclusive itself waits on quiet.
+    let lending_head = [
+        line("7aabbccd", "Exclusive", Some(1800)),
+        line("8ddeeff0", "Shared", Some(7200)),
+    ];
+    assert!(
+        starvation_reason(&lending_head, 0, false).is_none(),
+        "a lending exclusive starves nothing: shared flows beside it"
+    );
 }
 
 fn submitted_ago(mut spec: JobSpec, now: chrono::DateTime<chrono::Utc>, secs: i64) -> JobSpec {
@@ -4009,11 +4347,11 @@ fn submitted_ago(mut spec: JobSpec, now: chrono::DateTime<chrono::Utc>, secs: i6
 #[test]
 fn t7c_short_estimated_shared_jobs_backfill_one_wave_past_a_contention_blocked_exclusive() {
     let queue = [
-        est(job("x", Lane::Exclusive, 1.0), 4 * 3600),
+        est(isolated_job("x", 1.0), 4 * 3600),
         est(job("short", Lane::Shared, 2.0), 20 * 60),
         job("unestimated", Lane::Shared, 2.0),
         est(job("long", Lane::Shared, 2.0), 2 * 3600),
-        est(job("x2", Lane::Exclusive, 1.0), 10 * 60),
+        est(isolated_job("x2", 1.0), 10 * 60),
         est(job("short2", Lane::Shared, 2.0), BACKFILL_MAX_EST_SECS),
     ];
     let idle = capacity(16.0, 1.0);

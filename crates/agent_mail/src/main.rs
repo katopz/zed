@@ -810,6 +810,7 @@ fn parse_set_flags(args: &mut std::vec::IntoIter<String>) -> Result<SetFlags> {
             "--shared" => flags.seats.lane = Some(agent_mail::jobs::Lane::Shared),
             "--exclusive" => flags.seats.lane = Some(agent_mail::jobs::Lane::Exclusive),
             "--load-invariant" => flags.seats.load_invariant = Some(true),
+            "--isolated" => flags.seats.isolated = Some(true),
             "--gpu-serial" => flags.seats.gpu_serial = Some(true),
             other => bail!("unexpected argument {other:?}"),
         }
@@ -966,6 +967,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         ..Needs::default()
     };
     let mut load_invariant = false;
+    let mut isolated = false;
     let mut gpu_serial = false;
     let mut no_cap = false;
     let (mut key, mut title, mut cwd, mut notify, mut timeout, mut worktree) =
@@ -1062,6 +1064,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
                     .context("--cores needs a number")?
             }
             "--load-invariant" => load_invariant = true,
+            "--isolated" => isolated = true,
             "--gpu-serial" => gpu_serial = true,
             "--no-cap" => no_cap = true,
             "--mem" => needs.mem_gb = value("--mem")?.parse().context("--mem needs GB")?,
@@ -1215,7 +1218,9 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             rig_cores,
             needs.cores,
             lane,
-            load_invariant,
+            // Isolated exclusives take the whole box (no seat math); a
+            // lending exclusive packs into the reserve like Shared work.
+            !isolated,
         )
     {
         bail!("refusing to queue: {refusal}");
@@ -1238,6 +1243,21 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             lane == Lane::Exclusive,
             "--load-invariant is an Exclusive-lane declaration (issue 139); a Shared job is \
              co-tenant by construction"
+        );
+    }
+    // Isolation flip (owner decree 2026-12-17): --isolated books the verbatim
+    // timing contract (full-box drain, no thread caps). --load-invariant is
+    // now a deprecated alias for the default lending seat — accepted, no
+    // longer meaning-bearing, but still Exclusive-lane-scoped.
+    if isolated {
+        anyhow::ensure!(
+            lane == Lane::Exclusive,
+            "--isolated is an Exclusive-lane declaration; a Shared job is co-tenant by \
+             construction and never holds the box"
+        );
+        anyhow::ensure!(
+            !load_invariant,
+            "--isolated and --load-invariant are opposite contracts — pass --isolated only"
         );
     }
     let title = title.unwrap_or_else(|| argv.join(" ").chars().take(80).collect());
@@ -1274,6 +1294,10 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         moved_from: None,
         tenant: tenant.clone(),
         load_invariant,
+        // New submits always write the field explicitly: None is reserved
+        // for pre-flip records (running grandfathered isolated, queued
+        // grandfathered lending).
+        isolated: Some(isolated),
         gpu_serial,
         no_cap,
         env: Default::default(),

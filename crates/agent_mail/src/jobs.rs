@@ -79,6 +79,7 @@ pub struct SeatReclass {
     pub mem_gb: Option<f64>,
     pub lane: Option<Lane>,
     pub load_invariant: Option<bool>,
+    pub isolated: Option<bool>,
     pub gpu_serial: Option<bool>,
 }
 
@@ -103,6 +104,9 @@ impl SeatReclass {
         }
         if self.load_invariant == Some(true) {
             flags.push("--load-invariant".into());
+        }
+        if self.isolated == Some(true) {
+            flags.push("--isolated".into());
         }
         if self.gpu_serial == Some(true) {
             flags.push("--gpu-serial".into());
@@ -323,8 +327,26 @@ pub struct JobSpec {
     /// beside them. A plain Exclusive ignores it; a Shared booking records
     /// it as an annotation with no admission effect. Absent on specs
     /// written before 139 — decodes `false`, the plain-Exclusive reading.
+    /// DEPRECATED since the isolation flip: kept decoding old records;
+    /// lending is now the default (`isolated != Some(true)`), so this flag
+    /// no longer changes admission on its own.
     #[serde(default)]
     pub load_invariant: bool,
+    /// Owner decree 2026-12-17 — the isolation contract, replacing the old
+    /// plain-vs-LI default split. `Some(true)` (`--isolated`): the verbatim
+    /// timing contract — full-box drain while it runs or waits, empty+quiet
+    /// start, never thread-capped. `Some(false)`: the lending seat (the old
+    /// LI behavior — lane serialization + foreign-poison defense, shared
+    /// jobs admit beside it, thread-capped). `None` is a PRE-FLIP record and
+    /// is grandfathered by position: a RUNNING `None` decodes isolated (a
+    /// cell that started under the old contract keeps its silence regardless
+    /// of binary-swap timing), a QUEUED `None` decodes lending (the flip the
+    /// owner decreed, applied to already-queued jobs). New submits always
+    /// write an explicit value; `None` therefore also marks an old binary's
+    /// rewrite, which drops the field (serde keeps only known keys) — the
+    /// same grandfathering then applies on both sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     /// GPU-serial class (issue 139): serialized among gpu-serial jobs (one
     /// at a time) while managed Shared CPU work admits beside it. Requires
     /// an explicit `needs.gpu_mem_gb > 0` at submit — a GPU job that omits
@@ -516,6 +538,14 @@ pub struct JobRecord {
     /// mis-classified. Advisory only; never changes admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub misclassification_hint: Option<String>,
+    /// Isolation flip (owner decree 2026-12-17): the peak number of managed
+    /// Shared co-tenants the scheduler admitted beside a LENDING exclusive
+    /// while it ran, sampled at each poison probe. `None` on isolated seats
+    /// (they never lend) and on records written before the flip — the end
+    /// mail carries the `LENT` line only when this is set, so a lending
+    /// cell's numbers are loudly not-timing-grade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub co_tenants_peak: Option<usize>,
     /// Provenance of the machine that ran the job (issue 055).
     #[serde(default)]
     pub environment: Option<RunEnvironment>,
@@ -599,6 +629,12 @@ pub struct JobLine {
     /// probes from older builds, which read every exclusive as plain.
     #[serde(default)]
     pub load_invariant: bool,
+    /// The isolation contract (see [`JobSpec::isolated`]). `None` on probes
+    /// from older builds AND on pre-flip records; the queue render and the
+    /// drain read treat a queued `None` as lending and an explicit
+    /// `Some(true)` as the isolated timing contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     /// Issue 139: GPU-serial seat. `false` on older probes.
     #[serde(default)]
     pub gpu_serial: bool,
@@ -1087,18 +1123,19 @@ pub fn ensure_gpu_ask_servable(gpu_mem_gb: f64, gpu_capable: bool) -> Result<()>
 }
 
 /// Issue 139: per-rig servability for the reserve era — a Shared (or
-/// load-invariant Exclusive) ask bigger than `cores - reserve` can never be
-/// packed beside the Shared-only reserve, so refuse at submit naming both
-/// numbers instead of queueing a forever-wait. A plain Exclusive is
-/// exempt (it takes the whole box and needs no seat math).
+/// A LENDING booking (Shared, or a lending Exclusive) that asks bigger than
+/// `cores - reserve` can never be packed beside the Shared-only reserve, so
+/// refuse at submit naming both numbers instead of queueing a forever-wait.
+/// An ISOLATED exclusive is exempt (it takes the whole box and needs no
+/// seat math).
 pub fn reserve_servability_refusal(
     rig_cores: usize,
     needs_cores: f64,
     lane: Lane,
-    load_invariant: bool,
+    lends: bool,
 ) -> Option<String> {
     let seat_ask = match lane {
-        Lane::Exclusive => load_invariant,
+        Lane::Exclusive => lends,
         Lane::Shared => true,
     };
     if !seat_ask || needs_cores <= 0.0 {
@@ -1161,28 +1198,52 @@ pub fn misclassification_hint(
 }
 
 /// Issue 139: the seat a booking holds, for the queue render and the
-/// reclass verdict — `Exclusive 5c LI`, `Shared 3c gpu-serial`.
+/// reclass verdict — `Exclusive 5c lend`, `Exclusive 5c ISO`,
+/// `Shared 3c gpu-serial`.
 pub fn seat_label(spec: &JobSpec) -> String {
-    let tag = match (spec.lane, spec.load_invariant, spec.gpu_serial) {
-        (Lane::Exclusive, true, _) => " LI",
+    let tag = match (spec.lane, spec.isolated, spec.gpu_serial) {
+        (Lane::Exclusive, Some(true), _) => " ISO",
+        (Lane::Exclusive, _, _) => " lend",
         (Lane::Shared, _, true) => " gpu-serial",
         _ => "",
     };
     format!("{:?} {}c{tag}", spec.lane, spec.needs.cores)
 }
 
+/// Whether an exclusive booking holds the LENDING seat (shared jobs admit
+/// beside it, thread-capped) as opposed to the isolated timing contract
+/// (full-box drain, never capped). For QUEUED and starting specs: absent
+/// means lending — the owner's 2026-12-17 flip applies to pre-flip queued
+/// records. See [`JobSpec::isolated`] for the full `None` trifurcation.
+pub fn lends(spec: &JobSpec) -> bool {
+    spec.isolated != Some(true)
+}
+
+/// The same read for a RUNNING spec, where `None` is grandfathered the
+/// other way: a cell that started before the flip (and was not an explicit
+/// LI booking) keeps its full-box silence regardless of when the binary
+/// swap lands. An explicit `Some(false)` is the post-flip lending seat; a
+/// legacy LI record keeps lending too.
+pub fn lends_running(spec: &JobSpec) -> bool {
+    match spec.isolated {
+        Some(false) => true,
+        Some(true) => false,
+        None => spec.load_invariant,
+    }
+}
+
 /// Issue 139: the declared-ask thread caps injected at spawn for Shared and
-/// load-invariant Exclusive bookings — NEVER a plain Exclusive (a timing
-/// cell keeps its default thread environment). Only vars the submitter did
-/// NOT set: the injection lands before `spec.env` is applied, and an argv
-/// `NAME=VALUE` env form wins over everything. Honest limit, disclosed in
-/// the job log: a job whose libraries ignore these vars is NOT capped, and
-/// a thread count can change float reduction order — a job that needs its
-/// own order sets its own vars explicitly and wins.
+/// lending Exclusive bookings — NEVER an isolated Exclusive (the timing
+/// contract keeps its default thread environment verbatim). Only vars the
+/// submitter did NOT set: the injection lands before `spec.env` is applied,
+/// and an argv `NAME=VALUE` env form wins over everything. Honest limit,
+/// disclosed in the job log: a job whose libraries ignore these vars is NOT
+/// capped, and a thread count can change float reduction order — a job that
+/// needs its own order sets its own vars explicitly and wins.
 pub fn thread_caps_for(spec: &JobSpec) -> Option<std::collections::BTreeMap<String, String>> {
     let inject = match spec.lane {
         Lane::Shared => !spec.no_cap,
-        Lane::Exclusive => spec.load_invariant && !spec.no_cap,
+        Lane::Exclusive => lends(spec) && !spec.no_cap,
     };
     if !inject {
         return None;
@@ -1410,26 +1471,28 @@ pub fn admit_with(
     policy: &AdmitPolicy,
 ) -> Vec<String> {
     let mut start = Vec::new();
-    // Issue 139: a PLAIN (timing-contract) exclusive still drains the whole
-    // box — nothing starts while it runs, verbatim. A load-invariant
-    // exclusive keeps the seat (lane serialization + foreign-poison
-    // defense) but does NOT hold the drain: managed Shared jobs lend the
-    // rest of the box beside it.
+    // Issue 139 + isolation flip (owner decree 2026-12-17): a RUNNING
+    // ISOLATED exclusive still drains the whole box — nothing starts while
+    // it runs, verbatim. A running LENDING seat keeps the lane (serialization
+    // + foreign-poison defense) and lends the rest of the box: managed
+    // Shared jobs admit beside it. A RUNNING pre-flip record (`isolated:
+    // None`, not LI) is grandfathered isolated — the silence it booked at
+    // submit survives the binary swap.
     if running
         .iter()
-        .any(|job| job.lane == Lane::Exclusive && !job.load_invariant)
+        .any(|job| job.lane == Lane::Exclusive && !lends_running(job))
     {
         return start;
     }
-    let lane_held = running.iter().any(|job| job.lane == Lane::Exclusive);
-    // The drain rule (issue 139 T5): once the walk passes a queued PLAIN
-    // exclusive that could not start (the head, or the next-admissible one
-    // behind Shared jobs of a shorter tier), long Shared jobs queued BEHIND
-    // it stop starting — running ones FINISH, never killed (forward-only) —
-    // so the box is ready when the lane frees. The short-estimate backfill
-    // wave stays armed. An LI exclusive arms NO drain: it is
-    // co-tenant-tolerant and the lane serializes anyway, so lending keeps
-    // flowing. Mirrored by [`drain_reason`] for the status render.
+    let mut lane_held = running.iter().any(|job| job.lane == Lane::Exclusive);
+    // The drain rule (issue 139 T5, narrowed by the isolation flip): only a
+    // queued ISOLATED exclusive arms it. Once the walk passes one that could
+    // not start, long Shared jobs queued BEHIND it stop starting — running
+    // ones FINISH, never killed (forward-only) — so the box is ready when
+    // the lane frees. The short-estimate backfill wave stays armed. A
+    // lending exclusive (the default since the flip, including pre-flip
+    // queued records) arms NO drain: it is co-tenant-tolerant and the lane
+    // serializes anyway. Mirrored by [`drain_reason`] for the status render.
     let mut draining = false;
     let mut reserved = Needs::default();
     for job in running {
@@ -1465,13 +1528,15 @@ pub fn admit_with(
             Lane::Exclusive => {
                 let held = !job.urgent
                     && waiting_shorter.is_some_and(|tier| tier < job_tier(job.est_secs));
-                if job.load_invariant {
-                    // Issue 139: the lending seat. Starts into the reserve
-                    // beside managed Shared co-tenants — foreign quiet only
-                    // (the scheduler excludes the running managed trees from
-                    // the probe), the lane must be free (concurrency-1 for
-                    // any exclusive kind), and the ask must fit what the
-                    // shared pool left (the reserve is its to consume).
+                if lends(job) {
+                    // The lending seat (the default since the flip; the old
+                    // `--load-invariant` records included). Starts into the
+                    // reserve beside managed Shared co-tenants — foreign
+                    // quiet only (the scheduler excludes the running managed
+                    // trees from the probe), the lane must be free
+                    // (concurrency-1 for any exclusive kind), and the ask
+                    // must fit what the shared pool left (the reserve is its
+                    // to consume).
                     if !held
                         && !lane_held
                         && quiet
@@ -1484,14 +1549,19 @@ pub fn admit_with(
                         reserved.cores += job.needs.cores;
                         reserved.mem_gb += job.needs.mem_gb;
                         reserved.gpu_mem_gb += job.needs.gpu_mem_gb;
+                        // The lane is concurrency-1 for ANY exclusive kind:
+                        // a second lending exclusive queued behind this one
+                        // must not co-start in the same walk (the pre-walk
+                        // lane_held is stale the moment this seat admits).
+                        lane_held = true;
                     }
-                    // Continue the walk either way: Shared queued behind an
-                    // LI exclusive keep flowing (the old `break` stalled
+                    // Continue the walk either way: Shared queued behind a
+                    // lending exclusive keep flowing (the old `break` stalled
                     // lending behind a waiting seat).
                     continue;
                 }
-                // Plain exclusive: the timing contract, UNCHANGED — the box
-                // empty, foreign-quiet, cooled. Everything behind waits.
+                // Isolated exclusive: the timing contract, UNCHANGED — the
+                // box empty, foreign-quiet, cooled. Everything behind waits.
                 if !held && running.is_empty() && start.is_empty() && quiet && cooled {
                     start.push(job.id.clone());
                     return start;
@@ -1506,12 +1576,12 @@ pub fn admit_with(
                     backfilling = true;
                     continue;
                 }
-                // Issue 139: the lane is held by a load-invariant exclusive
-                // — this plain exclusive is serialized-waiting, not blocking:
-                // the Shared arm's drain gate stops the long starts, so the
-                // walk continues for the short backfill wave instead of
-                // `break`-ing lending shut (round-3 fix). With the lane
-                // FREE, the old `break` stands: the head blocks the line.
+                // Issue 139: the lane is held by a lending exclusive
+                // — this isolated exclusive is serialized-waiting, not
+                // blocking: the Shared arm's drain gate stops the long
+                // starts, so the walk continues for the short backfill wave
+                // instead of `break`-ing lending shut (round-3 fix). With the
+                // lane FREE, the old `break` stands: the head blocks the line.
                 if lane_held {
                     continue;
                 }
@@ -1603,9 +1673,15 @@ pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -
         return None;
     }
     let head = queued.first()?;
+    let mut isolated_ahead = false;
     let starved = queued
         .iter()
-        .filter(|job| starves_while_not_quiet(job))
+        .filter(|job| {
+            if job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true) {
+                isolated_ahead = true;
+            }
+            starves_while_not_quiet(job, isolated_ahead)
+        })
         .count();
     (starved > 0).then(|| {
         format!(
@@ -1618,10 +1694,10 @@ pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -
     })
 }
 
-/// Issue 139 T5, the drain read for `rig status`: names the queued plain
+/// Issue 139 T5, the drain read for `rig status`: names the queued isolated
 /// exclusive the box is draining for and how many long Shared jobs behind
 /// it are held. Pure, informational; mirrors the `draining` gate in
-/// [`admit_with`] (the first plain exclusive in queue order arms it, and
+/// [`admit_with`] (the first isolated exclusive in queue order arms it, and
 /// only Shared jobs above the backfill cap behind it are held). Silent when
 /// nothing runs — the exclusive then starts on quiet, or
 /// [`starvation_reason`] names why it cannot.
@@ -1631,7 +1707,7 @@ pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
     }
     let mut from_exclusive = queued
         .iter()
-        .skip_while(|job| !(job.lane.as_deref() == Some("Exclusive") && !job.load_invariant));
+        .skip_while(|job| !(job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true)));
     let exclusive = from_exclusive.next()?;
     let held = from_exclusive
         .filter(|job| {
@@ -1642,22 +1718,26 @@ pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
         })
         .count();
     Some(format!(
-        "drain: plain exclusive {} waits for {running_jobs} running job(s) to finish; {held} long Shared job(s) behind it hold (≤{}m estimates still backfill)",
+        "drain: isolated exclusive {} waits for {running_jobs} running job(s) to finish; {held} long Shared job(s) behind it hold (≤{}m estimates still backfill)",
         short(&exclusive.id),
         BACKFILL_MAX_EST_SECS / 60,
     ))
 }
 
 /// Whether a queued job cannot start while its rig is not quiet and nothing
-/// managed runs: Exclusive jobs wait on quiet, and the backfill wave admits
-/// only Shared jobs with a DECLARED estimate under the cap. The skip
+/// managed runs: an ISOLATED exclusive waits on quiet (a lending exclusive
+/// needs foreign quiet too, but it never holds the queue, so it is not a
+/// starvation read), and once an isolated exclusive is queued AHEAD, the
+/// drain holds every shared job above the backfill cap behind it. The skip
 /// predicate of [`admit_with`], shared by [`starvation_reason`] and the
-/// boss's starved-queue rule.
-pub fn starves_while_not_quiet(job: &JobLine) -> bool {
-    job.lane.as_deref() == Some("Exclusive")
-        || !job
-            .est_secs
-            .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS)
+/// boss's starved-queue rule. `isolated_ahead` is the walk state — true
+/// once an isolated exclusive has been passed in queue order.
+pub fn starves_while_not_quiet(job: &JobLine, isolated_ahead: bool) -> bool {
+    (job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true))
+        || (isolated_ahead
+            && !job
+                .est_secs
+                .is_some_and(|secs| secs <= BACKFILL_MAX_EST_SECS))
 }
 
 /// Marks this process as the standalone agent-mail binary. Called once at
@@ -2161,7 +2241,17 @@ impl Mailroom {
         let running_dir = self.jobs_dir("running");
         let starting = running_dir.join(format!("{id}.starting"));
         let record_path = running_dir.join(format!("{id}.json"));
-        let spec: JobSpec = read_json(&starting).context("job is not waiting to start")?;
+        let mut spec: JobSpec = read_json(&starting).context("job is not waiting to start")?;
+        // Isolation flip: the queued→running transition STAMPS the contract.
+        // A pre-flip record (`isolated: None`) was admitted as lending (the
+        // queued decode); without this stamp its running record would decode
+        // isolated (`lends_running` grandfathers None) and re-freeze the box
+        // behind a job the scheduler just admitted co-tenants beside. Once
+        // stamped, every later decode — admit guard, co-tenant sampling, end
+        // mail — agrees with the seat it was admitted under.
+        if spec.isolated.is_none() {
+            spec.isolated = Some(!lends(&spec));
+        }
         let mut record = JobRecord {
             spec,
             executor_pid: std::process::id(),
@@ -2180,6 +2270,7 @@ impl Mailroom {
             vm_exempt: Vec::new(),
             vm_shared: Vec::new(),
             misclassification_hint: None,
+            co_tenants_peak: None,
             environment: None,
             measured: None,
             verify_outcome: None,
@@ -2510,6 +2601,22 @@ impl Mailroom {
             }
             if record.spec.lane == Lane::Exclusive && last_probe.elapsed() >= POISON_PROBE_EVERY {
                 last_probe = Instant::now();
+                // Isolation flip: count managed Shared co-tenants beside a
+                // lending seat so the end mail can say, with a number, that
+                // the cell's timing is not guaranteed. An isolated seat
+                // never lends (and the scheduler holds everything behind
+                // it), so its count stays None.
+                if lends_running(&record.spec) {
+                    let co_tenants = json_files(&self.jobs_dir("running"))
+                        .iter()
+                        .filter_map(|path| read_json::<JobSpec>(path))
+                        .filter(|spec| spec.lane == Lane::Shared && spec.id != record.spec.id)
+                        .count();
+                    let peak = record.co_tenants_peak.unwrap_or(0);
+                    if co_tenants > peak {
+                        record.co_tenants_peak = Some(co_tenants);
+                    }
+                }
                 let contention = rig::contention(
                     &[std::process::id(), child.id()],
                     &rig::with_declared_markers(
@@ -2814,8 +2921,15 @@ impl Mailroom {
             None => String::new(),
             Some(actor) => format!("\nCANCELLED BY: {}", actor.display()),
         };
+        let lent = match (&record.spec.lane, &record.spec.isolated, &record.co_tenants_peak) {
+            (Lane::Exclusive, Some(false), Some(peak)) => format!(
+                "\nLENT: lending seat — up to {peak} co-tenant(s) admitted beside it; timing NOT \
+                 guaranteed. Book --isolated for the strict timing contract (owner decree 2026-12-17)"
+            ),
+            _ => String::new(),
+        };
         let summary = format!(
-            "job {} {} on {rig_name} (exit {}){}: {}{poison}{cancel}{vm_shared}{tolerated}{verify}\nlog: {}\n--- log tail ---\n{}",
+            "job {} {} on {rig_name} (exit {}){}: {}{poison}{cancel}{vm_shared}{tolerated}{verify}{lent}\nlog: {}\n--- log tail ---\n{}",
             short(&id),
             outcome.to_uppercase(),
             exit_code.map_or("-".into(), |code| code.to_string()),
@@ -3135,6 +3249,19 @@ impl Mailroom {
             }
             spec.load_invariant = load_invariant;
         }
+        if let Some(isolated) = seats.isolated {
+            if isolated && spec.lane != Lane::Exclusive {
+                anyhow::bail!(
+                    "--isolated is an Exclusive-lane declaration; a Shared job is co-tenant \
+                     by construction"
+                );
+            }
+            // Reclass is the post-swap path for marking a timing cell: the
+            // explicit value also lifts the record out of the None
+            // grandfathering, so the contract no longer depends on where the
+            // job sits (running vs queued) when the new binary decodes it.
+            spec.isolated = Some(isolated);
+        }
         if seats.gpu_serial == Some(true) {
             if spec.lane != Lane::Shared {
                 anyhow::bail!("--gpu-serial books on the Shared lane (issue 139)");
@@ -3155,7 +3282,7 @@ impl Mailroom {
             std::thread::available_parallelism().map_or(1, |cores| cores.get()),
             spec.needs.cores,
             spec.lane,
-            spec.load_invariant,
+            lends(&spec),
         ) {
             anyhow::bail!(refusal);
         }
@@ -3712,6 +3839,7 @@ impl Mailroom {
                 movable: record.spec.movable,
                 tenant: record.spec.tenant.clone(),
                 load_invariant: record.spec.load_invariant,
+                isolated: record.spec.isolated,
                 gpu_serial: record.spec.gpu_serial,
             });
         }
@@ -3800,6 +3928,7 @@ impl Mailroom {
                 movable: spec.movable,
                 tenant: spec.tenant.clone(),
                 load_invariant: spec.load_invariant,
+                isolated: spec.isolated,
                 gpu_serial: spec.gpu_serial,
             });
         }

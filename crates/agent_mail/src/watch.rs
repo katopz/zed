@@ -1242,6 +1242,7 @@ fn sync_job_spec(rigs: &crate::Rigs, rig_name: &str) -> crate::jobs::JobSpec {
         title: crate::sync::SYNC_JOB_TITLE.into(),
         argv: vec![bin, "rig".into(), "sync".into()],
         payload_declared: Vec::new(),
+        isolated: Some(false),
         load_invariant: false,
         gpu_serial: false,
         no_cap: false,
