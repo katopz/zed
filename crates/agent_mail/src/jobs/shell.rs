@@ -393,6 +393,22 @@ pub(super) fn shell(line: &str) -> Command {
     command
 }
 
+/// The LOCAL probe runner (issue 1278): the shell that actually parses the
+/// resolvability probe on this rig. Off Windows that is [`shell`] (sh -c);
+/// on Windows it is PowerShell, because cmd.exe — what [`shell`] hands the
+/// executor — cannot parse the probe's PowerShell form either.
+#[cfg(windows)]
+pub(super) fn shell_probe(line: &str) -> Command {
+    let mut command = crate::command("powershell");
+    command.args(["-NoProfile", "-Command"]).arg(line);
+    command
+}
+
+#[cfg(not(windows))]
+pub(super) fn shell_probe(line: &str) -> Command {
+    shell(line)
+}
+
 /// sprint!326 T5: a cancelled STARTED job's payload must die with the run.
 /// On Windows this executor was itself started by the one-shot scheduled
 /// task `agent-mail-<id>` (issue 069); asking the scheduler to END the

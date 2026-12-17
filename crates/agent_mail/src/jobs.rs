@@ -34,7 +34,8 @@ mod worktree;
 pub use shell::dead_relative_cd_refusal;
 pub use shell::shell_operator_refusal;
 use shell::{
-    delete_windows_task, effective_cwd, end_windows_task, job_path, kill_tree, shell, shell_command,
+    delete_windows_task, effective_cwd, end_windows_task, job_path, kill_tree, shell_command,
+    shell_probe,
 };
 use worktree::mirror_column;
 

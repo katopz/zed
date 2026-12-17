@@ -156,6 +156,8 @@ const PROBE_OK: &str = "WT-OK ";
 /// line per target precedes it so a refusal can name the sibling that failed.
 ///
 /// `git_root` is a shell expression (`$HOME/git`) evaluated on the TARGET.
+/// The Windows login shell (PowerShell 5.1) cannot parse this form — see
+/// [`probe_command_windows`].
 pub fn probe_command(targets: &[Target], git_root: &str) -> Result<String> {
     anyhow::ensure!(!targets.is_empty(), "nothing to probe");
     let mut command = String::new();
@@ -171,11 +173,77 @@ pub fn probe_command(targets: &[Target], git_root: &str) -> Result<String> {
     Ok(command)
 }
 
+/// Which shell parses the probe string where it RUNS. The remote probe leg
+/// learns this from the target rig's status probe (`os: windows`); the local
+/// lane reads the platform this binary runs on (issue 1278: a POSIX-probe
+/// string sent to a Windows rig dies in its login shell before the probe
+/// runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeShell {
+    /// POSIX sh — the historical form ([`probe_command`]).
+    Posix,
+    /// Windows PowerShell 5.1 — the fleet's configured Windows ssh login
+    /// shell ([`probe_command_windows`]).
+    WindowsPowerShell,
+}
+
+impl ProbeShell {
+    /// The probe shell for a rig's reported `os` (the status probe's field).
+    /// Anything unknown reads POSIX — the historical behavior, never a
+    /// refusal.
+    pub fn for_rig_os(os: &str) -> Self {
+        if os.eq_ignore_ascii_case("windows") {
+            Self::WindowsPowerShell
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// The probe in PowerShell 5.1 form: the same validated targets, the same
+/// quoting guards (a single-quoted PowerShell string is literal, exactly as
+/// in POSIX) and the same line contract — one `WT-OK <repo>` per resolved
+/// target, `WT-MISSING <repo>` otherwise, `WT-END` always — spelled without
+/// the constructs PowerShell 5.1 cannot parse (`&&`, `[ … ]`, `if [`).
+/// `$LASTEXITCODE` is the native command's exit status; a bare `if (git …)`
+/// would test OUTPUT truthiness, which a quiet `cat-file -e` never gives.
+pub fn probe_command_windows(targets: &[Target], git_root: &str) -> Result<String> {
+    anyhow::ensure!(!targets.is_empty(), "nothing to probe");
+    let mut command = String::new();
+    for target in targets {
+        let checked = Target::parse(&target.to_string())?;
+        let repo = ps_quote(&checked.repo);
+        let sha = ps_quote(&checked.sha);
+        let ok = ps_quote(&format!("{PROBE_OK}{}", checked.repo));
+        let missing = ps_quote(&format!("WT-MISSING {}", checked.repo));
+        command.push_str(&format!(
+            "$d = \"{git_root}/\" + {repo}; if (Test-Path -LiteralPath $d) {{ git -C $d cat-file -e {sha} 2>$null; if ($LASTEXITCODE -eq 0) {{ Write-Output {ok} }} else {{ Write-Output {missing} }} }} else {{ Write-Output {missing} }}; "
+        ));
+    }
+    command.push_str(&format!("Write-Output {}", ps_quote(PROBE_END)));
+    Ok(command)
+}
+
+/// [`probe_command`] or [`probe_command_windows`] by the shell that will
+/// parse the string (issue 1278).
+pub fn probe_command_for(shell: ProbeShell, targets: &[Target], git_root: &str) -> Result<String> {
+    match shell {
+        ProbeShell::Posix => probe_command(targets, git_root),
+        ProbeShell::WindowsPowerShell => probe_command_windows(targets, git_root),
+    }
+}
+
 /// Single-quotes `value` for a POSIX shell. The charset guards make the
 /// escape branch unreachable today; it stays so the helper is correct for any
 /// input rather than only for validated ones.
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Single-quotes `value` for PowerShell — a literal string, with the quote
+/// doubled to escape. Same guard shape as [`shell_quote`].
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Reads the probe's status lines: `Ok` when every target reported `WT-OK`,
@@ -619,6 +687,80 @@ mod tests {
             "a single-quoted name inside the double-quoted root: {command}"
         );
         assert!(probe_command(&[], "$HOME/git").is_err(), "nothing to probe");
+    }
+
+    #[test]
+    fn the_windows_probe_spells_the_same_contract_without_posix_constructs() {
+        let targets = [target("app@a"), target("lib@b")];
+        let command = probe_command_windows(&targets, "$HOME/git").unwrap();
+        // One `cat-file` per target, one marker, same quoting discipline.
+        assert_eq!(command.matches("cat-file -e").count(), 2);
+        assert!(
+            command.contains("$d = \"$HOME/git/\" + 'app';"),
+            "{command}"
+        );
+        assert!(
+            command.contains("$d = \"$HOME/git/\" + 'lib';"),
+            "{command}"
+        );
+        assert!(command.contains("Test-Path -LiteralPath $d"), "{command}");
+        assert!(command.contains("cat-file -e 'a' 2>$null"), "{command}");
+        assert!(command.contains("cat-file -e 'b' 2>$null"), "{command}");
+        assert!(command.contains("if ($LASTEXITCODE -eq 0)"), "{command}");
+        assert!(command.contains("Write-Output 'WT-OK app'"), "{command}");
+        assert!(command.contains("Write-Output 'WT-OK lib'"), "{command}");
+        // Every target carries its own MISSING branch; the marker is last.
+        assert_eq!(command.matches("WT-MISSING").count(), 4);
+        assert!(command.ends_with("Write-Output 'WT-END'"), "{command}");
+        // Never the constructs PowerShell 5.1 cannot parse.
+        assert!(!command.contains("&&"), "{command}");
+        assert!(!command.contains("if ["), "{command}");
+        assert!(!command.contains("printf"), "{command}");
+        assert!(!command.contains("2>/dev/null"), "{command}");
+        // The dispatcher hands each form to its shell.
+        assert_eq!(
+            probe_command_for(ProbeShell::Posix, &targets, "$HOME/git").unwrap(),
+            probe_command(&targets, "$HOME/git").unwrap()
+        );
+        assert_eq!(
+            probe_command_for(ProbeShell::WindowsPowerShell, &targets, "$HOME/git").unwrap(),
+            command
+        );
+        // The rig's reported os maps to a shell kind; anything unknown is
+        // POSIX — the historical behavior.
+        assert_eq!(
+            ProbeShell::for_rig_os("windows"),
+            ProbeShell::WindowsPowerShell
+        );
+        assert_eq!(
+            ProbeShell::for_rig_os("Windows"),
+            ProbeShell::WindowsPowerShell
+        );
+        assert_eq!(ProbeShell::for_rig_os("macos"), ProbeShell::Posix);
+        assert_eq!(ProbeShell::for_rig_os(""), ProbeShell::Posix);
+        assert!(
+            probe_command_windows(&[], "$HOME/git").is_err(),
+            "nothing to probe"
+        );
+    }
+
+    #[test]
+    fn the_windows_probe_refuses_what_the_posix_one_refuses() {
+        // A Target built by hand, bypassing `parse`: the command builder is
+        // the last gate before another machine runs the string — the same
+        // gate both forms carry.
+        let forged = [Target {
+            repo: "app'$(id)".into(),
+            sha: "a".into(),
+        }];
+        let error = probe_command_windows(&forged, "$HOME/git").unwrap_err();
+        assert!(error.to_string().contains("invalid name"), "{error:#}");
+        let forged = [Target {
+            repo: "app".into(),
+            sha: "a;id".into(),
+        }];
+        let error = probe_command_windows(&forged, "$HOME/git").unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error:#}");
     }
 
     #[test]

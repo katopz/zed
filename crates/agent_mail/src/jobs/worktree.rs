@@ -465,18 +465,29 @@ impl Mailroom {
         git_root: &str,
     ) -> Result<()> {
         let targets = mirror::resolve_targets(worktree, mirror)?;
-        let command = mirror::probe_command(&targets, git_root)?;
         let rigs = self.rigs()?;
         let rig = rigs.rigs.get(target).context("unknown target rig")?;
+        // The probe string must match the shell that parses it WHERE IT RUNS
+        // (issue 1278): locally that is this platform; remotely it is read
+        // from the target's live status probe, and anything unknown reads
+        // POSIX — the historical form, never a refusal.
         let lines = if target == rigs.self_rig {
+            let command = if cfg!(windows) {
+                mirror::probe_command_windows(&targets, git_root)?
+            } else {
+                mirror::probe_command(&targets, git_root)?
+            };
             // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
             #[allow(clippy::disallowed_methods)]
-            let output = shell(&command).output()?;
+            let output = shell_probe(&command).output()?;
             String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .map(str::to_string)
                 .collect()
         } else {
+            let os = self.remote_rig_os(rig).unwrap_or_default();
+            let shell = mirror::ProbeShell::for_rig_os(&os);
+            let command = mirror::probe_command_for(shell, &targets, git_root)?;
             let mut lines = Err(anyhow!("rig {target} has no ssh route"));
             for route in &rig.ssh {
                 lines = self.ssh_lines(route, &command, mirror::PROBE_END);
@@ -489,6 +500,31 @@ impl Mailroom {
             ))?
         };
         mirror::probe_verdict(&lines, &targets, target)
+    }
+
+    /// The target rig's reported OS, from its live status probe — the same
+    /// `<bin> rig probe` round-trip `rig::probe_remote` runs (a plain argv
+    /// command the Windows login shell parses fine, unlike the probe
+    /// strings). `None` when every route fails or an old binary prints no
+    /// JSON; the caller then reads the POSIX form.
+    fn remote_rig_os(&self, rig: &crate::Rig) -> Option<String> {
+        let command = format!("{} rig probe", rig.bin.as_deref().unwrap_or("agent-mail"));
+        for route in &rig.ssh {
+            let Ok(lines) = self.ssh_lines(route, &command, crate::rig::PROBE_END) else {
+                continue;
+            };
+            let Some(json) = lines
+                .iter()
+                .rev()
+                .find(|line| line.trim_start().starts_with('{'))
+            else {
+                continue;
+            };
+            if let Ok(probe) = serde_json::from_str::<crate::rig::RigProbe>(json) {
+                return Some(probe.os);
+            }
+        }
+        None
     }
 }
 
