@@ -24,7 +24,7 @@ default flipped — **utilization is the default, isolation is the opt-out**.
 - Drain/starvation narrow to isolated-only (`drain_reason`,
   `starves_while_not_quiet(job, isolated_ahead)` — the walk-state param
   mirrors `admit_with`).
-- Lane serialization stays concurrency-1 for all exclusive kinds, and the
+- (Superseded the same evening — lending seats now fill `max_exclusive_seats`, default 3; see the next addendum.) Lane serialization stays concurrency-1 for all exclusive kinds, and the
   admit walk now sets `lane_held` when it admits an exclusive (two queued
   lending exclusives no longer co-start — a pre-existing staleness bug the
   flip made common-path; pinned by test).
