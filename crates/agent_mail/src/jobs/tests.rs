@@ -367,6 +367,7 @@ pub(super) fn job(id: &str, lane: Lane, cores: f64) -> JobSpec {
         result_path: None,
         est_secs: None,
         urgent: false,
+        base_est_secs: None,
         movable: false,
         moved_from: None,
         tenant: None,
@@ -4288,6 +4289,7 @@ fn line(id: &str, lane: &str, est_secs: Option<u64>) -> JobLine {
         poison_last_seen: None,
         est_secs,
         urgent: false,
+        base_est_secs: None,
         needs_cores: Some(1.0),
         needs_caps: Vec::new(),
         movable: false,
@@ -4474,4 +4476,44 @@ fn exec_trigger_window_is_the_thirty_minute_start_net() {
     // measured 2026-12-09). Thirty minutes bounds the finished job's
     // registration; the PT72H ExecutionTimeLimit governs the instance.
     assert_eq!(exec_end_boundary(), chrono::Duration::minutes(30));
+}
+
+// ── Issue 144: the low-priority demote preserves the honest estimate ──
+
+#[test]
+fn i144_demote_preserves_the_base_estimate_and_restore_clears_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    fs::create_dir_all(room.jobs_dir("queue")).unwrap();
+    let mut spec = job("q-dem", Lane::Exclusive, 5.0);
+    spec.est_secs = Some(4 * 3600);
+    spec.submitted_at = "2026-12-17T01:00:00+00:00".into();
+    let path = room.jobs_dir("queue").join("q-dem.json");
+    write_json(&path, &spec).unwrap();
+    let read = || -> JobSpec { read_json(&path).unwrap() };
+
+    // The boss demote: est rewritten to the 24h days-tier target. The
+    // honest 4h must survive in base_est_secs (the est-loss fix).
+    room.set_job("q-dem", Some(crate::jobs::TIER_DAYS_SECS), None, &SeatReclass::default())
+        .unwrap();
+    let demoted = read();
+    assert_eq!(demoted.est_secs, Some(crate::jobs::TIER_DAYS_SECS));
+    assert_eq!(demoted.base_est_secs, Some(4 * 3600), "the honest estimate survives the demote");
+
+    // A second re-tier keeps the EARLIEST base (no chains of lost bases).
+    room.set_job("q-dem", Some(crate::jobs::TIER_DAYS_SECS + 3600), None, &SeatReclass::default())
+        .unwrap();
+    assert_eq!(read().base_est_secs, Some(4 * 3600));
+
+    // The de-jam restore (rig set --est back to the honest value) clears
+    // the demote marker.
+    room.set_job("q-dem", Some(4 * 3600), None, &SeatReclass::default()).unwrap();
+    let restored = read();
+    assert_eq!(restored.est_secs, Some(4 * 3600));
+    assert_eq!(restored.base_est_secs, None, "a restore below the days boundary clears the marker");
+
+    // A plain re-tier below the boundary never created a marker in the
+    // first place.
+    room.set_job("q-dem", Some(1800), None, &SeatReclass::default()).unwrap();
+    assert_eq!(read().base_est_secs, None);
 }

@@ -297,6 +297,7 @@ pub fn relaunch_spec(
             "-p".to_string(),
             relaunch_prompt(envelope, inbox),
         ],
+        base_est_secs: None,
         payload_declared: Vec::new(),
         cwd: Some(record.cwd.clone()),
         needs: Needs {

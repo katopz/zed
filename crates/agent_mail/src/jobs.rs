@@ -295,6 +295,15 @@ pub struct JobSpec {
     /// run that happened to be submitted earlier.
     #[serde(default)]
     pub est_secs: Option<u64>,
+    /// Issue 144: the estimate a job carried BEFORE the boss's low-priority
+    /// re-tier rewrote it (`--est 4h` demoted to the 24h days-tier target
+    /// keeps `base_est_secs = Some(14400)`). The rewrite is information-
+    /// destroying otherwise: an honest long estimate reads as a days/1d
+    /// placeholder — the exact "est loss" signature issue 144 measured on
+    /// three live cells. `None` on jobs never demoted. Restore: `rig set
+    /// <rig> <id> --est <base>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_est_secs: Option<u64>,
     /// Jumps every tier; urgent jobs run FIFO among themselves, estimate
     /// ignored. Only `rig run --urgent` sets it, and that refuses any title
     /// without the human-approved `[urgent]` prefix.
@@ -605,6 +614,10 @@ pub struct JobLine {
     /// Proposed wall-clock estimate in seconds (`rig run --est 30m`).
     #[serde(default)]
     pub est_secs: Option<u64>,
+    /// Issue 144: the estimate before a low-priority demote rewrote it —
+    /// `None` unless the job was demoted. Display + the restore path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_est_secs: Option<u64>,
     /// Queue-tier jump, human-approved (`[urgent]` title prefix).
     #[serde(default)]
     pub urgent: bool,
@@ -3223,6 +3236,21 @@ impl Mailroom {
             format!("no queued job {id} on this rig (running jobs cannot be re-tiered)")
         })?;
         if let Some(secs) = est_secs {
+            // Issue 144: preserve the honest estimate across a demote. The
+            // boss's low-priority rule re-tiers long jobs to the days-tier
+            // target (24h), which otherwise erases the real estimate (an
+            // `--est 4h` bench would read as a days/1d placeholder — the
+            // "est loss" signature). A demote (target in the days tier)
+            // records the original on first write; later re-tiers keep the
+            // earliest value. A restore back below the days boundary clears
+            // it.
+            if secs >= TIER_DAYS_SECS {
+                if spec.base_est_secs.is_none() {
+                    spec.base_est_secs = spec.est_secs;
+                }
+            } else {
+                spec.base_est_secs = None;
+            }
             spec.est_secs = Some(secs);
         }
         if let Some(urgent) = urgent {
@@ -3834,6 +3862,7 @@ impl Mailroom {
                 .map(str::to_string),
                 est_secs: record.spec.est_secs,
                 urgent: record.spec.urgent,
+                base_est_secs: record.spec.base_est_secs,
                 needs_cores: Some(record.spec.needs.cores),
                 needs_caps: record.spec.needs.caps.clone(),
                 movable: record.spec.movable,
@@ -3893,7 +3922,17 @@ impl Mailroom {
             });
         for (position, spec) in queued.iter().enumerate() {
             let tier = job_tier(spec.est_secs);
-            let est = spec.est_secs.map_or_else(|| "-".to_string(), format_secs);
+            // Issue 144: a days-tier row carrying a base estimate is a
+            // DEMOTED job, not a no-est placeholder — show both so the
+            // honest duration stays legible and the restore path is
+            // obvious.
+            let est = match (spec.est_secs, spec.base_est_secs) {
+                (Some(eff), Some(base)) => {
+                    format!("{} (demoted low-priority; real {})", format_secs(eff), format_secs(base))
+                }
+                (Some(eff), None) => format_secs(eff),
+                (None, _) => "-".to_string(),
+            };
             let urgent_tag = match spec.urgent {
                 true => "URGENT · ",
                 false => "",
@@ -3927,6 +3966,7 @@ impl Mailroom {
                 poison_last_seen: None,
                 est_secs: spec.est_secs,
                 urgent: spec.urgent,
+                base_est_secs: spec.base_est_secs,
                 needs_cores: Some(spec.needs.cores),
                 needs_caps: spec.needs.caps.clone(),
                 movable: spec.movable,

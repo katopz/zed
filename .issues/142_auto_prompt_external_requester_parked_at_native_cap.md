@@ -16,8 +16,8 @@ at and above capacity and with no limit. Library Clippy passed with warnings
 denied. The no-default binary test target separately warns at main.rs:303.
 The installed application has not been replaced.
 
-- [ ] Verify the pinned UI Clippy and GPUI run on amo, job `01a2823c-db38-7266-9dbe-019c723e1b0b`. Check the executed test names before closing. Registration reported a delivery-only inbox.
-- [ ] Confirm the rebuilt application records applicant=External and an admitted stop with three active native peers.
+- [x] Verify the pinned UI Clippy and GPUI run on amo, job `01a2823c-db38-7266-9dbe-019c723e1b0b`. Check the executed test names before closing. Registration reported a delivery-only inbox. — VERIFIED 2026-12-17: the job ran green (9/9 census/admission tests incl. `test_continuation_census_never_prices_external_threads`, sweep/re-enable/dormant/lineage), execution log checked by zed-2ea08a34@amo.
+- [ ] Confirm the rebuilt application records applicant=External and an admitted stop with three active native peers. — App deployed on amo + m3 (`6993837724` build, 20261217.064456); awaiting a live codex-at-cap stop to observe. Codex lane to close on first occurrence.
 
 ## Observed on m3
 

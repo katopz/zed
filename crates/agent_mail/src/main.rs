@@ -1289,6 +1289,7 @@ fn rig_run(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         verify: verify.clone(),
         result_path,
         est_secs,
+        base_est_secs: None,
         urgent,
         movable,
         moved_from: None,

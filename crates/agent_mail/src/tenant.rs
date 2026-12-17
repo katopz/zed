@@ -251,6 +251,7 @@ mod tests {
             payload_declared: Vec::new(),
             cwd: None,
             needs: Default::default(),
+            base_est_secs: None,
             isolated: None,
             key: None,
             notify: None,
