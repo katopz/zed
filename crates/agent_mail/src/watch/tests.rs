@@ -1538,6 +1538,7 @@ fn queued_line(id: &str, position: usize) -> crate::jobs::JobLine {
         movable: true,
         tenant: None,
         load_invariant: false,
+        isolated: None,
         gpu_serial: false,
     }
 }
@@ -1562,6 +1563,7 @@ fn an_idle_rig_queues_a_fitting_shared_job_as_one_incident() {
         needs_caps: Vec::new(),
         movable: false,
         tenant: None,
+        isolated: None,
         load_invariant: false,
         gpu_serial: false,
     });
@@ -1703,6 +1705,7 @@ fn pinned_jobs_fire_once_per_pair_and_movable_ones_each() {
         needs_caps: Vec::new(),
         movable: false,
         tenant: None,
+        isolated: None,
         load_invariant: false,
         gpu_serial: false,
     });

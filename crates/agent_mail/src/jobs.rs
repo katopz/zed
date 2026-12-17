@@ -3839,7 +3839,11 @@ impl Mailroom {
                 movable: record.spec.movable,
                 tenant: record.spec.tenant.clone(),
                 load_invariant: record.spec.load_invariant,
-                isolated: record.spec.isolated,
+                // Running lines carry the RESOLVED seat: a pre-flip record
+                // (isolated None) decodes isolated while it runs
+                // (`lends_running`), so the panel never shows "lend" for a
+                // seat that holds the box.
+                isolated: Some(!lends_running(&record.spec)),
                 gpu_serial: record.spec.gpu_serial,
             });
         }
