@@ -42,10 +42,18 @@ overflow successor recovery path requires an empty thread and a banner.
 
 ## Separate deployed behavior from current source
 
-The census snapshot lists this Codex session under armed without a class field.
-The installed Zed Dev executable has a Dec 15 00:45 local mtime, earlier than
-b6f519a39e (Dec 15 22:37 local). This suggests an older publisher. The running
-revision is unconfirmed. Recheck on a verified current build.
+The installed Zed Dev bundle (CFBundleVersion 20261214.174350) embeds
+`5cc4acebb2`, the only full SHA in the executable resolving to a local commit.
+The running process uses that bundle path. This revision predates both
+`b6f519a39e` (external census exclusion) and `3bd6ffd4c8` (Codex inbox
+delivery). Its stop and fork gates use only the other threads’ count.
+At 04:18:42 and 04:23:12 UTC the same session was admitted at 2/3 and
+reached decide_with_llm. This is the below-cap control for the parked events.
+
+The DMG job e3fa9eef names `89215ae9`, which includes both earlier fixes
+but lacks `92abd3f853`. Its operator received a request to include 142.
+Verify the actual embedded SHA against the fix before runtime testing.
+Do not swap the bundle while sessions are active (see .docs/034).
 
 At 6c583cf7fa, agent_mail/src/census.rs partitions other threads by PriceClass.
 In crates/agent_ui/src/auto_prompt/continuation_cap.rs, gate_view omits the
