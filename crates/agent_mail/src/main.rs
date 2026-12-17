@@ -116,9 +116,11 @@ USAGE:
                                    mailed a loud warning — a start mail can never
                                    arrive for a booking the rig never registered.
                                    Booking lanes run this on their first wake.
-  agent-mail rig cancel <RIG> <ID> | rig keep <RIG> <ID> | rig log <RIG> <ID> [LINES]
+  agent-mail rig cancel <RIG> <ID> [--as NAME] | rig keep <RIG> <ID> | rig log <RIG> <ID> [LINES]
                                    keep answers a POISON mail's decide window: the runner
                                    never auto-cancels the run (sprint!326 T5); cancel re-runs.
+                                   --as names the caller's inbox on a console lane (sprint!548 T2):
+                                   the cancel record carries NAME@<self rig>, never `unknown`.
   agent-mail rig set <RIG> <ID> [--est 30m] [--urgent|--deurgent]
                                    [--cores N] [--mem GB] [--shared|--exclusive]
                                    [--load-invariant] [--gpu-serial]
@@ -412,15 +414,35 @@ fn run(args: Vec<String>) -> Result<i32> {
                 room.execute_job(&args.next().context("exec needs a job id")?)?;
                 Ok(0)
             }
-            Some(command @ ("cancel" | "keep" | "log")) => {
+            Some(command @ ("keep" | "log")) => {
                 let target = args.next().context("which rig?")?;
                 let id = args.next().context("which job id?")?;
                 let lines: usize = args.next().and_then(|n| n.parse().ok()).unwrap_or(40);
                 let action = match command {
-                    "cancel" => agent_mail::jobs::JobAction::Cancel,
                     "keep" => agent_mail::jobs::JobAction::Keep,
                     _ => agent_mail::jobs::JobAction::Log(lines),
                 };
+                println!("{}", room.job_on_rig(&target, &id, action)?);
+                Ok(0)
+            }
+            Some("cancel") => {
+                let target = args.next().context("which rig?")?;
+                let id = args.next().context("which job id?")?;
+                // sprint!548 T2 — `--as NAME` names the caller's inbox on a
+                // console lane (no AGENT_MAIL_NAME): the actor records
+                // NAME@<self rig> instead of the bare `unknown`.
+                let mut as_name = None;
+                while let Some(arg) = args.next() {
+                    match arg.as_str() {
+                        "--as" => {
+                            let name = args.next().context("--as needs an inbox name")?;
+                            agent_mail::validate_name(&name)?;
+                            as_name = Some(name);
+                        }
+                        other => bail!("unexpected argument {other:?}"),
+                    }
+                }
+                let action = agent_mail::jobs::JobAction::Cancel { as_name };
                 println!("{}", room.job_on_rig(&target, &id, action)?);
                 Ok(0)
             }

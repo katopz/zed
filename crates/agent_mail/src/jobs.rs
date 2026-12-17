@@ -118,7 +118,13 @@ impl SeatReclass {
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobAction {
     Log(usize),
-    Cancel,
+    /// sprint!548 T2 — the caller's `--as` inbox override. A console lane
+    /// has no bound identity (`whoami` errors, so the actor would read the
+    /// bare `unknown`); `rig cancel <rig> <id> --as NAME` names the caller
+    /// explicitly instead. `None` keeps the whoami-then-unknown ladder.
+    Cancel {
+        as_name: Option<String>,
+    },
     /// sprint!326 T5: answer a POISON mail's decide window with "keep" —
     /// the runner never auto-cancels the run. Poison stays in the ledger.
     Keep,
@@ -1718,9 +1724,9 @@ pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
     if running_jobs == 0 {
         return None;
     }
-    let mut from_exclusive = queued
-        .iter()
-        .skip_while(|job| !(job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true)));
+    let mut from_exclusive = queued.iter().skip_while(|job| {
+        !(job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true))
+    });
     let exclusive = from_exclusive.next()?;
     let held = from_exclusive
         .filter(|job| {
@@ -2934,7 +2940,11 @@ impl Mailroom {
             None => String::new(),
             Some(actor) => format!("\nCANCELLED BY: {}", actor.display()),
         };
-        let lent = match (&record.spec.lane, &record.spec.isolated, &record.co_tenants_peak) {
+        let lent = match (
+            &record.spec.lane,
+            &record.spec.isolated,
+            &record.co_tenants_peak,
+        ) {
             (Lane::Exclusive, Some(false), Some(peak)) => format!(
                 "\nLENT: lending seat — up to {peak} co-tenant(s) admitted beside it; timing NOT \
                  guaranteed. Book --isolated for the strict timing contract (owner decree 2026-12-17)"
@@ -3554,6 +3564,32 @@ impl Mailroom {
         }
     }
 
+    /// sprint!548 T2 — the `--as` actor: a console lane names its inbox
+    /// explicitly instead of the bare `unknown`; the name rides the same
+    /// `{inbox}@{self_rig}` shape and guard as a bound identity. Refuses a
+    /// junk name loud (the CLI validates too, for the early refusal).
+    pub fn cancel_actor_as(&self, how: &str, as_name: &str) -> Result<CancelActor> {
+        let self_rig = self.rigs().map(|rigs| rigs.self_rig).unwrap_or_default();
+        let name = format!("{}@{self_rig}", crate::validate_name(as_name)?);
+        Ok(CancelActor {
+            name,
+            how: how.to_string(),
+            at: Some(now()),
+        })
+    }
+
+    /// sprint!548 T2 — the `--as` cancel: an explicit caller identity on
+    /// the local self-rig path (the remote path forwards the name via
+    /// `cancel-local --actor`); `None` keeps the whoami-then-unknown
+    /// ladder verbatim.
+    pub fn cancel_job_as(&self, id: &str, as_name: Option<&str>) -> Result<String> {
+        let actor = match as_name {
+            Some(name) => self.cancel_actor_as("cli", name)?,
+            None => self.cancel_actor("cli"),
+        };
+        self.cancel_job_with_actor(id, Some(actor))
+    }
+
     /// Records the actor beside a cancel marker. Best-effort: a failed
     /// sidecar write must never fail the cancel itself — `finish` then
     /// names the row honestly as actor-less instead of inventing one.
@@ -3704,7 +3740,29 @@ impl Mailroom {
             }
         })?;
         let all: Vec<&str> = text.lines().collect();
-        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+        let mut tail = all[all.len().saturating_sub(lines)..].join("\n");
+        // sprint!548 T2 — `rig log` names the canceller beside the log text
+        // when a record carries the attribution (the end mail already does).
+        // Silent when there is no record or no actor: the trailer must never
+        // invent one.
+        for dir in ["done", "running"] {
+            let path = self.jobs_dir(dir).join(format!("{id}.json"));
+            if let Some(record) = read_json::<JobRecord>(&path)
+                && let Some(actor) = record.cancel_actor
+            {
+                tail.push_str(&format!("\n\nCANCELLED BY: {}", actor.display()));
+                break;
+            }
+            // A cancel mid-run stamps the sidecar before finish folds it.
+            let sidecar = self
+                .jobs_dir("running")
+                .join(format!("{}.cancel.actor", id));
+            if let Some(actor) = read_json::<CancelActor>(&sidecar) {
+                tail.push_str(&format!("\n\nCANCELLED BY: {} (pending)", actor.display()));
+                break;
+            }
+        }
+        Ok(tail)
     }
 
     /// `rig log` / `rig cancel` / `rig set` against any rig: locally, or over
@@ -3714,7 +3772,7 @@ impl Mailroom {
         if rig_name == rigs.self_rig {
             return match action {
                 JobAction::Log(lines) => self.job_log(id, lines),
-                JobAction::Cancel => self.cancel_job(id),
+                JobAction::Cancel { as_name } => self.cancel_job_as(id, as_name.as_deref()),
                 JobAction::Keep => self.keep_job(id),
                 JobAction::Set {
                     est_secs,
@@ -3736,10 +3794,13 @@ impl Mailroom {
             // ignores the extra flag (its parser reads only the id), so a
             // mixed fleet cancels everywhere and attributes wherever the
             // new runner runs.
-            JobAction::Cancel => format!(
-                "rig cancel-local {id} --actor {}",
-                self.cancel_actor("cli").name
-            ),
+            JobAction::Cancel { as_name } => {
+                let name = match as_name.as_deref() {
+                    Some(n) => self.cancel_actor_as("cli", n)?.name,
+                    None => self.cancel_actor("cli").name,
+                };
+                format!("rig cancel-local {id} --actor {name}")
+            }
             JobAction::Keep => format!("rig keep-local {id}"),
             JobAction::Set {
                 est_secs,
@@ -3928,7 +3989,11 @@ impl Mailroom {
             // obvious.
             let est = match (spec.est_secs, spec.base_est_secs) {
                 (Some(eff), Some(base)) => {
-                    format!("{} (demoted low-priority; real {})", format_secs(eff), format_secs(base))
+                    format!(
+                        "{} (demoted low-priority; real {})",
+                        format_secs(eff),
+                        format_secs(base)
+                    )
                 }
                 (Some(eff), None) => format_secs(eff),
                 (None, _) => "-".to_string(),

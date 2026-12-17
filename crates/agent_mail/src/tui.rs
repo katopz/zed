@@ -300,7 +300,7 @@ fn spawn_worker(home: std::path::PathBuf, requests: Receiver<Request>, updates: 
                 }
                 Request::Cancel { rig, id } => Update::Notice(
                     mailroom
-                        .job_on_rig(&rig, &id, JobAction::Cancel)
+                        .job_on_rig(&rig, &id, JobAction::Cancel { as_name: None })
                         .unwrap_or_else(|error| format!("cancel failed: {error:#}")),
                 ),
             };

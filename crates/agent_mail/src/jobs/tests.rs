@@ -573,14 +573,7 @@ fn utilization_a_queued_pre_flip_exclusive_arms_no_drain() {
         est(job("short", Lane::Shared, 5.0), 600),
     ];
     assert_eq!(
-        admit(
-            &queue,
-            &[],
-            &capacity(30.0, 0.0),
-            true,
-            true,
-            &NO_QUOTAS
-        ),
+        admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
         vec!["x1", "long", "short"],
         "a queued pre-flip exclusive arms no drain: the box fills beside it"
     );
@@ -592,14 +585,7 @@ fn utilization_a_queued_pre_flip_exclusive_arms_no_drain() {
         est(job("long", Lane::Shared, 5.0), 7200),
     ];
     assert_eq!(
-        admit(
-            &queue,
-            &[],
-            &capacity(30.0, 0.0),
-            true,
-            true,
-            &NO_QUOTAS
-        ),
+        admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
         vec!["x1", "long"],
         "only one exclusive admits per walk; shared keeps flowing"
     );
@@ -630,14 +616,7 @@ fn utilization_an_isolated_exclusive_keeps_the_full_drain() {
     ];
     // The isolated exclusive starts on a quiet EMPTY box (its contract).
     assert_eq!(
-        admit(
-            &queue,
-            &[],
-            &capacity(30.0, 0.0),
-            true,
-            true,
-            &NO_QUOTAS
-        ),
+        admit(&queue, &[], &capacity(30.0, 0.0), true, true, &NO_QUOTAS),
         vec!["x1"],
         "an isolated queued exclusive takes the quiet empty box; everything behind waits"
     );
@@ -716,7 +695,12 @@ fn utilization_starting_job_stamps_isolation_false_on_a_pre_flip_spec() {
     fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
     write_json(&running.join(format!("{}.starting", spec.id)), &spec).unwrap();
     room.execute_job(&spec.id).unwrap();
-    let record: JobRecord = read_json(&dir.path().join("jobs/done").join(format!("{}.json", spec.id))).unwrap();
+    let record: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", spec.id)),
+    )
+    .unwrap();
     assert_eq!(
         record.spec.isolated,
         Some(false),
@@ -742,7 +726,12 @@ fn utilization_starting_job_stamps_isolation_false_on_a_pre_flip_spec() {
     iso.argv = vec!["true".into()];
     write_json(&running.join(format!("{}.starting", iso.id)), &iso).unwrap();
     room.execute_job(&iso.id).unwrap();
-    let iso_record: JobRecord = read_json(&dir.path().join("jobs/done").join(format!("{}.json", iso.id))).unwrap();
+    let iso_record: JobRecord = read_json(
+        &dir.path()
+            .join("jobs/done")
+            .join(format!("{}.json", iso.id)),
+    )
+    .unwrap();
     assert_eq!(iso_record.spec.isolated, Some(true));
     assert!(
         admit(
@@ -1229,10 +1218,7 @@ fn shared_jobs_admit_by_resources_and_backfill() {
 fn exclusive_waits_for_an_empty_quiet_cooled_rig_and_blocks_the_line() {
     // The ISOLATED contract (the verbatim old plain-exclusive rule). The
     // lending default is pinned separately in the utilization_* tests.
-    let queue = [
-        isolated_job("x", 1.0),
-        job("s", Lane::Shared, 1.0),
-    ];
+    let queue = [isolated_job("x", 1.0), job("s", Lane::Shared, 1.0)];
     let idle = capacity(16.0, 0.0);
     assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["x"]);
     assert!(
@@ -1249,10 +1235,7 @@ fn exclusive_waits_for_an_empty_quiet_cooled_rig_and_blocks_the_line() {
         "waits for running jobs to drain"
     );
     // A shared job AHEAD of the isolated one may still start.
-    let queue = [
-        job("s", Lane::Shared, 1.0),
-        isolated_job("x", 1.0),
-    ];
+    let queue = [job("s", Lane::Shared, 1.0), isolated_job("x", 1.0)];
     assert_eq!(admit(&queue, &[], &idle, true, true, &NO_QUOTAS), vec!["s"]);
     // While an ISOLATED exclusive job runs, nothing else does.
     let running = [isolated_job("x0", 1.0)];
@@ -3968,7 +3951,7 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
             executor_pid: std::process::id(),
             child_pid: None,
             co_tenants_peak: None,
-        started_at: now(),
+            started_at: now(),
             ended_at: None,
             outcome: None,
             exit_code: None,
@@ -4494,26 +4477,202 @@ fn i144_demote_preserves_the_base_estimate_and_restore_clears_it() {
 
     // The boss demote: est rewritten to the 24h days-tier target. The
     // honest 4h must survive in base_est_secs (the est-loss fix).
-    room.set_job("q-dem", Some(crate::jobs::TIER_DAYS_SECS), None, &SeatReclass::default())
-        .unwrap();
+    room.set_job(
+        "q-dem",
+        Some(crate::jobs::TIER_DAYS_SECS),
+        None,
+        &SeatReclass::default(),
+    )
+    .unwrap();
     let demoted = read();
     assert_eq!(demoted.est_secs, Some(crate::jobs::TIER_DAYS_SECS));
-    assert_eq!(demoted.base_est_secs, Some(4 * 3600), "the honest estimate survives the demote");
+    assert_eq!(
+        demoted.base_est_secs,
+        Some(4 * 3600),
+        "the honest estimate survives the demote"
+    );
 
     // A second re-tier keeps the EARLIEST base (no chains of lost bases).
-    room.set_job("q-dem", Some(crate::jobs::TIER_DAYS_SECS + 3600), None, &SeatReclass::default())
-        .unwrap();
+    room.set_job(
+        "q-dem",
+        Some(crate::jobs::TIER_DAYS_SECS + 3600),
+        None,
+        &SeatReclass::default(),
+    )
+    .unwrap();
     assert_eq!(read().base_est_secs, Some(4 * 3600));
 
     // The de-jam restore (rig set --est back to the honest value) clears
     // the demote marker.
-    room.set_job("q-dem", Some(4 * 3600), None, &SeatReclass::default()).unwrap();
+    room.set_job("q-dem", Some(4 * 3600), None, &SeatReclass::default())
+        .unwrap();
     let restored = read();
     assert_eq!(restored.est_secs, Some(4 * 3600));
-    assert_eq!(restored.base_est_secs, None, "a restore below the days boundary clears the marker");
+    assert_eq!(
+        restored.base_est_secs, None,
+        "a restore below the days boundary clears the marker"
+    );
 
     // A plain re-tier below the boundary never created a marker in the
     // first place.
-    room.set_job("q-dem", Some(1800), None, &SeatReclass::default()).unwrap();
+    room.set_job("q-dem", Some(1800), None, &SeatReclass::default())
+        .unwrap();
     assert_eq!(read().base_est_secs, None);
+}
+
+// ── sprint!548 ───────────────────────────────────────────────────────
+
+#[test]
+fn utilization_an_isolated_exclusive_waits_behind_a_running_shared() {
+    // sprint!548 T1's literal fixture, post-flip vocabulary: the ISOLATED
+    // exclusive is the only seat that waits for the Shared lane to empty.
+    // A running shared job holds the box, so the queued isolated head —
+    // and everything behind it — waits for the shared job's end notice.
+    let running = [job("s1", Lane::Shared, 5.0)];
+    let queue = [isolated_job("x1", 5.0), job("a", Lane::Shared, 5.0)];
+    assert!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        )
+        .is_empty(),
+        "an isolated queued exclusive behind a running shared waits; nothing starts"
+    );
+    // The lending default deliberately does NOT wait (owner decree
+    // 2026-12-17): it starts into the reserve beside the shared job and
+    // the shared queue keeps flowing.
+    let queue = [lend_job("x1", 5.0), job("a", Lane::Shared, 5.0)];
+    assert_eq!(
+        admit(
+            &queue,
+            &running,
+            &capacity(30.0, 0.0),
+            true,
+            true,
+            &NO_QUOTAS
+        ),
+        vec!["x1", "a"],
+        "a lending exclusive starts beside the running shared"
+    );
+}
+
+#[test]
+fn cancel_as_overrides_an_unbound_identity() {
+    // sprint!548 T2 — a console lane has no bound identity: without the
+    // override the actor would read the bare `unknown`. `--as` names the
+    // caller, and the name rides the same inbox@rig shape a bound
+    // identity gets.
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    let spec = job("01ca5000000000000000000000000001", Lane::Exclusive, 0.0);
+    let record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: std::process::id(),
+        child_pid: None,
+        co_tenants_peak: None,
+        started_at: now(),
+        ended_at: None,
+        outcome: None,
+        exit_code: None,
+        poisoned: Vec::new(),
+        cancel_actor: None,
+        poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        misclassification_hint: None,
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    write_json(&running.join(format!("{}.json", spec.id)), &record).unwrap();
+    let verdict = room
+        .cancel_job_as(&spec.id, Some("lane7"))
+        .expect("an --as cancel lands");
+    assert!(verdict.contains("lane7@amo"), "{verdict}");
+    let sidecar: super::CancelActor = read_json(&running.join(format!("{}.cancel.actor", spec.id)))
+        .expect("the actor sidecar exists beside the marker");
+    assert_eq!(sidecar.name, "lane7@amo");
+    assert_eq!(sidecar.how, "cli");
+}
+
+#[test]
+fn cancel_as_refuses_an_invalid_inbox_name() {
+    // The override rides the inbox-name guard: a junk --as is refused at
+    // the CLI seam, never recorded as a mangled actor name.
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let error = room
+        .cancel_job_as("01ca5000000000000000000000000002", Some("bad name!"))
+        .expect_err("an invalid --as name is refused");
+    assert!(error.to_string().contains("invalid name"), "{error}");
+}
+
+#[test]
+fn rig_log_names_the_canceller_when_the_record_carries_one() {
+    // sprint!548 T2 — the attribution is readable from `rig log`, not only
+    // from the end mail. Silent when no record or no actor: the trailer
+    // never invents an attribution.
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let done = dir.path().join("jobs/done");
+    fs::create_dir_all(&done).unwrap();
+    fs::create_dir_all(room.jobs_dir("logs")).unwrap();
+    let spec = job("01ca5000000000000000000000000003", Lane::Exclusive, 0.0);
+    fs::write(
+        room.jobs_dir("logs").join(format!("{}.log", spec.id)),
+        "step 1\nstep 2\n",
+    )
+    .unwrap();
+    let mut record = JobRecord {
+        spec: spec.clone(),
+        executor_pid: std::process::id(),
+        child_pid: None,
+        co_tenants_peak: None,
+        started_at: now(),
+        ended_at: Some(now()),
+        outcome: Some("cancelled".into()),
+        exit_code: None,
+        poisoned: Vec::new(),
+        cancel_actor: Some(super::CancelActor {
+            name: "zed-canceller@bmo".into(),
+            how: "cli".into(),
+            at: Some(now()),
+        }),
+        poison_last_seen: None,
+        poison_first_at: None,
+        decide_kept: false,
+        poison_blips: Vec::new(),
+        poison_tolerated: Vec::new(),
+        vm_exempt: Vec::new(),
+        vm_shared: Vec::new(),
+        misclassification_hint: None,
+        environment: None,
+        measured: None,
+        verify_outcome: None,
+    };
+    write_json(&done.join(format!("{}.json", spec.id)), &record).unwrap();
+    let log = room.job_log(&spec.id, 40).unwrap();
+    assert!(log.contains("step 2"), "{log}");
+    assert!(
+        log.contains("CANCELLED BY: zed-canceller@bmo (cli)"),
+        "{log}"
+    );
+    // No actor -> no trailer, never an invented one.
+    record.cancel_actor = None;
+    write_json(&done.join(format!("{}.json", spec.id)), &record).unwrap();
+    let plain = room.job_log(&spec.id, 40).unwrap();
+    assert!(!plain.contains("CANCELLED BY"), "{plain}");
 }
