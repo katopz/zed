@@ -50,10 +50,27 @@ delivery). Its stop and fork gates use only the other threads’ count.
 At 04:18:42 and 04:23:12 UTC the same session was admitted at 2/3 and
 reached decide_with_llm. This is the below-cap control for the parked events.
 
-The DMG job e3fa9eef names `89215ae9`, which includes both earlier fixes
-but lacks `92abd3f853`. Its operator received a request to include 142.
-Verify the actual embedded SHA against the fix before runtime testing.
+The operator retired unstarted DMG job e3fa9eef and queued replacement
+`1e27c289` against `83367956b3`. Git confirms this descends from
+`92abd3f853` with an identical crates tree. The build uses the checkout
+at launch. Verify the actual embedded SHA with
+`git merge-base --is-ancestor 92abd3f853 "$built_sha"` before testing.
 Do not swap the bundle while sessions are active (see .docs/034).
+
+Use a fresh Codex session on the verified build. Set SESSION_ID to its full
+ID. This journal check requires at least one matching 3/3 decision and fails
+on any matching refusal. Also confirm normal decision handling in Zed.log.
+
+```sh
+awk -F '\t' -v id="${SESSION_ID:?}" '
+$2 == "stop" && $5 == id && $4 ~ /^threads: 3 active .* \/ cap 3( |$)/ && $6 ~ /^applicant=External( |$)/ {
+    print $1, $3
+    seen++
+    if ($3 != "admitted") bad++
+}
+END { exit (!seen || bad) }
+' "$HOME/.agent-mail/continuation_census.log"
+```
 
 At 6c583cf7fa, agent_mail/src/census.rs partitions other threads by PriceClass.
 In crates/agent_ui/src/auto_prompt/continuation_cap.rs, gate_view omits the
