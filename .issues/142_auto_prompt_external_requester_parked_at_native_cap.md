@@ -1,5 +1,6 @@
 # 142 — Native continuation cap parks Codex before auto_prompt can decide
-**Status:** OPEN · 2026-12-17 · Zed agent UI · follows 124, 127 and 138
+**Status:** IN PROGRESS · 2026-12-17 · Zed agent UI · follows 124, 127 and 138
+**Claimed:** codex-142, 1797481144, expires 2026-12-19T04:19:04Z
 
 ## Observed on m3
 
