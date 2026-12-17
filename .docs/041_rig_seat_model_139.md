@@ -85,6 +85,18 @@ Tests: `utilization_lending_exclusives_fill_their_seats`,
 `drain_horizon_backfills_jobs_that_finish_before_the_running_set` (+3
 re-pinned lane-serialization asserts). 356/356 lib.
 
+Deploy (2026-12-17 23:3xZ, zed-53@amo): agent-mail rebuilt and swapped on
+all four rigs — amo/bmo/m3 one arm64 build at `8a3b094432` (5669656 B,
+atomic `.new`+`mv`; m3 previous kept as `agent-mail.prev-r3`); 4090 native
+build at `bfdea38548` via rig job `858ef6ae` (`cargo +1.98.1 build --release
+--target-dir E:/zed-target-agentmail`, 6227456 B), swapped by renaming the
+running exe to `agent-mail.prev-r3.exe` (Windows allows renaming a running
+image, so supervising runners/hooks kept running). Trap: the pre-fix 4090
+binary spawned a `NAME=VALUE` argv prefix as the program (os error 123) — use
+cargo flags, not env prefixes, for 4090 jobs. The stale 04:34Z
+`agent-mail.new.exe` stage there predates dd101689ec: never swap it in.
+Zed Dev app rebuild (panel wording) = amo rig job `f6af52a6`.
+
 ## What shipped
 
 `crates/agent_mail` admission + spawn + CLI (commits `c4d2d44a31` impl, `4bcc98988f`/`74e13ecc8d`/`a338b4965c` records; binaries swapped bin-only atomic-rename on amo + bmo, 2026-12-15):
