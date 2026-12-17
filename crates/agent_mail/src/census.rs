@@ -184,6 +184,11 @@ impl Census {
         at_or_over_cap(self.active_count(), self.cap)
     }
 
+    /// The census counts other threads. Only a priced applicant needs a slot.
+    pub fn blocks_continuation(&self, applicant: PriceClass) -> bool {
+        applicant == PriceClass::Priced && self.at_or_over_cap()
+    }
+
     /// The census line a handoff carries in its provenance block.
     pub fn provenance_line(&self) -> String {
         let line = provenance_line(self.active_count(), self.dormant_count(), self.cap);
@@ -325,6 +330,24 @@ mod tests {
         assert_eq!(PriceClass::of(false, false), PriceClass::External);
         assert_eq!(PriceClass::of(true, true), PriceClass::Subagent);
         assert_eq!(PriceClass::of(true, false), PriceClass::Subagent);
+    }
+
+    #[test]
+    fn continuation_admission_prices_the_applicant_separately() {
+        for (active, cap, blocks_native) in
+            [(2, 3, false), (3, 3, true), (4, 3, true), (4, 0, false)]
+        {
+            let others = (0..active)
+                .map(|i| armed(&format!("native-{i}"), generating()))
+                .collect();
+            let census = Census::new(others, cap, 0);
+            assert_eq!(
+                census.blocks_continuation(PriceClass::Priced),
+                blocks_native
+            );
+            assert!(!census.blocks_continuation(PriceClass::External));
+            assert!(!census.blocks_continuation(PriceClass::Subagent));
+        }
     }
 
     #[test]

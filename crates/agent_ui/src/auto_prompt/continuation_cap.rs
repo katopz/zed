@@ -118,6 +118,17 @@ pub(crate) fn arm_signals(thread_view: &Entity<ThreadView>, cx: &App) -> ArmSign
     }
 }
 
+fn price_class(thread: &acp_thread::AcpThread) -> PriceClass {
+    PriceClass::of(
+        thread.parent_session_id().is_some(),
+        thread
+            .connection()
+            .clone()
+            .downcast::<agent::NativeAgentConnection>()
+            .is_some(),
+    )
+}
+
 pub(crate) fn armed_thread(
     thread_view: &Entity<ThreadView>,
     window: u64,
@@ -129,13 +140,7 @@ pub(crate) fn armed_thread(
     }
     let view = thread_view.read(cx);
     let thread = view.thread.read(cx);
-    // Issue 138: classified here, partitioned by `Census::new` — subagents
-    // reach a conversation view only through future layout changes, and the
-    // price law must not depend on that structure.
-    let class = PriceClass::of(
-        thread.parent_session_id().is_some(),
-        view.as_native_connection(cx).is_some(),
-    );
+    let class = price_class(thread);
     Some(ArmedThread {
         session: thread.session_id().to_string(),
         title: thread
@@ -200,16 +205,27 @@ pub(super) fn journal_in_background(
 struct GateView {
     census: Census,
     breakdown: String,
+    blocked: bool,
 }
 
-fn gate_view(conversation_view: &ConversationView, skip_view: EntityId, cx: &App) -> GateView {
+fn gate_view(
+    conversation_view: &ConversationView,
+    skip_view: EntityId,
+    applicant: PriceClass,
+    cx: &App,
+) -> GateView {
     let census = Census::new(
         others_armed(conversation_view, skip_view, cx),
         auto_prompt::continuation_cap(),
         chrono::Utc::now().timestamp(),
     );
-    let breakdown = census.breakdown();
-    GateView { census, breakdown }
+    let breakdown = format!("applicant={applicant:?} {}", census.breakdown());
+    let blocked = census.blocks_continuation(applicant);
+    GateView {
+        census,
+        breakdown,
+        blocked,
+    }
 }
 
 /// Stop-time gate: at the cap, an automatic stop parks instead of deciding,
@@ -235,10 +251,11 @@ pub(super) fn park_stop_over_cap(
     if in_overflow {
         return false;
     }
-    let view = gate_view(conversation_view, cx.entity().entity_id(), cx);
+    let applicant = price_class(thread.read(cx));
+    let view = gate_view(conversation_view, cx.entity().entity_id(), applicant, cx);
     let census_line = view.census.provenance_line();
     let session_id = thread.read(cx).session_id().to_string();
-    if !view.census.at_or_over_cap() {
+    if !view.blocked {
         journal_in_background(
             "stop",
             "admitted",
@@ -287,7 +304,7 @@ pub(super) struct ForkAdmission {
 }
 
 /// Fork gate: the successor is always created (refusing would strand the
-/// handoff and drop the Summary), but at the cap it is created with auto
+/// handoff and drop the Summary), but a priced fork at capacity has auto
 /// prompt off and not submitted, under a banner saying why; the sweep
 /// resubmits it once the box is under the cap ([`recovery_target`]). Manual
 /// forks are explicit human intent and bypass the gate.
@@ -297,9 +314,16 @@ pub(super) fn fork_admission(
     is_manual: bool,
     cx: &mut gpui::Context<ConversationView>,
 ) -> ForkAdmission {
-    let view = gate_view(conversation_view, cx.entity().entity_id(), cx);
+    // A delayed fork must never borrow an unrelated view's exemption.
+    let applicant = conversation_view
+        .active_thread()
+        .map(|view| view.read(cx).thread.read(cx))
+        .filter(|thread| thread.session_id() == from_session_id)
+        .map(price_class)
+        .unwrap_or(PriceClass::Priced);
+    let view = gate_view(conversation_view, cx.entity().entity_id(), applicant, cx);
     let census_line = view.census.provenance_line();
-    let blocked = !is_manual && view.census.at_or_over_cap();
+    let blocked = !is_manual && view.blocked;
     let banner = blocked.then(|| {
         format!(
             "{BLOCKED_BANNER_PREFIX} {} active ≥ cap {} — queued.** \
@@ -574,16 +598,13 @@ fn sweep(census: &Census, cx: &mut App) {
     }
 }
 
-/// A blocked successor to resubmit this tick: under the cap, the oldest
+/// A blocked successor to resubmit this tick: the oldest eligible
 /// never-sent thread whose editor still holds the blocked banner. One per
 /// tick, so each resubmission sees a fresh census.
 fn recovery_target(
     census: &Census,
     cx: &App,
 ) -> Option<(Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
-    if census.cap > 0 && census.at_or_over_cap() {
-        return None;
-    }
     all_thread_views(cx)
         .into_iter()
         .find(|(_, thread_view, _, _)| {
@@ -596,6 +617,7 @@ fn recovery_target(
                     .text(cx)
                     .trim_start()
                     .starts_with(BLOCKED_BANNER_PREFIX)
+                && !census.blocks_continuation(price_class(thread_view.thread.read(cx)))
         })
         .map(|(_, thread_view, panel, window)| (thread_view, panel, window))
 }
