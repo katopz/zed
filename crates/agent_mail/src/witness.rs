@@ -262,8 +262,33 @@ mod tests {
                 "a",
             ],
         );
-        let head = git(root, &["rev-parse", "--short=8", "HEAD"]);
-        let head = head.trim();
+        // `cited_shas` skips digit-only (and letter-only) tokens by design,
+        // and ~2.3% of 8-char hashes are digit-only — re-commit until the
+        // head is citable (runs in the same second share the hash, so the
+        // flake clustered).
+        let mut head = git(root, &["rev-parse", "--short=8", "HEAD"]).trim().to_string();
+        let mut attempt = 0;
+        while cited_shas(&head).is_empty() {
+            attempt += 1;
+            let message = format!("a{attempt}");
+            git(
+                root,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "--amend",
+                    "--allow-empty",
+                    "-m",
+                    &message,
+                ],
+            );
+            head = git(root, &["rev-parse", "--short=8", "HEAD"]).trim().to_string();
+        }
+        let head = head.as_str();
         // A fake remote-tracking ref makes HEAD "pushed".
         git(root, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
         // origin/HEAD shortens to a bare `origin`; it must not list as a branch.
