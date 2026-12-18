@@ -659,6 +659,35 @@ pub struct JobLine {
     pub gpu_serial: bool,
 }
 
+impl JobLine {
+    /// The honest duration: the pre-demote estimate when the low-priority
+    /// decree rewrote `est_secs` to the days-tier placeholder (issue 144).
+    pub fn honest_est_secs(&self) -> Option<u64> {
+        honest_est_secs(self.est_secs, self.base_est_secs)
+    }
+
+    /// A RUNNING job past its honest estimate (see [`overran`]).
+    pub fn overran(&self) -> bool {
+        self.minutes
+            .is_some_and(|minutes| overran(minutes, self.honest_est_secs()))
+    }
+}
+
+/// See [`JobLine::honest_est_secs`]. A demote never changes how long the
+/// work takes, so overrun checks read the base estimate when one exists —
+/// the 2026-12-18 bmo seat sat 53 min past its real 4h behind a "3d" label.
+pub fn honest_est_secs(est_secs: Option<u64>, base_est_secs: Option<u64>) -> Option<u64> {
+    base_est_secs.or(est_secs)
+}
+
+/// Whether `elapsed_minutes` of running exceeds the honest estimate.
+/// Un-estimated jobs never overrun (no proposal to exceed).
+pub fn overran(elapsed_minutes: i64, honest_est_secs: Option<u64>) -> bool {
+    honest_est_secs.is_some_and(|secs| {
+        elapsed_minutes.saturating_mul(60) > i64::try_from(secs).unwrap_or(i64::MAX)
+    })
+}
+
 pub struct JobSummary {
     pub running: Vec<JobLine>,
     pub queued: Vec<JobLine>,
@@ -3985,7 +4014,7 @@ impl Mailroom {
             summary.running.push(JobLine {
                 id: record.spec.id.clone(),
                 text: format!(
-                    "{} {} {} min{} · {}{} · for {}{}{}",
+                    "{} {} {} min{} · {}{} · for {}{}{}{}",
                     short(&record.spec.id),
                     seat_label(&record.spec),
                     elapsed,
@@ -4005,6 +4034,12 @@ impl Mailroom {
                     match record.misclassification_hint {
                         Some(_) => " · HINT low-cpu (see log)",
                         None => "",
+                    },
+                    match honest_est_secs(record.spec.est_secs, record.spec.base_est_secs)
+                        .filter(|secs| overran(elapsed, Some(*secs)))
+                    {
+                        Some(secs) => format!(" · OVER EST (real {})", format_secs(secs)),
+                        None => String::new(),
                     },
                 ),
                 title: Some(record.spec.title.clone()),

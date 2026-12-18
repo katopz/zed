@@ -571,21 +571,23 @@ impl RigPanel {
             meta.push((lane.clone(), Color::Muted));
         }
         if let Some(est_secs) = job.est_secs {
+            let demoted = match job.base_est_secs {
+                Some(base) => format!(" (real {})", agent_mail::jobs::format_secs(base)),
+                None => String::new(),
+            };
             meta.push((
                 format!(
-                    "{} · est {}",
+                    "{} · est {}{demoted}",
                     agent_mail::jobs::job_tier(job.est_secs).as_str(),
                     agent_mail::jobs::format_secs(est_secs)
                 ),
                 Color::Muted,
             ));
-            // Real time used vs the proposal: past the estimate on a running
-            // job is the boss's earliest signal to re-tier or cancel it.
-            if running
-                && job
-                    .minutes
-                    .is_some_and(|minutes| minutes.saturating_mul(60) > est_secs as i64)
-            {
+            // Real time used vs the HONEST estimate (a low-priority demote
+            // only re-tiers the queue, the work takes as long as before):
+            // past it on a running job is the boss's earliest signal to
+            // re-tier or cancel it.
+            if running && job.overran() {
                 meta.push(("over est".to_string(), Color::Warning));
             }
         } else {

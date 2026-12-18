@@ -820,6 +820,49 @@ pub fn detect<'a>(
         });
     }
 
+    // 2026-12-18 bmo: an isolated seat ran 53 min past its REAL 4h estimate
+    // (labelled "3d" by the low-priority demote) at ~0% CPU — every leg had
+    // failed at start — while two jobs waited behind the frozen box. The
+    // seat's timeout is the backstop; this is the earlier, judged signal:
+    // a woken agent reads the log and cancels only on dead-run evidence.
+    for (rig, probe) in online {
+        let overrun = overrun_isolated_jobs(probe);
+        if overrun.is_empty() {
+            continue;
+        }
+        let listed = overrun
+            .iter()
+            .map(|job| {
+                format!(
+                    "{} \"{}\" ({} min, real est {}, for {})",
+                    job.id,
+                    job.title.as_deref().unwrap_or("?"),
+                    job.minutes.unwrap_or(0),
+                    job.honest_est_secs()
+                        .map(crate::jobs::format_secs)
+                        .unwrap_or_else(|| "-".into()),
+                    job.notify.as_deref().unwrap_or("-"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut ids: Vec<&str> = overrun.iter().map(|job| job.id.as_str()).collect();
+        ids.sort_unstable();
+        incidents.push(Incident {
+            fingerprint: format!("boss:overrun:{rig}"),
+            detail: format!(
+                "{rig} is frozen by isolated seat(s) past their real estimate with {} job(s) \
+                 queued behind: {listed}. Read `agent-mail rig log {rig} <id>`: if the run \
+                 is dead (failed legs, no progress, waiting on a peer nobody booked), cancel \
+                 with `agent-mail rig cancel {rig} <id> --as boss` and mail the owner the \
+                 evidence; if it is progressing, mail the owner to `rig set --est` honestly",
+                probe.queued.len(),
+            ),
+            min_ticks: BOSS_MIN_TICKS,
+            reset_key: Some(format!("{}:{}", ids.len(), ids.join(","))),
+        });
+    }
+
     // Stale mail with a live Zed somewhere is the boss's to handle; with no
     // Zed at all, the rig's `zed-wake` job owns it.
     if local_live_agents && !stale_mail.is_empty() {
@@ -880,6 +923,22 @@ pub fn starved_jobs(probe: &RigProbe) -> Vec<&crate::jobs::JobLine> {
                 isolated_ahead = true;
             }
             crate::jobs::starves_while_not_quiet(job, isolated_ahead)
+        })
+        .collect()
+}
+
+/// Running ISOLATED seats past their honest estimate while work queues
+/// behind them — an isolated seat freezes the whole box, so its overrun
+/// costs every queued job. Lending seats and an empty queue never fire.
+pub fn overrun_isolated_jobs(probe: &RigProbe) -> Vec<&crate::jobs::JobLine> {
+    if probe.queued.is_empty() {
+        return Vec::new();
+    }
+    probe
+        .running
+        .iter()
+        .filter(|job| {
+            job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true) && job.overran()
         })
         .collect()
 }
@@ -1001,6 +1060,38 @@ mod tests {
         // 7200 (exactly 2 h) is not strictly above; 86400 (exactly 24 h) is
         // already days-tier; both are excluded.
         assert_eq!(picked, ["plain-6h", "edge-24h"]);
+    }
+
+    /// The 2026-12-18 bmo shape: an isolated seat demoted to "3d" (real
+    /// 4h) at 293 min with two jobs queued behind it fires; the same seat
+    /// inside its real estimate, a lending seat, an un-estimated seat, or
+    /// an empty queue never does.
+    #[test]
+    fn overrun_isolated_jobs_reads_the_honest_estimate() {
+        let p = probe(
+            r#"{"rig":"bmo","os":"macos","at":"","cores":30,"quiet":false,
+                "running":[
+                  {"id":"iso-over","text":"","lane":"Exclusive","isolated":true,"minutes":293,"est_secs":259200,"base_est_secs":14400,"notify":"a@amo"},
+                  {"id":"iso-inside","text":"","lane":"Exclusive","isolated":true,"minutes":200,"est_secs":259200,"base_est_secs":14400},
+                  {"id":"lend-over","text":"","lane":"Exclusive","isolated":false,"minutes":293,"est_secs":3600},
+                  {"id":"iso-no-est","text":"","lane":"Exclusive","isolated":true,"minutes":9999}],
+                "queued":[
+                  {"id":"q1","text":"","lane":"Exclusive","position":1,"est_secs":3600}]}"#,
+        );
+        let picked = overrun_isolated_jobs(&p)
+            .iter()
+            .map(|job| job.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(picked, ["iso-over"]);
+        let idle = probe(
+            r#"{"rig":"bmo","os":"macos","at":"","cores":30,"quiet":false,
+                "running":[
+                  {"id":"iso-over","text":"","lane":"Exclusive","isolated":true,"minutes":293,"est_secs":14400}]}"#,
+        );
+        assert!(
+            overrun_isolated_jobs(&idle).is_empty(),
+            "nothing waits behind it"
+        );
     }
 
     #[test]
