@@ -97,6 +97,8 @@ cargo flags, not env prefixes, for 4090 jobs. The stale 04:34Z
 `agent-mail.new.exe` stage there predates dd101689ec: never swap it in.
 Zed Dev app: r1 `f6af52a6` died on a develop build break (`c99c2fe957` made `JobAction::Cancel` a struct variant; rig_panel fixed in `6dfa27145d`); r2 `490e1fe8` built + installed the bundle from `cf2b089341` (carries the seat wording and `OVER EST (real …)`; its exit 1 is the known cosmetic `mv … dmg/` line, which skipped the chained swap); hot-swap job `c2dc6` relaunched Zed Dev 2026-12-18 09:30 local (pid 6919), 3/3 recent threads resumed, 18 resume on their next mail (issue 099). Chain the swap with `;` or a separate job, never `&&` after `bundle-mac -i`.
 
+4090 Desktop zed.exe (2026-12-18 04:5xZ, zed-9d@amo, handoff from zed-5d): rig job `dd7f3d59` built `zed.exe` release at the develop tip of `faa4e23a5f` (74m40s, exit 0; carries the seat wording, `OVER EST (real …)` and the rig_panel fix); the running image was renamed to `Desktop\zed.prev.exe` (377102336 B, 2026-11-24 build) and the new one copied to `Desktop\zed.exe` (379834368 B, marker verified); running Zed pid 14876 left untouched — the owner relaunches; `E:\zed-target-zedexe` removed (E: 223 GB free). Does not yet carry issue 143 (`dae699f489`).
+
 ## Addendum — overrun reads the honest estimate; boss:overrun (2026-12-18)
 
 bmo incident: isolated seat `3c79b598` (riir-infer i1327 r4) held the box
