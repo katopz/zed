@@ -113,6 +113,20 @@ impl RouteInputs {
     }
 }
 
+impl RouteInputs {
+    /// The provider an automatic overflow successor of a `source` thread
+    /// runs on: the best-ranked provider that is `available` on this box
+    /// (the source always is), so a GLM chain moves to Codex or Claude while
+    /// they are under the threshold, and a spent Codex chain falls through.
+    pub fn successor(&self, source: Provider, available: impl Fn(Provider) -> bool) -> Provider {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| *provider == source || available(*provider))
+            .min_by_key(|provider| self.rank(*provider))
+            .unwrap_or(source)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +235,48 @@ mod tests {
         assert_eq!(
             read_fresh_usage(dir.path(), 1_001 + USAGE_SNAPSHOT_MAX_AGE_SECS),
             None
+        );
+    }
+
+    #[test]
+    fn an_overflow_successor_follows_codex_then_claude_then_glm() {
+        let everywhere = |_: Provider| true;
+        let both_under = RouteInputs {
+            usage: usage(Some(0.52), Some(0.59)),
+            census: None,
+        };
+        assert_eq!(
+            both_under.successor(Provider::Glm, everywhere),
+            Provider::Codex
+        );
+        let codex_spent = RouteInputs {
+            usage: usage(Some(0.61), Some(0.59)),
+            census: None,
+        };
+        assert_eq!(
+            codex_spent.successor(Provider::Glm, everywhere),
+            Provider::Claude
+        );
+        assert_eq!(
+            codex_spent.successor(Provider::Codex, everywhere),
+            Provider::Claude
+        );
+        let both_spent = RouteInputs {
+            usage: usage(Some(0.9), Some(0.9)),
+            census: None,
+        };
+        assert_eq!(
+            both_spent.successor(Provider::Codex, everywhere),
+            Provider::Glm
+        );
+        // No reading = not eligible: the chain stays where it is.
+        let unknown = RouteInputs::default();
+        assert_eq!(unknown.successor(Provider::Glm, everywhere), Provider::Glm);
+        // A provider not installed on this box is never picked.
+        let no_codex = |provider: Provider| provider != Provider::Codex;
+        assert_eq!(
+            both_under.successor(Provider::Glm, no_codex),
+            Provider::Claude
         );
     }
 }

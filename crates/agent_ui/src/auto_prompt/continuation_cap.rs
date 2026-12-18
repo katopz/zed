@@ -327,15 +327,20 @@ pub(super) fn fork_admission(
     conversation_view: &ConversationView,
     from_session_id: &acp::SessionId,
     is_manual: bool,
+    successor: Option<Provider>,
     cx: &mut gpui::Context<ConversationView>,
 ) -> ForkAdmission {
+    // A rerouted successor is admitted against the lane it will bill.
     // A delayed fork must never borrow an unrelated view's exemption.
-    let applicant = conversation_view
-        .active_thread()
-        .map(|view| view.read(cx).thread.read(cx))
-        .filter(|thread| thread.session_id() == from_session_id)
-        .map(price_class)
-        .unwrap_or(PriceClass::Priced);
+    let applicant = match successor {
+        Some(provider) => PriceClass::of(false, Some(provider)),
+        None => conversation_view
+            .active_thread()
+            .map(|view| view.read(cx).thread.read(cx))
+            .filter(|thread| thread.session_id() == from_session_id)
+            .map(price_class)
+            .unwrap_or(PriceClass::Priced),
+    };
     let view = gate_view(conversation_view, cx.entity().entity_id(), applicant, cx);
     let census_line = view.census.provenance_line();
     let blocked = !is_manual && view.blocked;
@@ -371,6 +376,41 @@ pub(super) fn fork_admission(
         census_line,
         banner,
     }
+}
+
+/// Issue 143 follow-up: an automatic overflow successor runs on the best
+/// provider by the `*@rig` route (Codex, then Claude while under 60 % with
+/// lane room, then GLM), not blindly on its source's agent — otherwise every
+/// GLM chain stays GLM forever. `None` keeps the source agent: manual forks
+/// (human intent), subagents, unpriced agents, or the source already best.
+pub(super) fn successor_provider(
+    conversation_view: &ConversationView,
+    from_session_id: &acp::SessionId,
+    is_manual: bool,
+    available: impl Fn(Provider) -> bool,
+    cx: &mut gpui::Context<ConversationView>,
+) -> Option<Provider> {
+    if is_manual {
+        return None;
+    }
+    let source = conversation_view
+        .active_thread()
+        .map(|view| view.read(cx).thread.read(cx))
+        .filter(|thread| {
+            thread.session_id() == from_session_id && thread.parent_session_id().is_none()
+        })
+        .and_then(thread_provider)?;
+    let census = Census::new(
+        others_armed(conversation_view, cx.entity().entity_id(), cx),
+        auto_prompt::continuation_cap(),
+        chrono::Utc::now().timestamp(),
+    );
+    let inputs = agent_mail::provider_route::RouteInputs {
+        usage: Some(provider_usage(cx)),
+        census: Some(census),
+    };
+    let successor = inputs.successor(source, available);
+    (successor != source).then_some(successor)
 }
 
 /// Issue 141 owner law: a thread holding a pending scheduled wake (the

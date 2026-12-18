@@ -962,10 +962,34 @@ pub(crate) fn dispatch_action_with_attempts(
 
     // Issue 124: the continuation cap. Past the stream cap (which only
     // delays), this gate decides whether the successor may run at all.
+    let installed_agents: Vec<project::AgentId> = conversation_view
+        .workspace()
+        .upgrade()
+        .map(|workspace| {
+            let store = workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .agent_server_store()
+                .clone();
+            store.read(cx).external_agents().cloned().collect()
+        })
+        .unwrap_or_default();
+    let successor = continuation_cap::successor_provider(
+        conversation_view,
+        &action.from_session_id,
+        action.focus_new_thread,
+        |provider| match successor_agent_id(provider) {
+            Some(id) => installed_agents.iter().any(|known| known.0.as_ref() == id),
+            None => true,
+        },
+        cx,
+    );
     let admission = continuation_cap::fork_admission(
         conversation_view,
         &action.from_session_id,
         action.focus_new_thread,
+        successor,
         cx,
     );
 
@@ -1001,7 +1025,24 @@ pub(crate) fn dispatch_action_with_attempts(
     // GLM/native-agent conversation can silently continue as a Claude Code
     // (or any other ACP) agent thread if the user last looked at one of
     // those elsewhere in the panel.
-    let source_agent = conversation_view.agent_key().clone();
+    //
+    // Issue 143 follow-up: the one exception is an automatic successor the
+    // provider route moved to Codex or Claude (`successor` above).
+    let source_agent = match successor {
+        Some(provider) => {
+            log::info!(
+                "[auto_prompt] dispatch_action: successor of {:?} routed to {provider:?} (issue 143)",
+                action.from_session_id
+            );
+            match successor_agent_id(provider) {
+                Some(id) => crate::Agent::Custom {
+                    id: project::AgentId(id.into()),
+                },
+                None => crate::Agent::NativeAgent,
+            }
+        }
+        None => conversation_view.agent_key().clone(),
+    };
 
     // Create the new thread directly via AgentPanel instead of dispatching
     // a GPUI action. window.dispatch_action is unreliable when the user is
@@ -1157,6 +1198,16 @@ pub(crate) fn dispatch_action_with_attempts(
 
     log::info!("[auto_prompt] dispatch_action: new thread creation deferred");
     false
+}
+
+/// The external agent a routed successor runs on; `None` = the native
+/// (GLM) agent, which is always installed.
+fn successor_agent_id(provider: agent_mail::census::Provider) -> Option<&'static str> {
+    match provider {
+        agent_mail::census::Provider::Codex => Some(agent_servers::CODEX_ID),
+        agent_mail::census::Provider::Claude => Some(CLAUDE_AGENT_ID),
+        agent_mail::census::Provider::Glm => None,
+    }
 }
 
 /// Issue 102: the dying thread's unread mail, claimed into the handoff so
