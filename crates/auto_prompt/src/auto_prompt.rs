@@ -508,6 +508,19 @@ pub fn publish_census(census: &agent_mail::census::Census) {
     }
 }
 
+/// Issue 143: publishes the Codex/Claude usage readings the `*@rig` router
+/// prefers providers by, beside the census snapshot.
+pub fn publish_provider_usage(usage: &agent_mail::provider_route::ProviderUsage) {
+    if running_in_test_binary() {
+        return;
+    }
+    let result = agent_mail::Mailroom::from_env()
+        .and_then(|mailroom| agent_mail::provider_route::write_usage(mailroom.home(), usage));
+    if let Err(error) = result {
+        log::warn!("[auto_prompt] provider usage write failed: {error:#}");
+    }
+}
+
 /// Issue 124: an automatic stop parked because the box was at its
 /// continuation cap. Recorded as a false stop so the boss re-fires the open
 /// work once the census drops.

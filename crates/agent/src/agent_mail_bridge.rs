@@ -632,7 +632,11 @@ impl AgentMailState {
                                     &home,
                                     chrono::Utc::now().timestamp(),
                                 )
-                                .is_some_and(|census| census.at_or_over_cap())
+                                .is_some_and(|census| {
+                                    // Mail resumes start native threads: only
+                                    // the GLM lane gates them (issue 143).
+                                    census.lane_at_cap(agent_mail::census::Provider::Glm)
+                                })
                             })
                             .await;
                         if at_cap != census_at_cap {

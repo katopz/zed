@@ -1962,10 +1962,28 @@ fn boss_line(boss: &crate::watch::BossBeat) -> String {
             snapshot.stale_mail_inboxes
         ));
         if let Some((active, cap)) = snapshot.continuation_census {
-            parts.push(match cap {
-                0 => format!("threads: {active} active / cap unlimited"),
-                cap => format!("threads: {active} active / cap {cap}"),
-            });
+            let cap = match cap {
+                0 => "unlimited".to_string(),
+                cap => format!("{cap} per provider"),
+            };
+            let lanes = snapshot
+                .continuation_lanes
+                .map(|lanes| {
+                    format!(
+                        " [{}]",
+                        crate::census::Provider::ALL
+                            .into_iter()
+                            .map(|provider| format!(
+                                "{} {}",
+                                provider.as_str(),
+                                lanes.get(provider)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    )
+                })
+                .unwrap_or_default();
+            parts.push(format!("threads: {active} active / cap {cap}{lanes}"));
         }
     }
     parts.join(" · ")

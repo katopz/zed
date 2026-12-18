@@ -200,6 +200,9 @@ pub struct WorkSnapshot {
     /// fresh snapshot; `None` when no Zed published one recently.
     #[serde(default)]
     pub continuation_census: Option<(usize, u32)>,
+    /// Active threads per provider lane (issue 143: the cap is per lane).
+    #[serde(default)]
+    pub continuation_lanes: Option<crate::census::LaneCounts>,
 }
 
 impl WorkSnapshot {
@@ -957,16 +960,23 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         for work in &open_work {
             *open_work_counts.entry(work.repo.clone()).or_default() += 1;
         }
+        let census =
+            crate::census::read_fresh_snapshot(mailroom.home(), chrono::Utc::now().timestamp());
         state.snapshot = Some(WorkSnapshot {
             open_work: open_work_counts,
             stale_mail_inboxes: mail.len(),
             stale_mail_messages: mail.iter().map(|stale| stale.pending).sum(),
             thread_ends: ends.len(),
-            continuation_census: crate::census::read_fresh_snapshot(
-                mailroom.home(),
-                chrono::Utc::now().timestamp(),
-            )
-            .map(|census| (census.active_count(), census.cap)),
+            continuation_census: census
+                .as_ref()
+                .map(|census| (census.active_count(), census.cap)),
+            continuation_lanes: census.as_ref().map(|census| {
+                let mut lanes = crate::census::LaneCounts::default();
+                for provider in crate::census::Provider::ALL {
+                    *lanes.slot(provider) = census.lane_active(provider);
+                }
+                lanes
+            }),
         });
     }
 
@@ -2264,7 +2274,9 @@ const BOSS_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 const BOSS_REGROW_COOLDOWN_MS: i64 = 20 * 60 * 1000;
 
 /// Issue 124: a `*@rig` re-fire starts a new agent turn, so it is skipped
-/// while this box's Zed reports its continuation census at the cap. Skipped,
+/// while this box's Zed reports its continuation census at the cap — in
+/// every provider lane (issue 143: `*@rig` routes to whichever lane has
+/// room, so one full lane no longer walls the others). Skipped,
 /// not cancelled: the incident stays tracked and fires again on a later round
 /// once the census drops. Starved-queue notices go to their submitters and
 /// stay ungated. No fresh snapshot (no Zed running here) admits everything.
@@ -2274,7 +2286,7 @@ fn defer_refires_over_cap(mailroom: &Mailroom, wakes: Vec<Incident>) -> Vec<Inci
     else {
         return wakes;
     };
-    if !census.at_or_over_cap() {
+    if !census.all_lanes_at_cap() {
         return wakes;
     }
     let (starved, refires): (Vec<Incident>, Vec<Incident>) = wakes

@@ -14,6 +14,7 @@ pub mod census;
 mod handoff;
 pub mod jobs;
 pub mod mirror;
+pub mod provider_route;
 pub mod relaunch;
 pub mod rig;
 pub mod session_record;
@@ -23,8 +24,8 @@ pub mod tenant;
 pub mod tui;
 pub mod verify;
 pub mod watch;
-pub mod witness;
 pub mod windows_task;
+pub mod witness;
 pub mod zed_wake;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -406,6 +407,14 @@ pub struct LiveAgent {
     pub kind: String,
     /// RFC 3339 write time; entries older than [`LIVE_FRESH`] are stale.
     pub updated_at: String,
+    /// Which model account the thread burns (issue 143). Entries written
+    /// before it are the native poller's: GLM.
+    #[serde(default = "default_live_provider")]
+    pub provider: census::Provider,
+}
+
+fn default_live_provider() -> census::Provider {
+    census::Provider::Glm
 }
 
 fn live_rank(agent: &LiveAgent) -> u8 {
@@ -562,6 +571,18 @@ impl Mailroom {
     /// `*@rig` resolution). Pollers call this every [`LIVE_REFRESH`]; a dead
     /// poller's entries age past [`LIVE_FRESH`] and stop resolving.
     pub fn write_live_entry(&self, name: &str, status: &str, kind: &str) {
+        self.write_provider_live_entry(name, status, kind, census::Provider::Glm);
+    }
+
+    /// [`Self::write_live_entry`] for a thread of a given provider (issue
+    /// 143): Zed-hosted Codex threads and idle Claude Code waiters.
+    pub fn write_provider_live_entry(
+        &self,
+        name: &str,
+        status: &str,
+        kind: &str,
+        provider: census::Provider,
+    ) {
         let Ok(name) = validate_name(name) else {
             return;
         };
@@ -570,11 +591,20 @@ impl Mailroom {
             status: status.to_string(),
             kind: kind.to_string(),
             updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            provider,
         };
         if fs::create_dir_all(self.live_dir()).is_ok()
             && let Ok(json) = serde_json::to_vec(&entry)
         {
             let _ = fs::write(self.live_dir().join(format!("{name}.json")), json);
+        }
+    }
+
+    /// Withdraws `name` from `*@rig` resolution at once (a waking waiter's
+    /// session is about to generate; issue 143).
+    pub fn remove_live_entry(&self, name: &str) {
+        if let Ok(name) = validate_name(name) {
+            fs::remove_file(self.live_dir().join(format!("{name}.json"))).ok();
         }
     }
 
@@ -598,9 +628,11 @@ impl Mailroom {
         }
     }
 
-    /// Fresh liveness entries, best `*@rig` candidate first: idle top-level
-    /// threads, idle subagents, busy top-level threads, busy subagents;
-    /// newest write first within a class.
+    /// Fresh liveness entries, best `*@rig` candidate first: by provider
+    /// preference (issue 143 — Codex, then Claude while under 60 % usage and
+    /// their lane has room, then GLM, then the spent providers), then idle
+    /// top-level threads, idle subagents, busy top-level threads, busy
+    /// subagents; newest write first within a class.
     pub fn live_agents(&self) -> Vec<LiveAgent> {
         let Ok(entries) = fs::read_dir(self.live_dir()) else {
             return Vec::new();
@@ -620,9 +652,12 @@ impl Mailroom {
                         .unwrap_or(false)
             })
             .collect();
+        let route = provider_route::RouteInputs::load(&self.home, self.now().timestamp());
         agents.sort_by(|left, right| {
-            live_rank(left)
-                .cmp(&live_rank(right))
+            route
+                .rank(left.provider)
+                .cmp(&route.rank(right.provider))
+                .then(live_rank(left).cmp(&live_rank(right)))
                 .then(right.updated_at.cmp(&left.updated_at))
         });
         agents
@@ -1691,7 +1726,18 @@ impl Mailroom {
             }
         });
         let started = Instant::now();
+        // Issue 143: an idle Claude Code session is a `*@rig` candidate in
+        // the Claude lane while its waiter blocks, so untargeted work can
+        // reach it before falling back to GLM.
+        let live_name = session.as_ref().map(|session| session.name.clone());
+        let mut live_written: Option<Instant> = None;
         let outcome = loop {
+            if let Some(name) = &live_name
+                && live_written.is_none_or(|written| written.elapsed() >= LIVE_REFRESH)
+            {
+                self.write_provider_live_entry(name, "idle", "thread", census::Provider::Claude);
+                live_written = Some(Instant::now());
+            }
             let still_ours = fs::read_to_string(&lock).is_ok_and(|current| current == token);
             let session_alive = session
                 .as_ref()
@@ -1724,6 +1770,9 @@ impl Mailroom {
             }
             std::thread::sleep(WAIT_POLL);
         };
+        if let Some(name) = &live_name {
+            self.remove_live_entry(name);
+        }
         if fs::read_to_string(&lock).is_ok_and(|current| current == token) {
             fs::remove_file(&lock).ok();
         }
@@ -3083,6 +3132,7 @@ mod tests {
                 status: "idle".into(),
                 kind: "thread".into(),
                 updated_at: (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339(),
+                provider: census::Provider::Glm,
             })
             .unwrap(),
         )
@@ -3114,6 +3164,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(room.deliver(&direct).unwrap(), None);
+    }
+
+    #[test]
+    fn any_delivery_prefers_codex_then_claude_under_sixty_percent_then_glm() {
+        // Issue 143: boss re-fires used to land on GLM threads only.
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let any = Address::parse("*@m3").unwrap();
+        let publish = |codex: Option<f32>, claude: Option<f32>| {
+            provider_route::write_usage(
+                dir.path(),
+                &provider_route::ProviderUsage {
+                    codex,
+                    claude,
+                    at: chrono::Utc::now().timestamp(),
+                },
+            )
+            .unwrap();
+        };
+        let resolve = |body: &str| {
+            let envelope = room.compose(&any, "boss@m3", body.into(), None).unwrap();
+            room.deliver(&envelope).unwrap()
+        };
+        live_entry(&room, "zed-glm", "idle", "thread");
+        room.write_provider_live_entry("claude-a", "idle", "thread", census::Provider::Claude);
+        room.write_provider_live_entry("codex-b", "generating", "thread", census::Provider::Codex);
+
+        // No usage reading: neither subscription is known to have room.
+        assert_eq!(resolve("1").as_deref(), Some("zed-glm"));
+
+        publish(Some(0.30), Some(0.10));
+        // A busy Codex thread still beats an idle GLM one: it takes the mail
+        // at its turn end.
+        assert_eq!(resolve("2").as_deref(), Some("codex-b"));
+
+        publish(Some(0.60), Some(0.10));
+        assert_eq!(resolve("3").as_deref(), Some("claude-a"));
+
+        publish(Some(0.90), Some(0.75));
+        assert_eq!(resolve("4").as_deref(), Some("zed-glm"));
     }
 
     #[test]

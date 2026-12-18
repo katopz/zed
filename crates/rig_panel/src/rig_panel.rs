@@ -2336,6 +2336,7 @@ mod tests {
             stale_mail_messages: 9,
             thread_ends: 1,
             continuation_census: None,
+            continuation_lanes: None,
         });
         assert_eq!(
             boss_facts(&status),
@@ -2364,6 +2365,7 @@ mod tests {
             stale_mail_messages: 3,
             thread_ends: 0,
             continuation_census: None,
+            continuation_lanes: None,
         });
         assert_eq!(
             beat_facts(&remote),

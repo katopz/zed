@@ -134,12 +134,15 @@ pub fn inbox_binding(mailroom: &Mailroom, name: &str) -> Option<&'static str> {
     if name.starts_with("zed-") {
         return Some("a native Zed thread (resumed from its saved session)");
     }
-    if mailroom
+    if let Some(agent) = mailroom
         .live_agents()
-        .iter()
-        .any(|agent| agent.name == name)
+        .into_iter()
+        .find(|agent| agent.name == name)
     {
-        return Some("a live Zed thread");
+        return Some(match agent.provider {
+            crate::census::Provider::Claude => "a live Claude Code session (its mail waiter)",
+            _ => "a live Zed thread",
+        });
     }
     SessionStore::for_mailroom(mailroom)
         .find_by_inbox(&name)

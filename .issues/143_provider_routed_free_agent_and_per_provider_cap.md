@@ -1,0 +1,41 @@
+# 143 — Boss `*@rig` work burns GLM; route Codex → Claude → GLM by usage, cap each provider separately
+**Status:** FIX LANDED (commit in summary) · LIVE CHECK PENDING ON NEXT ZED REBUILD · 2026-12-18 · agent_mail + agent + agent_ui · follows 124, 127, 138, 142
+**Claimed:** zed-9d@amo, expires 2026-12-19T06:00:00Z
+
+## Problem (owner report 2026-12-18)
+
+1. Every boss/watchdog re-fire (`*@rig` free-agent mail) lands on a Zed-native GLM thread.
+   Root cause: only the native mail bridge writes liveness entries
+   (`agent_mail_bridge.rs` → `Mailroom::write_live_entry`), and `Mailroom::live_agents`
+   ranks by idle/busy only — Codex and Claude threads hosted in Zed are never candidates.
+   GLM usage burns while Codex/Claude subscription windows sit unused.
+2. The continuation cap is one shared `3` across the box. Since issue 138/142 only
+   GLM is priced, so Codex/Claude threads run uncapped while GLM is walled at 3.
+   Owner wants 3 + 3 + 3 (one cap per provider), subagents never capped for any provider.
+
+## Decision (owner, 2026-12-18)
+
+Free-agent routing preference:
+1. Codex, when its usage (max over its rate-limit windows) is known and < 60 %, and its lane is under the cap.
+2. Claude, same rule.
+3. GLM.
+Unknown usage = not eligible (no reading means no login / no turn yet on this box; GLM always works).
+Exhausted providers stay deliverable as a last resort, after GLM.
+
+## Tasks
+
+- [x] `census.rs`: `Provider { Codex, Claude, Glm }`; `PriceClass` gains `Codex`/`Claude` lanes (legacy `priced` = GLM); per-provider active counts; `blocks_continuation` checks the applicant's lane; `all_lanes_at_cap` for the boss; provenance line shows each lane.
+- [x] agent_ui census: classify threads by connection (native → GLM, `CODEX_ID` → Codex, `CLAUDE_AGENT_ID` → Claude, other ACP → External unpriced, any subagent → Subagent); sweep runs per lane.
+- [x] Provider usage snapshot `~/.agent-mail/provider_usage.json` published by agent_ui from `CodexUsageStore`/`ClaudeUsageStore`.
+- [x] `LiveAgent.provider`; Zed-hosted Codex threads publish liveness; `live_agents` ranks by provider preference (usage < 60 % and lane under cap) before idle/busy.
+- [x] Boss gate (`watch.rs`) blocks only when every lane is at cap; native mail-resume admission checks the GLM lane.
+- [x] Tests for routing order, per-lane caps, legacy snapshot compatibility.
+- [x] Idle Claude Code sessions advertise themselves in the Claude lane from their `claude-hook --wait` waiter (entry withdrawn when the waiter wakes); `zed_wake` no longer reads a Claude waiter entry as "Zed is running".
+- [ ] Live check after the next Zed + agent-mail rebuild on amo: `~/.agent-mail/provider_usage.json` is written, `agent-mail rig status` shows `cap 3 per provider [codex · claude · glm]`, and a boss `*@rig` re-fire resolves to a `codex-*` or Claude inbox while that provider is under 60 %.
+- [-] Spawn a fresh Codex/Claude thread when `*@rig` mail finds no live thread of the preferred provider (today it falls to the best live entry). Follow-up — needs an agent_ui spawner global like `MailWorkspaceOpener`.
+
+## Notes
+
+- Verification at fix time: `cargo test -p agent_mail --lib` 366 passed (new: `provider_route::*`, `census::tests::each_provider_has_its_own_cap_of_three`, `subagents_of_every_provider_are_never_capped`, `any_delivery_prefers_codex_then_claude_under_sixty_percent_then_glm`, `a_claude_waiter_entry_does_not_read_as_a_running_zed`); agent_ui `auto_prompt`/`fork`/`codex` filter 106 passed incl. `test_continuation_census_prices_codex_in_its_own_lane`; `auto_prompt` 539 and `rig_panel` 11 passed.
+- Known edge: the Zed-hidden Claude verdict reviewer also runs the Stop-hook waiter, so an idle reviewer session can be offered `*@rig` work. Accepted — it already claimed `_any` before this change.
+- The usage stores are now started by the census leader tick, so Claude's usage poller (keychain + `/usage` endpoint) runs on every box with a Zed agent panel, not only after a Claude thread opens.

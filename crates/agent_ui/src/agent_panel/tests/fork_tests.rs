@@ -1093,17 +1093,44 @@ async fn test_continuation_census_never_prices_external_threads(cx: &mut TestApp
             thread.class = agent_mail::census::PriceClass::Priced;
         }
         let full = agent_mail::census::Census::new(native, 3, 0);
-        assert!(full.at_or_over_cap());
+        assert!(full.lane_at_cap(agent_mail::census::Provider::Glm));
         assert!(!full.blocks_continuation(applicant));
 
         let census = agent_mail::census::Census::new(seen, 3, 0);
         assert_eq!(census.active_count(), 0);
         assert_eq!(census.excluded_external, 3);
-        assert!(!census.at_or_over_cap());
+        assert!(!census.lane_at_cap(agent_mail::census::Provider::Glm));
         assert!(
             census
                 .provenance_line()
                 .ends_with("(+3 external · 0 subagent not priced)")
         );
+    });
+}
+
+/// Issue 143: Codex threads are priced in their own lane, so three of them
+/// fill the Codex lane without walling a GLM or Claude applicant.
+#[gpui::test]
+async fn test_continuation_census_prices_codex_in_its_own_lane(cx: &mut TestAppContext) {
+    use agent_mail::census::{Census, PriceClass, Provider};
+    let (panel, mut cx) = setup_panel(cx).await;
+    let connection = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id(agent_servers::CODEX_ID.into())
+        .with_telemetry_id("codex-stub".into());
+    for _ in 0..3 {
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    }
+
+    panel.read_with(&cx, |panel, cx| {
+        let seen = panel.continuation_census(cx, None, 1);
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|thread| thread.class == PriceClass::Codex));
+        let census = Census::new(seen, 3, 0);
+        assert_eq!(census.lane_active(Provider::Codex), 3);
+        assert!(census.blocks_continuation(PriceClass::Codex));
+        assert!(!census.blocks_continuation(PriceClass::Priced));
+        assert!(!census.blocks_continuation(PriceClass::Claude));
+        assert!(!census.all_lanes_at_cap());
     });
 }

@@ -22,6 +22,8 @@ use util::ResultExt as _;
 use crate::conversation_view::ThreadView;
 
 const MAIL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Liveness refresh cadence in poll ticks, inside `agent_mail::LIVE_REFRESH`.
+const LIVE_REFRESH_TICKS: u32 = 5;
 
 /// The inbox a root Codex thread answers as; `None` for every other thread.
 pub(crate) fn thread_inbox(thread: &AcpThread) -> Option<String> {
@@ -78,8 +80,29 @@ pub(crate) fn start_mail_watch(
         was_idle: true,
     };
     Some(cx.spawn_in(window, async move |this, cx| {
+        let mut ticks: u32 = 0;
         loop {
             cx.background_executor().timer(MAIL_POLL_INTERVAL).await;
+            ticks = ticks.wrapping_add(1);
+            if ticks % LIVE_REFRESH_TICKS == 1 {
+                let Ok(status) = this.update(cx, |view, cx| live_status(view, cx)) else {
+                    return;
+                };
+                let mailroom = watch.mailroom.clone();
+                let inbox = watch.inbox.clone();
+                cx.background_spawn(async move {
+                    match status {
+                        Some(status) => mailroom.write_provider_live_entry(
+                            &inbox,
+                            status,
+                            "thread",
+                            agent_mail::census::Provider::Codex,
+                        ),
+                        None => mailroom.remove_live_entry(&inbox),
+                    }
+                })
+                .detach();
+            }
             let Ok(ready) = this.update(cx, |view, cx| watch.ready_to_deliver(view, cx)) else {
                 return;
             };
@@ -110,6 +133,19 @@ pub(crate) fn start_mail_watch(
             }
         }
     }))
+}
+
+/// Issue 143: the liveness status that makes this Codex thread a `*@rig`
+/// candidate in the Codex lane, or `None` while it cannot take untargeted
+/// mail (auto prompt off: delivery would wait for a human).
+fn live_status(view: &ThreadView, cx: &App) -> Option<&'static str> {
+    if !view.fork.auto_prompt_enabled {
+        return None;
+    }
+    Some(match view.thread.read(cx).status() {
+        ThreadStatus::Idle => "idle",
+        _ => "generating",
+    })
 }
 
 fn bind(mailroom: &Arc<Mailroom>, session_id: &str, inbox: &str, cwd: &str, cx: &App) {

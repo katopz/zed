@@ -72,27 +72,106 @@ impl ArmSignals {
     }
 }
 
-/// Which budget an armed thread burns (issue 138). The cap protects the GLM
-/// account's usage window, so only Zed-native top-level threads are priced.
-/// Subagents are never priced for any model — their fan-out is governed per
-/// parent by the stream cap — and external agents (Claude Code reviewers,
-/// custom ACP agents) bill other accounts.
+/// The model account a priced thread burns (issue 143). Each provider has
+/// its own usage window, so each gets its own cap slot count; the order is
+/// the free-agent routing preference (Codex, then Claude, then GLM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Codex,
+    Claude,
+    Glm,
+}
+
+impl Provider {
+    /// Routing preference order (issue 143).
+    pub const ALL: [Provider; 3] = [Provider::Codex, Provider::Claude, Provider::Glm];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Codex => "codex",
+            Provider::Claude => "claude",
+            Provider::Glm => "glm",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.as_str() == name)
+    }
+}
+
+/// Which budget an armed thread burns (issues 138, 143). Top-level threads
+/// are priced against their provider's lane: Zed-native threads (`Priced`,
+/// kept under its legacy name so older snapshots read as GLM), Codex and
+/// Claude. Subagents are never priced for any provider — their fan-out is
+/// governed per parent by the stream cap — and other external agents
+/// (custom ACP servers) bill accounts the census does not track.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PriceClass {
     #[default]
     Priced,
+    Codex,
+    Claude,
     External,
     Subagent,
 }
 
 impl PriceClass {
-    /// A subagent is never priced even on a native connection.
-    pub fn of(is_subagent: bool, is_native: bool) -> Self {
-        match (is_subagent, is_native) {
+    /// A subagent is never priced, whatever its provider. `provider` is
+    /// `None` for an agent the census does not price.
+    pub fn of(is_subagent: bool, provider: Option<Provider>) -> Self {
+        match (is_subagent, provider) {
             (true, _) => Self::Subagent,
-            (false, false) => Self::External,
-            (false, true) => Self::Priced,
+            (false, None) => Self::External,
+            (false, Some(Provider::Glm)) => Self::Priced,
+            (false, Some(Provider::Codex)) => Self::Codex,
+            (false, Some(Provider::Claude)) => Self::Claude,
+        }
+    }
+
+    /// The lane this class occupies, `None` when it is never priced.
+    pub fn provider(self) -> Option<Provider> {
+        match self {
+            Self::Priced => Some(Provider::Glm),
+            Self::Codex => Some(Provider::Codex),
+            Self::Claude => Some(Provider::Claude),
+            Self::External | Self::Subagent => None,
+        }
+    }
+
+    pub fn is_priced(self) -> bool {
+        self.provider().is_some()
+    }
+}
+
+/// Active priced threads per provider lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneCounts {
+    #[serde(default)]
+    pub codex: usize,
+    #[serde(default)]
+    pub claude: usize,
+    #[serde(default)]
+    pub glm: usize,
+}
+
+impl LaneCounts {
+    pub fn get(&self, provider: Provider) -> usize {
+        match provider {
+            Provider::Codex => self.codex,
+            Provider::Claude => self.claude,
+            Provider::Glm => self.glm,
+        }
+    }
+
+    pub fn slot(&mut self, provider: Provider) -> &mut usize {
+        match provider {
+            Provider::Codex => &mut self.codex,
+            Provider::Claude => &mut self.claude,
+            Provider::Glm => &mut self.glm,
         }
     }
 }
@@ -113,22 +192,25 @@ pub struct ArmedThread {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Census {
-    /// Priced (Zed-native top-level) armed threads only.
+    /// Priced (top-level Codex, Claude and Zed-native) armed threads only.
     pub armed: Vec<ArmedThread>,
     /// Armed threads seen but never priced (issue 138), kept so a stand-down
     /// stays explainable from the snapshot and journal.
     #[serde(default)]
     pub excluded: Vec<ArmedThread>,
-    /// `0` = unlimited.
+    /// Per provider lane (issue 143: 3 + 3 + 3, not 3 shared). `0` = unlimited.
     pub cap: u32,
     /// Unix seconds.
     pub at: i64,
     /// Derived from `armed`; serialized so agents reading the snapshot see
-    /// the priced count without re-deriving it.
+    /// the priced count without re-deriving it. Totals across lanes.
     #[serde(default)]
     pub active: usize,
     #[serde(default)]
     pub dormant: usize,
+    /// Active priced threads per lane.
+    #[serde(default)]
+    pub lanes: LaneCounts,
     #[serde(default)]
     pub excluded_external: usize,
     #[serde(default)]
@@ -138,15 +220,16 @@ pub struct Census {
 impl Census {
     /// Partitions `seen` by [`PriceClass`]: this is the one seam every gate,
     /// the sweep and the published snapshot read, so none of them can price
-    /// an external or subagent thread.
+    /// an unpriced external or subagent thread.
     pub fn new(seen: Vec<ArmedThread>, cap: u32, at: i64) -> Self {
         let (armed, excluded): (Vec<_>, Vec<_>) = seen
             .into_iter()
-            .partition(|thread| thread.class == PriceClass::Priced);
-        let active = armed
-            .iter()
-            .filter(|thread| thread.signals.is_active())
-            .count();
+            .partition(|thread| thread.class.is_priced());
+        let lanes = lane_counts(&armed);
+        let active = Provider::ALL
+            .into_iter()
+            .map(|provider| lanes.get(provider))
+            .sum::<usize>();
         let dormant = armed.len() - active;
         let excluded_external = excluded
             .iter()
@@ -160,6 +243,7 @@ impl Census {
             at,
             active,
             dormant,
+            lanes,
             excluded_external,
             excluded_subagent,
         }
@@ -180,18 +264,44 @@ impl Census {
         self.armed_count() - self.active_count()
     }
 
-    pub fn at_or_over_cap(&self) -> bool {
-        at_or_over_cap(self.active_count(), self.cap)
+    /// Recomputed from `armed`, so a snapshot from before issue 143 (no
+    /// `lanes` field) still reads its GLM threads into the GLM lane.
+    pub fn lane_active(&self, provider: Provider) -> usize {
+        lane_counts(&self.armed).get(provider)
     }
 
-    /// The census counts other threads. Only a priced applicant needs a slot.
+    pub fn lane_at_cap(&self, provider: Provider) -> bool {
+        at_or_over_cap(self.lane_active(provider), self.cap)
+    }
+
+    /// No lane has room: the only state in which an untargeted re-fire has
+    /// nowhere to go (issue 143).
+    pub fn all_lanes_at_cap(&self) -> bool {
+        Provider::ALL
+            .into_iter()
+            .all(|provider| self.lane_at_cap(provider))
+    }
+
+    /// The census counts other threads. Only a priced applicant needs a
+    /// slot, and only in its own provider's lane.
     pub fn blocks_continuation(&self, applicant: PriceClass) -> bool {
-        applicant == PriceClass::Priced && self.at_or_over_cap()
+        applicant
+            .provider()
+            .is_some_and(|provider| self.lane_at_cap(provider))
     }
 
     /// The census line a handoff carries in its provenance block.
     pub fn provenance_line(&self) -> String {
-        let line = provenance_line(self.active_count(), self.dormant_count(), self.cap);
+        let lanes = lane_counts(&self.armed);
+        let line = format!(
+            "{} [{}]",
+            provenance_line(self.active_count(), self.dormant_count(), self.cap),
+            Provider::ALL
+                .into_iter()
+                .map(|provider| format!("{} {}", provider.as_str(), lanes.get(provider)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        );
         if self.excluded_external == 0 && self.excluded_subagent == 0 {
             return line;
         }
@@ -207,9 +317,20 @@ impl Census {
     }
 }
 
+fn lane_counts(armed: &[ArmedThread]) -> LaneCounts {
+    let mut lanes = LaneCounts::default();
+    for thread in armed.iter().filter(|thread| thread.signals.is_active()) {
+        if let Some(provider) = thread.class.provider() {
+            *lanes.slot(provider) += 1;
+        }
+    }
+    lanes
+}
+
 /// Whether admitting one more continuation would exceed `cap`. `active`
-/// counts the OTHER active threads (the deciding thread excluded), so with
-/// cap 3 two others plus this one still fit. `cap == 0` is unlimited.
+/// counts the OTHER active threads of one lane (the deciding thread
+/// excluded), so with cap 3 two others plus this one still fit. `cap == 0`
+/// is unlimited.
 pub fn at_or_over_cap(active: usize, cap: u32) -> bool {
     cap > 0 && active >= cap as usize
 }
@@ -217,7 +338,7 @@ pub fn at_or_over_cap(active: usize, cap: u32) -> bool {
 pub fn provenance_line(active: usize, dormant: usize, cap: u32) -> String {
     let cap = match cap {
         0 => "unlimited".to_string(),
-        cap => cap.to_string(),
+        cap => format!("{cap} per provider"),
     };
     format!("threads: {active} active (+{dormant} dormant) / cap {cap}")
 }
@@ -233,6 +354,8 @@ pub fn breakdown<'a>(armed: impl IntoIterator<Item = &'a ArmedThread>) -> String
             let short: String = thread.session.chars().take(8).collect();
             let class = match thread.class {
                 PriceClass::Priced => String::new(),
+                PriceClass::Codex => ":codex".to_string(),
+                PriceClass::Claude => ":claude".to_string(),
                 PriceClass::External => format!("!external{:?}", thread.title),
                 PriceClass::Subagent => format!("!subagent{:?}", thread.title),
             };
@@ -326,10 +449,27 @@ mod tests {
 
     #[test]
     fn price_class_never_prices_a_subagent_or_an_external_agent() {
-        assert_eq!(PriceClass::of(false, true), PriceClass::Priced);
-        assert_eq!(PriceClass::of(false, false), PriceClass::External);
-        assert_eq!(PriceClass::of(true, true), PriceClass::Subagent);
-        assert_eq!(PriceClass::of(true, false), PriceClass::Subagent);
+        assert_eq!(
+            PriceClass::of(false, Some(Provider::Glm)),
+            PriceClass::Priced
+        );
+        assert_eq!(
+            PriceClass::of(false, Some(Provider::Codex)),
+            PriceClass::Codex
+        );
+        assert_eq!(
+            PriceClass::of(false, Some(Provider::Claude)),
+            PriceClass::Claude
+        );
+        assert_eq!(PriceClass::of(false, None), PriceClass::External);
+        for provider in [
+            None,
+            Some(Provider::Glm),
+            Some(Provider::Codex),
+            Some(Provider::Claude),
+        ] {
+            assert_eq!(PriceClass::of(true, provider), PriceClass::Subagent);
+        }
     }
 
     #[test]
@@ -371,11 +511,11 @@ mod tests {
             0,
         );
         assert_eq!((census.active, census.dormant), (2, 0));
-        assert!(!census.at_or_over_cap());
+        assert!(!census.lane_at_cap(Provider::Glm));
         assert_eq!((census.excluded_external, census.excluded_subagent), (1, 2));
         assert_eq!(
             census.provenance_line(),
-            "threads: 2 active (+0 dormant) / cap 3 (+1 external · 2 subagent not priced)"
+            "threads: 2 active (+0 dormant) / cap 3 per provider [codex 0 · claude 0 · glm 2] (+1 external · 2 subagent not priced)"
         );
         assert!(
             census
@@ -389,7 +529,7 @@ mod tests {
             0,
         );
         assert_eq!(external_only.active_count(), 0);
-        assert!(!external_only.at_or_over_cap());
+        assert!(!external_only.all_lanes_at_cap());
     }
 
     #[test]
@@ -399,6 +539,74 @@ mod tests {
         assert_eq!(census.armed[0].class, PriceClass::Priced);
         assert_eq!(census.active_count(), 1);
         assert!(census.excluded.is_empty());
+        assert_eq!(census.lane_active(Provider::Glm), 1);
+    }
+
+    fn lane(session: &str, class: PriceClass) -> ArmedThread {
+        ArmedThread {
+            class,
+            ..armed(session, generating())
+        }
+    }
+
+    #[test]
+    fn each_provider_has_its_own_cap_of_three() {
+        // Issue 143: 3 GLM threads used to wall Codex and Claude too.
+        let mut threads: Vec<ArmedThread> = (0..3)
+            .map(|index| lane(&format!("glm-{index}"), PriceClass::Priced))
+            .collect();
+        threads.extend((0..2).map(|index| lane(&format!("codex-{index}"), PriceClass::Codex)));
+        let census = Census::new(threads.clone(), 3, 0);
+        assert_eq!(
+            census.lanes,
+            LaneCounts {
+                codex: 2,
+                claude: 0,
+                glm: 3
+            }
+        );
+        assert_eq!(census.active, 5);
+        assert!(census.blocks_continuation(PriceClass::Priced));
+        assert!(!census.blocks_continuation(PriceClass::Codex));
+        assert!(!census.blocks_continuation(PriceClass::Claude));
+        assert!(!census.blocks_continuation(PriceClass::Subagent));
+        assert!(!census.all_lanes_at_cap());
+
+        threads.push(lane("codex-2", PriceClass::Codex));
+        threads.extend((0..3).map(|index| lane(&format!("claude-{index}"), PriceClass::Claude)));
+        let full = Census::new(threads, 3, 0);
+        assert!(full.blocks_continuation(PriceClass::Codex));
+        assert!(full.blocks_continuation(PriceClass::Claude));
+        assert!(full.all_lanes_at_cap());
+        assert_eq!(
+            full.provenance_line(),
+            "threads: 9 active (+0 dormant) / cap 3 per provider [codex 3 · claude 3 · glm 3]"
+        );
+
+        let unlimited = Census::new(
+            (0..50)
+                .map(|index| lane(&format!("g{index}"), PriceClass::Priced))
+                .collect(),
+            0,
+            0,
+        );
+        assert!(!unlimited.all_lanes_at_cap());
+    }
+
+    #[test]
+    fn subagents_of_every_provider_are_never_capped() {
+        let census = Census::new(
+            (0..20)
+                .map(|index| lane(&format!("sub-{index}"), PriceClass::Subagent))
+                .collect(),
+            3,
+            0,
+        );
+        assert_eq!(census.active_count(), 0);
+        assert_eq!(census.excluded_subagent, 20);
+        for class in [PriceClass::Priced, PriceClass::Codex, PriceClass::Claude] {
+            assert!(!census.blocks_continuation(class));
+        }
     }
 
     fn waiter() -> ArmSignals {
@@ -453,10 +661,10 @@ mod tests {
         assert_eq!(census.armed_count(), 11);
         assert_eq!(census.active_count(), 1);
         assert_eq!((census.active, census.dormant), (1, 10));
-        assert!(!census.at_or_over_cap());
+        assert!(!census.lane_at_cap(Provider::Glm));
         assert_eq!(
             census.provenance_line(),
-            "threads: 1 active (+10 dormant) / cap 3"
+            "threads: 1 active (+10 dormant) / cap 3 per provider [codex 0 · claude 0 · glm 1]"
         );
     }
 
@@ -473,7 +681,8 @@ mod tests {
             3,
             0,
         );
-        assert!(census.at_or_over_cap());
+        assert!(census.lane_at_cap(Provider::Glm));
+        assert!(!census.all_lanes_at_cap());
         assert_eq!(
             provenance_line(4, 0, 0),
             "threads: 4 active (+0 dormant) / cap unlimited"
@@ -514,7 +723,7 @@ mod tests {
         let read = read_fresh_snapshot(dir.path(), 1_000 + SNAPSHOT_MAX_AGE_SECS).unwrap();
         assert_eq!(read, census);
         assert_eq!(read.excluded_external, 1);
-        assert!(!read.at_or_over_cap());
+        assert!(!read.lane_at_cap(Provider::Glm));
         assert!(read_fresh_snapshot(dir.path(), 1_001 + SNAPSHOT_MAX_AGE_SECS).is_none());
     }
 

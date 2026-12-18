@@ -6,10 +6,11 @@
 //! ACTIVE ones (generating, a pending auto-prompt continuation, a queued fork)
 //! are priced against the cap: a thread asleep on a future wake or an awaited
 //! rig job burns nothing until its trigger fires, and pricing it walled boxes
-//! at "11 armed / cap 3" with nothing spinning (issue 127). Only Zed-native
-//! top-level threads are priced: the cap protects the GLM window, so
-//! subagents (any model) and external agents are listed as excluded and
-//! never counted (issue 138).
+//! at "11 armed / cap 3" with nothing spinning (issue 127). Top-level
+//! threads are priced in their provider's own lane — Codex, Claude and
+//! Zed-native GLM each get the cap (issue 143: 3 + 3 + 3) — while subagents
+//! (any model) and custom external agents are listed as excluded and never
+//! counted (issue 138).
 //!
 //! The census spans every agent panel in the process — each Zed window has
 //! its own panel, and per-panel censuses let two windows each admit under one
@@ -26,7 +27,7 @@
 use std::collections::HashSet;
 
 use agent_client_protocol::schema::v2 as acp;
-use agent_mail::census::{ArmSignals, ArmedThread, Census, PriceClass};
+use agent_mail::census::{ArmSignals, ArmedThread, Census, PriceClass, Provider};
 use gpui::{AnyWindowHandle, App, AppContext as _, Entity, EntityId, Global, WeakEntity};
 
 use super::AutoPromptState;
@@ -118,14 +119,28 @@ pub(crate) fn arm_signals(thread_view: &Entity<ThreadView>, cx: &App) -> ArmSign
     }
 }
 
+/// The provider lane a thread's connection bills (issue 143); `None` for a
+/// custom ACP agent the census does not price.
+pub(crate) fn thread_provider(thread: &acp_thread::AcpThread) -> Option<Provider> {
+    let connection = thread.connection();
+    if connection
+        .clone()
+        .downcast::<agent::NativeAgentConnection>()
+        .is_some()
+    {
+        return Some(Provider::Glm);
+    }
+    match connection.agent_id().0.as_ref() {
+        agent_servers::CODEX_ID => Some(Provider::Codex),
+        agent_servers::CLAUDE_AGENT_ID => Some(Provider::Claude),
+        _ => None,
+    }
+}
+
 fn price_class(thread: &acp_thread::AcpThread) -> PriceClass {
     PriceClass::of(
         thread.parent_session_id().is_some(),
-        thread
-            .connection()
-            .clone()
-            .downcast::<agent::NativeAgentConnection>()
-            .is_some(),
+        thread_provider(thread),
     )
 }
 
@@ -496,64 +511,81 @@ fn all_thread_views(
 fn sweep(census: &Census, cx: &mut App) {
     let toggled = cx.default_global::<CapToggledThreads>().0.clone();
     let views = all_thread_views(cx);
-    let mut candidates = Vec::new();
-    let mut already_swept = 0;
-    for (session_id, thread_view, _, _) in &views {
-        let is_active = census
-            .armed
-            .iter()
-            .any(|armed| armed.session == session_id.0.as_ref() && armed.signals.is_active());
-        if !is_active {
-            continue;
+    let census_line = census.provenance_line();
+    let mut targets = Vec::new();
+    let mut enabled = HashSet::new();
+    let mut holds = Vec::new();
+    // Issue 143: each provider lane has its own cap, so each is swept alone.
+    for provider in Provider::ALL {
+        let mut candidates = Vec::new();
+        let mut already_swept = 0;
+        let mut lane_armed = 0;
+        let mut lane_dormant = 0;
+        for armed in &census.armed {
+            if armed.class.provider() == Some(provider) {
+                lane_armed += 1;
+                lane_dormant += usize::from(!armed.signals.is_active());
+            }
         }
-        let thread_view = thread_view.read(cx);
-        if thread_view.fork.auto_prompt_enabled {
-            let generating = matches!(
-                thread_view.thread.read(cx).status(),
-                acp_thread::ThreadStatus::Generating
-            );
-            candidates.push((session_id.clone(), generating));
-        } else if toggled.contains(session_id) {
-            already_swept += 1;
+        for (session_id, thread_view, _, _) in &views {
+            let is_active = census.armed.iter().any(|armed| {
+                armed.session == session_id.0.as_ref()
+                    && armed.signals.is_active()
+                    && armed.class.provider() == Some(provider)
+            });
+            if !is_active {
+                continue;
+            }
+            let thread_view = thread_view.read(cx);
+            if thread_view.fork.auto_prompt_enabled {
+                let generating = matches!(
+                    thread_view.thread.read(cx).status(),
+                    acp_thread::ThreadStatus::Generating
+                );
+                candidates.push((session_id.clone(), generating));
+            } else if toggled.contains(session_id) {
+                already_swept += 1;
+            }
+        }
+        match plan_sweep(
+            census.lane_active(provider),
+            already_swept,
+            census.cap,
+            candidates,
+            &toggled,
+        ) {
+            SweepPlan::Hold => {
+                if lane_dormant > 0 && census.cap > 0 && lane_armed >= census.cap as usize {
+                    holds.push(provider.as_str());
+                }
+            }
+            SweepPlan::Disable(sessions) => targets.extend(sessions),
+            SweepPlan::Enable(session) => {
+                enabled.insert(session.clone());
+                targets.push(session);
+            }
         }
     }
-    let census_line = census.provenance_line();
-    let (targets, enable) = match plan_sweep(
-        census.active_count(),
-        already_swept,
-        census.cap,
-        candidates,
-        &toggled,
-    ) {
-        SweepPlan::Hold => {
-            let hold = if census.dormant_count() > 0
-                && census.armed_count() >= census.cap as usize
-                && census.cap > 0
-            {
-                Some("hold-dormant")
-            } else {
-                None
-            };
-            let previous = cx.default_global::<LastSweepHold>();
-            let changed = previous.0.as_deref() != hold;
-            previous.0 = hold.map(str::to_string);
-            if changed && let Some(hold) = hold {
-                journal_in_background(
-                    "sweep",
-                    hold,
-                    census_line,
-                    String::new(),
-                    census.breakdown(),
-                    cx,
-                );
-            }
-            return;
+    if targets.is_empty() {
+        let hold = (!holds.is_empty()).then(|| format!("hold-dormant:{}", holds.join("+")));
+        let previous = cx.default_global::<LastSweepHold>();
+        let changed = previous.0 != hold;
+        previous.0 = hold.clone();
+        if changed && let Some(hold) = hold {
+            journal_in_background(
+                "sweep",
+                "hold-dormant",
+                census_line,
+                hold,
+                census.breakdown(),
+                cx,
+            );
         }
-        SweepPlan::Disable(sessions) => (sessions, false),
-        SweepPlan::Enable(session) => (vec![session], true),
-    };
+        return;
+    }
     cx.default_global::<LastSweepHold>().0 = None;
     for session_id in targets {
+        let enable = enabled.contains(&session_id);
         if let Some((_, thread_view, panel, _)) =
             views.iter().find(|(session, ..)| *session == session_id)
         {
@@ -735,8 +767,55 @@ pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::As
             }
         }
     }
-    cx.background_spawn(async move { auto_prompt::publish_census(&census) })
-        .await;
+    let usage = cx.update(provider_usage);
+    cx.background_spawn(async move {
+        auto_prompt::publish_census(&census);
+        auto_prompt::publish_provider_usage(&usage);
+    })
+    .await;
+}
+
+/// The highest used fraction over a provider's windows; a window whose
+/// reset already passed counts as empty (a Codex reading is only as fresh as
+/// the last Codex turn on this machine).
+fn max_window_use(
+    windows: impl IntoIterator<Item = crate::claude_usage::UsageWindow>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<f32> {
+    windows
+        .into_iter()
+        .map(|window| match window.resets_at {
+            Some(resets_at) if resets_at <= now => 0.0,
+            _ => window.used,
+        })
+        .reduce(f32::max)
+}
+
+/// Issue 143: the readings the `*@rig` router routes by. Starting the stores
+/// here (the leader's tick, never in tests) is what gives the router a
+/// reading on a box that has not opened a Codex or Claude thread yet.
+fn provider_usage(cx: &mut App) -> agent_mail::provider_route::ProviderUsage {
+    let now = chrono::Utc::now();
+    let codex = crate::codex_usage::CodexUsageStore::global(cx)
+        .read(cx)
+        .usage()
+        .and_then(|usage| max_window_use(usage.windows.iter().map(|window| window.usage), now));
+    let claude = crate::claude_usage::ClaudeUsageStore::global(cx)
+        .read(cx)
+        .usage()
+        .and_then(|usage| {
+            max_window_use(
+                [usage.five_hour, usage.seven_day, usage.seven_day_opus]
+                    .into_iter()
+                    .flatten(),
+                now,
+            )
+        });
+    agent_mail::provider_route::ProviderUsage {
+        codex,
+        claude,
+        at: now.timestamp(),
+    }
 }
 
 #[cfg(test)]
@@ -830,6 +909,25 @@ mod tests {
         );
         assert_eq!(strip_blocked_banner(&text), "## 1. Thread Summary\n\nwork");
         assert_eq!(strip_blocked_banner("## 1. plain"), "## 1. plain");
+    }
+
+    #[test]
+    fn max_window_use_takes_the_fullest_window_and_drops_reset_ones() {
+        use crate::claude_usage::UsageWindow;
+        let now = chrono::Utc::now();
+        let window = |used: f32, offset_minutes: i64| UsageWindow {
+            used,
+            resets_at: Some(now + chrono::Duration::minutes(offset_minutes)),
+        };
+        assert_eq!(
+            max_window_use([window(0.2, 30), window(0.7, 600)], now),
+            Some(0.7)
+        );
+        assert_eq!(
+            max_window_use([window(0.2, 30), window(0.9, -5)], now),
+            Some(0.2)
+        );
+        assert_eq!(max_window_use([], now), None);
     }
 
     #[test]

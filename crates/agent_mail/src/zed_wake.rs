@@ -98,7 +98,13 @@ fn tick_impl(
             .map_err(|error| eprintln!("zed-wake: relaunch pass failed: {error:#}"))
             .ok()
     });
-    if !mailroom.live_agents().is_empty() {
+    // Issue 143: idle Claude Code waiters write live entries too; only a
+    // Zed-written entry (native or Zed-hosted Codex) proves Zed is running.
+    if mailroom
+        .live_agents()
+        .iter()
+        .any(|agent| agent.provider != crate::census::Provider::Claude)
+    {
         return Ok(WakeReport {
             candidates: Vec::new(),
             woke: false,
@@ -380,6 +386,24 @@ mod tests {
                 .unwrap()
                 .woke
         );
+    }
+
+    #[test]
+    fn a_claude_waiter_entry_does_not_read_as_a_running_zed() {
+        // Issue 143: idle Claude Code waiters advertise themselves for
+        // `*@rig` routing, but they never deliver native mail.
+        let dir = tempfile::tempdir().unwrap();
+        let room = room(dir.path());
+        send_mail(&room, "task-foo", "run me on a rig with Zed closed");
+        room.write_provider_live_entry(
+            "claude-idle",
+            "idle",
+            "thread",
+            crate::census::Provider::Claude,
+        );
+        let report =
+            tick_with_launch_stub(&room, chrono::Utc::now() + grace(), Some(true)).unwrap();
+        assert!(report.woke, "{report:?}");
     }
 
     struct CountingLauncher(std::cell::Cell<usize>);
