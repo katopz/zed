@@ -97,6 +97,26 @@ cargo flags, not env prefixes, for 4090 jobs. The stale 04:34Z
 `agent-mail.new.exe` stage there predates dd101689ec: never swap it in.
 Zed Dev app rebuild (panel wording) = amo rig job `f6af52a6`.
 
+## Addendum — overrun reads the honest estimate; boss:overrun (2026-12-18)
+
+bmo incident: isolated seat `3c79b598` (riir-infer i1327 r4) held the box
+4h53m at load 1.1 with two jobs queued behind it. Every local leg failed in
+its first two minutes (listeners killed by memory pressure from a co-booked
+~68 GB drain), and Stage X waited on an amo client that was never booked —
+the owner's book-amo wake keyed on a START mail, which is fyi-class (no
+wake). The low-priority demote had rewritten the estimate to 3d (real 4h),
+so no "over est" showed, and the boss had no overrun rule. Cancelled by
+zed-53@amo with evidence mailed; the owner's fixes are riir-infer
+`85d8a1ca` and both r5 seats are now booked together.
+
+Fix `da5817d86f`: `JobLine::honest_est_secs`/`overran` (base estimate
+wins); `rig status` running rows carry `OVER EST (real …)`, the panel shows
+`est 3d (real 4h)`; new `boss:overrun:<rig>` incident for a running ISOLATED
+seat past its honest estimate with work queued behind — the woken agent
+cancels only on dead-run evidence. Lesson for choreographies: never gate a
+peer booking on a START mail (fyi, no wake); book every seat of a
+multi-rig cell together.
+
 ## What shipped
 
 `crates/agent_mail` admission + spawn + CLI (commits `c4d2d44a31` impl, `4bcc98988f`/`74e13ecc8d`/`a338b4965c` records; binaries swapped bin-only atomic-rename on amo + bmo, 2026-12-15):
