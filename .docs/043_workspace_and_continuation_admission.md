@@ -6,12 +6,14 @@ are outside this inventory.
 
 ## Where a continuation can stop
 
-1. [agent_mail census](../crates/agent_mail/src/census.rs) classifies top-level
-   native sessions as priced. External agents and subagents consume no native slot.
-2. [agent_ui admission](../crates/agent_ui/src/auto_prompt/continuation_cap.rs)
-   applies the budget to the applicant at stop, automatic fork and recovery.
-   At 3/3 native capacity a Codex stop can proceed to the decision stage.
-   A delayed fork with an unavailable or mismatched session defaults to priced.
+1. The [census](../crates/agent_mail/src/census.rs) counts active top-level
+   threads separately for Codex, Claude and native GLM across all windows.
+   A cap of three allows three per provider. Dormant waiters, subagents and
+   custom external agents consume no slots.
+2. For automatic overflow, [provider routing](../crates/agent_mail/src/provider_route.rs)
+   ranks installed providers. [Admission](../crates/agent_ui/src/auto_prompt/continuation_cap.rs)
+   checks the selected provider's capacity. A full GLM lane can still hand off
+   to Codex. Manual forks and subagents keep their original agent.
 3. [auto_prompt](../crates/auto_prompt/src/auto_prompt.rs) decides whether to
    resume. Admission alone does not guarantee another turn. In the journal,
    inspect the gate, decision, session and applicant on the same row.
@@ -19,9 +21,8 @@ are outside this inventory.
    resumes eligible idle views when job results arrive. A delivery-only
    address may retain mail until a matching view exists.
 
-Issue 142 landed the policy in `92abd3f853`. The census tests cover below,
-at and above capacity and the unlimited setting. The full UI and installed
-application checks remain open as of this snapshot.
+Issue 142 introduced the earlier policy in `92abd3f853`. Issue 143 extended
+provider routing to automatic overflow in `349dbcbeae`.
 
 ## Explicit binary targets
 
