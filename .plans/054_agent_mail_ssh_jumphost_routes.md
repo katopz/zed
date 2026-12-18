@@ -37,7 +37,7 @@ should ride it too: `ssh -J katopz@100.111.186.76 katopz@192.168.10.2`.
 - [x] Deploy binaries: agent-mail (+fleet-web on amo) to m3, amo, bmo (bmo via jump scp); kickstarted `dev.agent-mail.fleet-web` on amo
 - [x] Config: bmo jump route in rigs.json on m3, amo, bmo; bmo also gained m3/4090 jump-via-amo fallbacks for its reverse mail path (binary first, then config — old binaries can't parse object routes; 4090 stays direct-only, Windows OpenSSH lacks ProxyJump)
 - [x] E2E: probe bmo ok via jump from m3 (1566 ms) and amo (QUIET); signed `/api/fleet` shows `bmo ok=True routes=['100.100.117.44','192.168.10.2 via amo'] via=amo`; bmo's stranded Nov-6 mail to m3 rescued + delivered locally, bmo outbox clear
-- [ ] Commit+push develop (this commit)
+- [x] Commit+push develop (this commit) — LANDED; the hash recorded in `6d6887804f` (docs(plan): record 054 commit hash); row ticked 2026-12-18 amo housekeeping sweep (zed-amo housekeeping lane)
 
 ## Owner-gated / deferred
 - [x] **Tailscale Funnel on amo** — node-side funnel re-run by agent 2026-11-08; the CLI then revealed the remaining blocker: **Funnel is not enabled on the tailnet** (admin-console toggle). Owner must visit https://login.tailscale.com/f/funnel?node=nhWaA2E7Bi11CNTRL (or enable Funnel in the tailnet policy file) — after that the edge origin backend (amo.tail360d46.ts.net:443 → 127.0.0.1:8787, config store entries verified intact) resolves the current "edge is misconfigured" page into the working panel.

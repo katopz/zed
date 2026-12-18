@@ -91,7 +91,7 @@ timestamps in job records/mails are bmo-clock; the skew predates 057.
 
 ## Open (deferred, not blocking)
 
-- [ ] Other rigs (m3, 4090) still run the old binary — upgrade opportunistically; mixed-version is serde-safe, only sorting needs the new binary
+- [x] Other rigs (m3, 4090) still run the old binary — RESOLVED 2026-12-18 (amo housekeeping lane, verified): the all-rigs agent-mail deployment landed `a5de400344` on amo, bmo, m3 and 4090 (the 4090's installed binary checked on-box to carry the fix; the previous binary kept as `agent-mail.prev-r5.exe`), and that build post-dates the tiered-queue sort by a month — sorting no longer needs any upgrade. Ticked with the mixed-version serde-safety note now moot (all four on one build).
 - [-] Anti-starvation aging for the days tier (a stream of minutes jobs delays days jobs indefinitely) — accepted for now per the decree; revisit if it bites
 - [-] Boss (watch.rs) could auto-estimate known job classes and retier on incidents — proposal only
 - [ ] Zed GUI rebuild to show the panel meta additions in-app (text/tooltip already carry them via new-binary probes)
