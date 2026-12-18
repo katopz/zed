@@ -1,5 +1,5 @@
 # 143 — Boss `*@rig` work burns GLM; route Codex → Claude → GLM by usage, cap each provider separately
-**Status:** FIX LANDED (commit in summary) · LIVE CHECK PENDING ON NEXT ZED REBUILD · 2026-12-18 · agent_mail + agent + agent_ui · follows 124, 127, 138, 142
+**Status:** FIX LANDED dae699f489 · LIVE CHECK PENDING ON NEXT ZED REBUILD · 2026-12-18 · agent_mail + agent + agent_ui · follows 124, 127, 138, 142
 **Claimed:** zed-9d@amo, expires 2026-12-19T06:00:00Z
 
 ## Problem (owner report 2026-12-18)
@@ -31,6 +31,8 @@ Exhausted providers stay deliverable as a last resort, after GLM.
 - [x] Boss gate (`watch.rs`) blocks only when every lane is at cap; native mail-resume admission checks the GLM lane.
 - [x] Tests for routing order, per-lane caps, legacy snapshot compatibility.
 - [x] Idle Claude Code sessions advertise themselves in the Claude lane from their `claude-hook --wait` waiter (entry withdrawn when the waiter wakes); `zed_wake` no longer reads a Claude waiter entry as "Zed is running".
+- [x] agent-mail swapped on amo (`~/.cargo/bin/agent-mail`, previous kept as `agent-mail.prev-i143`); `rig status` reads `cap 3 per provider`.
+- [ ] Zed Dev bundle at dae699f489 on amo: rig job `01a28778-7b58-7173-a0cf-bf60f3c7d27a` (install only; owner relaunches). bmo/m3/4090 agent-mail + Zed redeploy to follow.
 - [ ] Live check after the next Zed + agent-mail rebuild on amo: `~/.agent-mail/provider_usage.json` is written, `agent-mail rig status` shows `cap 3 per provider [codex · claude · glm]`, and a boss `*@rig` re-fire resolves to a `codex-*` or Claude inbox while that provider is under 60 %.
 - [-] Spawn a fresh Codex/Claude thread when `*@rig` mail finds no live thread of the preferred provider (today it falls to the best live entry). Follow-up — needs an agent_ui spawner global like `MailWorkspaceOpener`.
 
