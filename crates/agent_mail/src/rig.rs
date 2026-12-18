@@ -933,7 +933,9 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
     let contention = contention(&jobs.managed_pids, &markers);
     let starvation =
         crate::jobs::starvation_reason(&jobs.queued, jobs.running.len(), contention.quiet())
-            .or_else(|| crate::jobs::drain_reason(&jobs.queued, jobs.running.len()));
+            .or_else(|| {
+                crate::jobs::drain_reason(&jobs.queued, jobs.running.len(), contention.quiet())
+            });
     let not_quiet_because = quiet_reasons(contention.not_quiet_because, jobs.running.len());
     RigProbe {
         rig,

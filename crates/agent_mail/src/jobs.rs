@@ -1518,8 +1518,45 @@ pub const DEFAULT_MAX_EXCLUSIVE_SEATS: usize = 3;
 pub fn drain_horizon(running: impl IntoIterator<Item = (Option<u64>, u64)>) -> Option<u64> {
     running
         .into_iter()
-        .map(|(est, elapsed)| est.unwrap_or(EST_PLACEHOLDER_SECS).saturating_sub(elapsed))
+        .map(|(est, elapsed)| {
+            let est = est.unwrap_or(EST_PLACEHOLDER_SECS);
+            // A job past its estimate ends at an unknown time, not now: a
+            // zero horizon froze every backfill behind one overrun 45 s job
+            // (amo 2026-12-18). The floor bounds what a backfill can add to
+            // the isolated start.
+            if elapsed >= est {
+                DRAIN_OVERRUN_HORIZON_SECS
+            } else {
+                est - elapsed
+            }
+        })
         .max()
+}
+
+/// The remaining time [`drain_horizon`] assumes for a running job already
+/// past its estimate.
+pub const DRAIN_OVERRUN_HORIZON_SECS: u64 = 15 * 60;
+
+/// How long an isolated exclusive waiting on FOREIGN contention (processes
+/// outside the managed queue) lets the queue flow instead of draining it.
+/// It cannot start while the foreign load lasts, so draining managed work
+/// only idles the box (amo 2026-12-18: one unmanaged 1-core process held
+/// 14 queued jobs). Past the grace the drain arms anyway, so a box with
+/// constant foreign churn cannot starve the isolated seat forever.
+pub const ISOLATED_FOREIGN_GRACE_SECS: u64 = 60 * 60;
+
+/// Whether an isolated exclusive blocked by foreign contention is still
+/// inside [`ISOLATED_FOREIGN_GRACE_SECS`]. Unknown time or submission
+/// keeps the drain (the conservative pre-grace rule).
+fn in_foreign_grace(job: &JobSpec, now: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    let Some(now) = now else {
+        return false;
+    };
+    let Ok(submitted) = chrono::DateTime::parse_from_rfc3339(&job.submitted_at) else {
+        return false;
+    };
+    let waited = now.signed_duration_since(submitted.with_timezone(&chrono::Utc));
+    waited.num_seconds() < i64::try_from(ISOLATED_FOREIGN_GRACE_SECS).unwrap_or(i64::MAX)
 }
 
 /// Whether a job behind a waiting isolated exclusive finishes inside the
@@ -1627,17 +1664,15 @@ pub fn admit_with(
                     && waiting_shorter.is_some_and(|tier| tier < job_tier(job.est_secs));
                 if lends(job) {
                     // The lending seat (the default since the flip; the old
-                    // `--load-invariant` records included). Starts into the
-                    // reserve beside managed Shared co-tenants — foreign
-                    // quiet only (the scheduler excludes the running managed
-                    // trees from the probe), the lane must be free
-                    // (concurrency-1 for any exclusive kind), and the ask
-                    // must fit what the shared pool left (the reserve is its
-                    // to consume).
+                    // `--load-invariant` records included). Starts beside
+                    // managed AND foreign co-tenants (owner 2026-12-18: a
+                    // lending seat promises no timing, so a 1-core foreign
+                    // process must not idle 25 cores): the ask must fit the
+                    // cores left after the reserve and the live load, which
+                    // already counts the foreign work.
                     if !held
                         && exclusive_seats < policy.max_exclusive_seats
                         && (!horizon_only || within_horizon(job, policy.drain_horizon_secs))
-                        && quiet
                         && cooled
                         && job.needs.cores
                             <= (capacity.cores - capacity.load1.unwrap_or(0.0).max(reserved.cores))
@@ -1663,6 +1698,9 @@ pub fn admit_with(
                 if !held && running.is_empty() && start.is_empty() && quiet && cooled {
                     start.push(job.id.clone());
                     return start;
+                }
+                if !quiet && !held && in_foreign_grace(job, policy.now) {
+                    continue;
                 }
                 draining = true;
                 if !held
@@ -1810,7 +1848,7 @@ pub fn starvation_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -
 /// only Shared jobs above the backfill cap behind it are held). Silent when
 /// nothing runs — the exclusive then starts on quiet, or
 /// [`starvation_reason`] names why it cannot.
-pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
+pub fn drain_reason(queued: &[JobLine], running_jobs: usize, quiet: bool) -> Option<String> {
     if running_jobs == 0 {
         return None;
     }
@@ -1818,6 +1856,13 @@ pub fn drain_reason(queued: &[JobLine], running_jobs: usize) -> Option<String> {
         !(job.lane.as_deref() == Some("Exclusive") && job.isolated == Some(true))
     });
     let exclusive = from_exclusive.next()?;
+    if !quiet {
+        return Some(format!(
+            "isolated exclusive {} waits for foreign contenders to leave; the queue keeps flowing for its first {} min, then the drain arms",
+            short(&exclusive.id),
+            ISOLATED_FOREIGN_GRACE_SECS / 60,
+        ));
+    }
     let held = from_exclusive
         .filter(|job| {
             job.lane.as_deref() == Some("Shared")
@@ -2783,6 +2828,24 @@ impl Mailroom {
                 record.poison_blips.extend(new_blips);
                 record.poison_tolerated.extend(gone);
                 fresh.extend(promoted);
+                // A lending seat starts beside foreign work by design
+                // (owner 2026-12-18), so foreign processes are co-tenants
+                // to disclose, never poison to mail or auto-cancel on.
+                if lends_running(&record.spec) && !fresh.is_empty() {
+                    let before = record.poison_tolerated.len();
+                    for poison in fresh.drain(..) {
+                        if !record
+                            .poison_tolerated
+                            .iter()
+                            .any(|tolerated| tolerated.pid == poison.pid)
+                        {
+                            record.poison_tolerated.push(poison);
+                        }
+                    }
+                    if record.poison_tolerated.len() > before {
+                        write_json(&record_path, &record)?;
+                    }
+                }
                 // sprint!326 T5: the decide window's expiry — only for a
                 // job with someone to decide, and never once they kept it.
                 if auto_cancel.is_none() {

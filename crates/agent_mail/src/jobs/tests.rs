@@ -780,8 +780,13 @@ fn drain_horizon_backfills_jobs_that_finish_before_the_running_set() {
         )
         .is_empty()
     );
-    // An over-estimate running job leaves no horizon to backfill into.
-    assert_eq!(drain_horizon([(Some(600), 900)]), Some(0));
+    // An over-estimate running job ends at an unknown time, not now: it
+    // keeps the overrun floor so short backfills still flow (amo
+    // 2026-12-18: one overrun 45 s job froze 14 queued jobs).
+    assert_eq!(
+        drain_horizon([(Some(600), 900)]),
+        Some(DRAIN_OVERRUN_HORIZON_SECS)
+    );
     assert_eq!(drain_horizon([(Some(600), 0), (None, 0)]), Some(3600));
     assert_eq!(drain_horizon(std::iter::empty()), None);
 }
@@ -1014,16 +1019,19 @@ fn i139_drain_reason_names_the_isolated_exclusive_and_held_count() {
         line("unest", "Shared", None),
         line("short", "Shared", Some(600)),
     ];
-    let reason = super::drain_reason(&queue, 2).unwrap();
+    let reason = super::drain_reason(&queue, 2, true).unwrap();
     assert!(
         reason.contains("isolated exclusive 01xyz000") || reason.contains("01xyz000"),
         "{reason}"
     );
     assert!(reason.contains("2 running job(s)"), "{reason}");
     assert!(reason.contains("2 long Shared job(s)"), "{reason}");
-    assert!(super::drain_reason(&queue, 0).is_none(), "nothing runs");
     assert!(
-        super::drain_reason(&queue[..1], 1).is_none(),
+        super::drain_reason(&queue, 0, true).is_none(),
+        "nothing runs"
+    );
+    assert!(
+        super::drain_reason(&queue[..1], 1, true).is_none(),
         "an LI exclusive arms no drain"
     );
 }
@@ -4785,4 +4793,65 @@ fn rig_log_names_the_canceller_when_the_record_carries_one() {
     write_json(&done.join(format!("{}.json", spec.id)), &record).unwrap();
     let plain = room.job_log(&spec.id, 40).unwrap();
     assert!(!plain.contains("CANCELLED BY"), "{plain}");
+}
+
+/// amo 2026-12-18: one unmanaged 1-core process (plan494_t4ab_cell) kept
+/// the box "not quiet"; every lending exclusive refused and an isolated
+/// head drained the managed queue it could never start behind, so 14 jobs
+/// sat queued at load 3.6/30.
+#[test]
+fn foreign_contention_never_idles_lending_seats_or_drains_for_a_blocked_isolated_head() {
+    let now = chrono::Utc::now();
+    let running = [est(job("over", Lane::Shared, 1.0), 45)];
+    let queue = [
+        est(lend_job("lend_short", 2.0), 55),
+        submitted_ago(est(isolated_job("iso", 4.0), 720), now, 600),
+        est(job("shared", Lane::Shared, 5.0), 32 * 60),
+        est(lend_job("lend_long", 12.0), 5400),
+    ];
+    let policy = AdmitPolicy {
+        now: Some(now),
+        drain_horizon_secs: drain_horizon([(Some(45), 240)]),
+        ..AdmitPolicy::default()
+    };
+    let room = capacity(30.0, 1.0);
+    assert_eq!(
+        admit_with(&queue, &running, &room, false, true, &NO_QUOTAS, &policy),
+        vec!["lend_short", "shared", "lend_long"],
+        "foreign load is capacity, not a veto: lending seats and the queue flow"
+    );
+    // Quiet box: the drain is real, so the long Shared job behind the
+    // isolated head holds (lending seats keep their pre-existing lane rule).
+    assert_eq!(
+        admit_with(&queue, &running, &room, true, true, &NO_QUOTAS, &policy),
+        vec!["lend_short", "lend_long"],
+    );
+    // Past the grace the drain arms even under foreign churn (no starvation).
+    let aged = [
+        submitted_ago(
+            est(isolated_job("iso", 4.0), 720),
+            now,
+            ISOLATED_FOREIGN_GRACE_SECS as i64 + 60,
+        ),
+        est(job("shared", Lane::Shared, 5.0), 32 * 60),
+    ];
+    assert!(admit_with(&aged, &running, &room, false, true, &NO_QUOTAS, &policy).is_empty());
+    // The lending ask still has to fit the cores the foreign load leaves.
+    let busy = capacity(30.0, 29.0);
+    assert!(
+        admit_with(&queue[..1], &[], &busy, false, true, &NO_QUOTAS, &policy).is_empty(),
+        "29 of 30 cores busy: a 2-core lending seat waits"
+    );
+}
+
+#[test]
+fn drain_reason_says_the_queue_flows_while_foreign_contention_blocks_the_isolated_head() {
+    let queue = [JobLine {
+        id: "7821e228-0000".into(),
+        lane: Some("Exclusive".into()),
+        isolated: Some(true),
+        ..JobLine::default()
+    }];
+    let reason = super::drain_reason(&queue, 1, false).unwrap();
+    assert!(reason.contains("foreign contenders"), "{reason}");
 }

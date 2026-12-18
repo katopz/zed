@@ -144,3 +144,33 @@ multi-rig cell together.
 - T8 mis-classification hint — Exclusive/GPU-serial ≥ 1 h at mean job-tree CPU < 50% → one-shot log line + record field + FYI mail + `HINT low-cpu` render. CPU-only, disclosed (no sudo-free macOS GPU probe).
 - Drain arms at the next-admissible plain exclusive (not only the head); `drain_reason` + seat columns in `rig status`.
 - Still deferred: running-job reclass (observed-usage seat ask); 4090/m3 binary swaps at next sync.
+
+## Addendum — foreign contention stops idling the box (owner 2026-12-18)
+
+amo panel: 1 managed 1-core job running at load 3.6/30, 14 queued (5
+exclusives), none starting. Two causes, both scheduler-side:
+
+- **A 1-core foreign process vetoed every exclusive.** `plan494_t4ab_cell`
+  (unmanaged, riir-train) made the box not quiet; lending seats required
+  foreign quiet, and a running lending seat was poisoned (auto-cancel after
+  the decide window) by any foreign process. Fixed: a lending seat starts
+  beside foreign work when its ask fits `cores - max(load1, reserve)`, and
+  foreign processes beside a running lending seat land in
+  `poison_tolerated` (disclosed, never mailed or cancelled). Isolated
+  seats keep the full foreign-poison contract.
+- **An isolated head drained a queue it could not start behind.** While
+  foreign contention lasts the isolated seat cannot start, so draining
+  managed work only idled cores. It now lets the queue flow for
+  `ISOLATED_FOREIGN_GRACE_SECS` (1h) from submission, then the drain arms
+  as before (no starvation under constant foreign churn). `rig status`
+  says so instead of "drain".
+- **An overrun running job zeroed the drain horizon**, freezing every
+  backfill behind a 45 s job 4 min over. Past its estimate a job now
+  counts `DRAIN_OVERRUN_HORIZON_SECS` (15m) remaining.
+
+Noise answer: the core cap and the injected thread caps
+(`CARGO_BUILD_JOBS`/`RAYON_NUM_THREADS`/`OMP_NUM_THREADS`) already keep a
+lending seat's cores to itself; the residue is shared memory bandwidth,
+cache and thermals, a few percent at most. Isolation is for cells whose
+pass margin is inside that (i289: 8% measured against a 10% ceiling,
+batched into one drain, `739bf7cf`); everything else books lending.
