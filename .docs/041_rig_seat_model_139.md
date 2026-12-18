@@ -95,7 +95,7 @@ image, so supervising runners/hooks kept running). Trap: the pre-fix 4090
 binary spawned a `NAME=VALUE` argv prefix as the program (os error 123) — use
 cargo flags, not env prefixes, for 4090 jobs. The stale 04:34Z
 `agent-mail.new.exe` stage there predates dd101689ec: never swap it in.
-Zed Dev app rebuild (panel wording) = amo rig job `f6af52a6`.
+Zed Dev app: r1 `f6af52a6` died on a develop build break (`c99c2fe957` made `JobAction::Cancel` a struct variant; rig_panel fixed in `6dfa27145d`); r2 `490e1fe8` built + installed the bundle from `cf2b089341` (carries the seat wording and `OVER EST (real …)`; its exit 1 is the known cosmetic `mv … dmg/` line, which skipped the chained swap); hot-swap job `c2dc6` relaunched Zed Dev 2026-12-18 09:30 local (pid 6919), 3/3 recent threads resumed, 18 resume on their next mail (issue 099). Chain the swap with `;` or a separate job, never `&&` after `bundle-mac -i`.
 
 ## Addendum — overrun reads the honest estimate; boss:overrun (2026-12-18)
 
