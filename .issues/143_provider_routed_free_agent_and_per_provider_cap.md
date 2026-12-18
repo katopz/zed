@@ -1,6 +1,6 @@
 # 143 — Boss `*@rig` work burns GLM; route Codex → Claude → GLM by usage, cap each provider separately
 **Status:** FIX LANDED dae699f489 · LIVE CHECK PENDING ON NEXT ZED REBUILD · 2026-12-18 · agent_mail + agent + agent_ui · follows 124, 127, 138, 142
-**Claimed:** zed-9d@amo, expires 2026-12-19T06:00:00Z
+**Claimed:** zed-9d@amo, 1797660000, expires 2026-12-19T06:00:00Z
 
 ## Problem (owner report 2026-12-18)
 
