@@ -174,3 +174,7 @@ lending seat's cores to itself; the residue is shared memory bandwidth,
 cache and thermals, a few percent at most. Isolation is for cells whose
 pass margin is inside that (i289: 8% measured against a 10% ceiling,
 batched into one drain, `739bf7cf`); everything else books lending.
+
+Deploy `a5de400344`: amo, bmo, m3 via atomic `.new` + `mv`; 4090 built by
+rig job `f7a0c82e` (first try `816281ec` lost the GitHub pipe mid-pull),
+rename-swapped (old kept as `agent-mail.prev-r5.exe`), build dir removed.
