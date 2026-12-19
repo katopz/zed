@@ -1087,6 +1087,25 @@ impl NativeAgent {
         acp_thread
     }
 
+    /// Plan 053 refinement: the thread was deleted from history while its
+    /// session is still live. The DB row and the derived mail name are gone,
+    /// so the session must not stay pinned — release it through the normal
+    /// path (save, mailbox drop, inbox republish); the poller's next prune
+    /// drops its mail pins once `sessions.contains_key` turns false. No-op
+    /// when the session already released.
+    pub(crate) fn release_live_session(
+        &mut self,
+        session_id: &acp_v2::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let acp_thread_id = session.acp_thread.entity_id();
+        let draft_prompt = session.draft_prompt(cx);
+        self.release_session(session_id, acp_thread_id, draft_prompt, cx);
+    }
+
     fn cancel_session(&mut self, session_id: &acp_v2::SessionId) {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
@@ -3462,7 +3481,12 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
 
     fn session_list(&self, cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
         let thread_store = self.0.read(cx).thread_store.clone();
-        Some(Rc::new(NativeAgentSessionList::new(thread_store, cx)) as _)
+        let agent = self.0.downgrade();
+        Some(Rc::new(NativeAgentSessionList::new_for_agent(
+            thread_store,
+            Some(agent),
+            cx,
+        )) as _)
     }
 
     fn telemetry(&self) -> Option<Rc<dyn acp_thread::AgentTelemetry>> {
@@ -3586,13 +3610,23 @@ impl acp_thread::AgentTelemetry for NativeAgentConnection {
 
 pub struct NativeAgentSessionList {
     thread_store: Entity<ThreadStore>,
+    /// The owning agent, weak: deleting a thread whose session is still live
+    /// must release it (plan 053 refinement) — the DB row is gone, so a live
+    /// session would keep its mail pin and inbox claim until restart. Weak
+    /// because the list is handed out per `session_list()` call and must not
+    /// keep a released agent alive.
+    agent: Option<WeakEntity<NativeAgent>>,
     updates_tx: async_channel::Sender<acp_thread::SessionListUpdate>,
     updates_rx: async_channel::Receiver<acp_thread::SessionListUpdate>,
     _subscription: Subscription,
 }
 
 impl NativeAgentSessionList {
-    fn new(thread_store: Entity<ThreadStore>, cx: &mut App) -> Self {
+    fn new_for_agent(
+        thread_store: Entity<ThreadStore>,
+        agent: Option<WeakEntity<NativeAgent>>,
+        cx: &mut App,
+    ) -> Self {
         let (tx, rx) = async_channel::unbounded();
         let this_tx = tx.clone();
         let subscription = cx.observe(&thread_store, move |_, _| {
@@ -3602,6 +3636,7 @@ impl NativeAgentSessionList {
         });
         Self {
             thread_store,
+            agent,
             updates_tx: tx,
             updates_rx: rx,
             _subscription: subscription,
@@ -3633,13 +3668,40 @@ impl AgentSessionList for NativeAgentSessionList {
     }
 
     fn delete_session(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Task<Result<()>> {
-        self.thread_store
-            .update(cx, |store, cx| store.delete_thread(session_id.clone(), cx))
+        // Plan 053 refinement: the DB row (and the derived `zed-<id>` mail
+        // name) is being deleted; if a live session still runs for it, release
+        // it — otherwise its mail pins and inbox claim survive until restart
+        // and the inbox keeps consuming mail for a thread that no longer
+        // exists. The release path already drops the mailbox and republishes
+        // the inboxes; the poller's next prune then drops the pins on
+        // `sessions.contains_key == false`.
+        let task = self
+            .thread_store
+            .update(cx, |store, cx| store.delete_thread(session_id.clone(), cx));
+        if let Some(agent) = self.agent.as_ref().and_then(|agent| agent.upgrade()) {
+            agent.update(cx, |agent, cx| {
+                agent.release_live_session(session_id, cx);
+            });
+        }
+        task
     }
 
     fn delete_sessions(&self, cx: &mut App) -> Task<Result<()>> {
-        self.thread_store
-            .update(cx, |store, cx| store.delete_threads(cx))
+        // Same law as `delete_session` for the clear-all case (plan 053
+        // refinement): every live session whose history just went away
+        // releases, so no pin or inbox claim outlives its thread.
+        let task = self
+            .thread_store
+            .update(cx, |store, cx| store.delete_threads(cx));
+        if let Some(agent) = self.agent.as_ref().and_then(|agent| agent.upgrade()) {
+            agent.update(cx, |agent, cx| {
+                let session_ids: Vec<acp_v2::SessionId> = agent.sessions.keys().cloned().collect();
+                for session_id in session_ids {
+                    agent.release_live_session(&session_id, cx);
+                }
+            });
+        }
+        task
     }
 
     fn watch(
@@ -9993,6 +10055,61 @@ mod internal_tests {
             assert!(
                 agent.sessions.is_empty(),
                 "dropping the active session after thread_summary should unload it"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_delete_session_releases_the_live_session(cx: &mut TestAppContext) {
+        let _fake = init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/",
+            json!({
+                "a": {
+                    "file.txt": "hello"
+                }
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let agent = cx
+            .update(|cx| NativeAgent::new(thread_store.clone(), Templates::new(), fs.clone(), cx));
+        let connection = Rc::new(NativeAgentConnection(agent.clone()));
+
+        let acp_thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), PathList::new(&[Path::new("")]), cx)
+            })
+            .await
+            .unwrap();
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        agent.read_with(cx, |agent, _| {
+            assert!(
+                agent.sessions.contains_key(&session_id),
+                "session should be live before delete"
+            );
+        });
+
+        // Plan 053 refinement: deleting the thread's history releases the
+        // live session (its mail pins and inbox claim die with it), instead
+        // of holding the AcpThread until restart.
+        cx.update(|cx| {
+            let list = connection.session_list(cx).unwrap();
+            list.delete_session(&session_id, cx)
+        })
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        agent.read_with(cx, |agent, _| {
+            assert!(
+                !agent.sessions.contains_key(&session_id),
+                "deleting history must release the live session"
             );
         });
     }
