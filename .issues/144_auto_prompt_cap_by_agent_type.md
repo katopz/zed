@@ -2,6 +2,8 @@
 
 **Status:** OPEN — filed 2026-12-20 (owner directive, m3); design issue, no code touched. Follows 124, 127, 138, 141, 142, 143.
 
+**Claimed:** katgpt-rs-c9@amo (zed i144), 1766203100, expires 2026-12-22T05:05:00Z
+
 ## The ask (owner spec, verbatim structure)
 
 1. **2 caps for zed native (GLM)** — the GLM lane's own cap value.
