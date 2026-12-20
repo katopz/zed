@@ -92,9 +92,20 @@ pub enum ThreadMessageDelivery {
         /// Non-queued delivery modes ride the envelope (issue 046).
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
-        /// For `*@rig`: the agent whose inbox actually took the mail.
+        /// For `*@rig` (and a forwarded name): the inbox that took the mail,
+        /// `_any` when no live agent could (issue 146).
         #[serde(skip_serializing_if = "Option::is_none")]
         resolved_to: Option<String>,
+        /// The provider of the agent that took `*@rig` mail.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolved_provider: Option<String>,
+        /// What wakes that agent; absent when nothing vouches for a wake.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wake_path: Option<String>,
+        /// Why `*@rig` mail parked instead of reaching an agent, e.g.
+        /// `no-wakeable-candidate`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 

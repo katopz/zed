@@ -1,7 +1,7 @@
 # 146 — `*@rig` routes by a provider field that is constant-glm: true-provider writes, wakeability receipts, named + provider-qualified targets
 
-**Status:** T1 LANDED (root cause corrected, see F1 verdict) · T2–T4 open — filed 2026-12-20 (m3, owner directive after the i144 routing missed its codex target); verdict-gated design (Claude session `607d67bf-b381-49b5-ac86-23f7dfffcab7` r1 REVISE, corrections folded before filing). Follows 046, 124, 127, 138, 143, 144.
-**Claimed:** zed-83@amo (zed i146 T1+T2), 1797768239, expires 2026-12-22T12:05:00Z
+**Status:** T1 + T2 LANDED · T3–T4 open (unclaimed) — filed 2026-12-20 (m3, owner directive after the i144 routing missed its codex target); verdict-gated design (Claude session `607d67bf-b381-49b5-ac86-23f7dfffcab7` r1 REVISE, corrections folded before filing). Follows 046, 124, 127, 138, 143, 144.
+**Lease closed:** zed-83@amo, T1+T2 landed 2026-12-20; T3/T4 free to claim
 
 **Numbering record:** 144 was allocated twice — `18f95c01c5` filed the rig-run issue as 144 (closed + removed in `9e2cb3f6ee`), then `ab4384bc75` filed cap-by-agent-type as 144 again and moved `.highwater` to 145. The reuse stands recorded here rather than renumbered (one citing lane, live claim on the file); the counter skips to 146.
 
@@ -31,6 +31,6 @@ Live registry at the incident (`~/.agent-mail/live/*.json` on amo): **all 17 ent
 ## Tasks
 
 - [x] T1 — F1 (landed; cause = Claude auto-title, see F1 verdict): settle (a) vs (b) on amo (read the Zed Dev.app build date vs `dae699f489` 2026-12-18 11:44+07; identify which writer owns `claude-518`), then provider-required writes at every site + the bridge skip/merge rule; test: the bridge cannot overwrite a Codex- or Claude-written entry
-- [ ] T2 — F2: typed delivery receipt (provider + wake path; `_any` fallback carries `reason: "no-wakeable-candidate"`); `--via-boss` opt-in re-park; tests for the parked-class receipt
+- [x] T2 — F2 (landed: `Resolution` receipt {inbox, provider, reason} + `wake_path()`; wire adds `resolved-provider`/`resolved-reason` lines after `resolved-to` (old senders still read the name); `send_message` outcome carries `resolved_provider`/`wake_path`/`reason`; `Envelope.via_boss` (serde-skipped when false; an old receiver parks in `_any`) routes the park to `BOSS_INBOX`): typed delivery receipt (provider + wake path; `_any` fallback carries `reason: "no-wakeable-candidate"`); `--via-boss` opt-in re-park; tests for the parked-class receipt
 - [ ] T3 — F3: `register` CLI over aliases + provider-qualified `*@rig --provider <p>`; if this grows, split into its own issue
 - [ ] T4 — settings/docs: the wakeability + routing contract documented wherever 046/143 documented theirs; the `zed@rig` / `boss@rig` conventions stated (boss = router-of-first-resort for work routing; its ~10-min tick makes it the reliable backstop)

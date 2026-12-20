@@ -319,6 +319,7 @@ mod tests {
             reply_to: None,
             deliver_at: None,
             mode: crate::MailMode::default(),
+            via_boss: false,
             body: body.to_string(),
         };
 

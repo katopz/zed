@@ -152,6 +152,11 @@ pub struct Envelope {
     /// default and is left off the wire, so old payloads decode unchanged.
     #[serde(default, skip_serializing_if = "MailMode::is_default")]
     pub mode: MailMode,
+    /// `send --via-boss` (issue 146): `*@rig` mail no live agent can take
+    /// goes to the boss inbox instead of parking in `_any`. A receiver that
+    /// predates the field ignores it and parks the mail in `_any`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_boss: bool,
     pub body: String,
 }
 
@@ -389,10 +394,10 @@ pub struct SendReport {
     /// Set when the rig was unreachable: the message waits in the outbox and
     /// is retried by [`Mailroom::flush_outbox`]; this is why it could not go now.
     pub queued: Option<String>,
-    /// For `*@rig` sends: the agent whose inbox took the mail (deliver-time
-    /// resolution, issue 046). `None` when the mail went to the shared `_any`
-    /// inbox to be claimed, or the target named an agent directly.
-    pub resolved_to: Option<String>,
+    /// Where deliver-time resolution filed the mail (issues 046/146): every
+    /// `*@rig` send, and a forwarded name. `None` when the target named an
+    /// agent's inbox directly.
+    pub resolved_to: Option<Resolution>,
     pub elapsed: Duration,
 }
 
@@ -431,11 +436,73 @@ fn parse_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn resolved_from_lines(lines: &[String]) -> Option<String> {
-    lines.iter().rev().find_map(|line| {
-        line.strip_prefix("resolved-to ")
-            .map(str::to_string)
-            .filter(|name| validate_name(name).is_ok())
+/// `*@rig` mail no live wakeable entry could take: parked in `_any` for the
+/// first claimant (issue 146).
+pub const NO_WAKEABLE_CANDIDATE: &str = "no-wakeable-candidate";
+
+/// The fleet boss's work-routing inbox: it drains what lands here every tick.
+pub const BOSS_INBOX: &str = "boss";
+
+/// Where deliver-time resolution filed a mail (issues 046/146).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    pub inbox: String,
+    /// The provider of the live entry that took `*@rig` mail; `None` for a
+    /// forward, a park in `_any`, or a receipt from an older receiver.
+    pub provider: Option<census::Provider>,
+    /// Why the mail did not reach a specific agent, e.g.
+    /// [`NO_WAKEABLE_CANDIDATE`].
+    pub reason: Option<String>,
+}
+
+impl Resolution {
+    fn forwarded(inbox: String) -> Self {
+        Self {
+            inbox,
+            provider: None,
+            reason: None,
+        }
+    }
+
+    /// What wakes the inbox that took the mail: the receipt promises a wake
+    /// only where a live writer vouches for one.
+    pub fn wake_path(&self) -> Option<&'static str> {
+        self.provider.map(|provider| match provider {
+            census::Provider::Glm => "zed-native mail bridge",
+            census::Provider::Claude => "claude waiter hook",
+            census::Provider::Codex => "zed codex thread watch",
+        })
+    }
+
+    /// The `deliver` command's receipt lines, read back by
+    /// [`resolution_from_lines`]. `resolved-to` stays first and alone for
+    /// senders that predate the other two.
+    pub fn wire_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("resolved-to {}", self.inbox)];
+        if let Some(provider) = self.provider {
+            lines.push(format!("resolved-provider {}", provider.as_str()));
+        }
+        if let Some(reason) = &self.reason {
+            lines.push(format!("resolved-reason {reason}"));
+        }
+        lines
+    }
+}
+
+fn resolution_from_lines(lines: &[String]) -> Option<Resolution> {
+    let value = |prefix: &str| {
+        lines
+            .iter()
+            .rev()
+            .find_map(|line| line.strip_prefix(prefix).map(str::trim))
+    };
+    let inbox = value("resolved-to ").filter(|name| validate_name(name).is_ok())?;
+    Some(Resolution {
+        inbox: inbox.to_string(),
+        provider: value("resolved-provider ").and_then(census::Provider::parse),
+        reason: value("resolved-reason ")
+            .filter(|reason| validate_name(reason).is_ok())
+            .map(str::to_string),
     })
 }
 
@@ -666,9 +733,9 @@ impl Mailroom {
     /// scheduler process.
     /// Files a `*@rig` envelope into the best live inbox when the liveness
     /// registry has a fresh entry, else into the shared `_any` inbox to be
-    /// claimed (today's behavior). Returns the resolved inbox name when
-    /// `*@rig` mail landed somewhere specific (issue 046 receipts).
-    pub fn deliver(&self, envelope: &Envelope) -> Result<Option<String>> {
+    /// claimed. Every `*@rig` delivery returns a typed receipt, a park in
+    /// `_any` included (issue 146), as does a forwarded name.
+    pub fn deliver(&self, envelope: &Envelope) -> Result<Option<Resolution>> {
         let address = Address::parse(&envelope.to)?;
         validate_name(&envelope.id)?;
         let due = envelope
@@ -680,17 +747,38 @@ impl Mailroom {
             })
             .transpose()?
             .filter(|due| *due > self.now());
-        let inbox_name = match address.name.as_str() {
-            ANY_NAME => self
-                .live_agents()
-                .first()
-                // Registry names are re-validated: they become directory names.
-                .map(|agent| validate_name(&agent.name).map(|name| name.to_string()))
-                .transpose()?
-                .unwrap_or_else(|| ANY_NAME.to_string()),
-            name => self.forward_target(name),
+        let (inbox_name, resolved) = match address.name.as_str() {
+            ANY_NAME => match self.live_agents().into_iter().next() {
+                Some(agent) => {
+                    // Registry names are re-validated: they become directory names.
+                    let inbox = validate_name(&agent.name)?.to_string();
+                    let resolution = Resolution {
+                        inbox: inbox.clone(),
+                        provider: Some(agent.provider),
+                        reason: None,
+                    };
+                    (inbox, Some(resolution))
+                }
+                None => {
+                    let inbox = if envelope.via_boss {
+                        BOSS_INBOX
+                    } else {
+                        ANY_NAME
+                    };
+                    let resolution = Resolution {
+                        inbox: inbox.to_string(),
+                        provider: None,
+                        reason: Some(NO_WAKEABLE_CANDIDATE.to_string()),
+                    };
+                    (inbox.to_string(), Some(resolution))
+                }
+            },
+            name => {
+                let inbox = self.forward_target(name);
+                let resolved = (inbox != name).then(|| Resolution::forwarded(inbox.clone()));
+                (inbox, resolved)
+            }
         };
-        let resolved = (inbox_name != address.name).then_some(inbox_name.clone());
         // `*@rig` may resolve to a different inbox on each attempt, so the
         // at-least-once outbox retry dedups across every inbox, not just the
         // resolved one.
@@ -1146,6 +1234,7 @@ impl Mailroom {
             reply_to,
             deliver_at: None,
             mode: MailMode::Queued,
+            via_boss: false,
             body,
         })
     }
@@ -1189,7 +1278,7 @@ impl Mailroom {
         rigs: &Rigs,
         rig_name: &str,
         envelope: &Envelope,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<Resolution>)> {
         let rig = rigs.rigs.get(rig_name).with_context(|| {
             format!(
                 "unknown rig {rig_name:?}; known: {} (edit {})",
@@ -1210,7 +1299,7 @@ impl Mailroom {
                 &format!("delivered {}", envelope.id),
             ) {
                 Ok(lines) => {
-                    return Ok((route.to_string(), resolved_from_lines(&lines)));
+                    return Ok((route.to_string(), resolution_from_lines(&lines)));
                 }
                 Err(error) => failures.push(format!("{route}: {error:#}")),
             }
@@ -2309,7 +2398,10 @@ mod tests {
 
         let after = room.compose(&to_old, "me", "after".into(), None).unwrap();
         let report = room.send(&after).unwrap();
-        assert_eq!(report.resolved_to.as_deref(), Some("zed-new"));
+        assert_eq!(
+            report.resolved_to,
+            Some(Resolution::forwarded("zed-new".into()))
+        );
         assert_eq!(room.claim(&new).unwrap(), vec![pending, after]);
 
         // Chains resolve to the end; cycles are refused.
@@ -2476,6 +2568,7 @@ mod tests {
             reply_to: None,
             deliver_at: Some("2026-11-18T22:20:00+00:00".into()),
             mode: MailMode::Queued,
+            via_boss: false,
             body: "wake".into(),
         };
         let rendered = render(std::slice::from_ref(&scheduled), None);
@@ -2775,6 +2868,7 @@ mod tests {
             reply_to: None,
             deliver_at: None,
             mode: MailMode::Fyi,
+            via_boss: false,
             body: "hi".into(),
         };
         let text = serde_json::to_string(&envelope).unwrap();
@@ -2905,6 +2999,7 @@ mod tests {
             reply_to: None,
             deliver_at: None,
             mode: MailMode::Fyi,
+            via_boss: false,
             body: "advisory".into(),
         };
         let text = render(&[envelope], Some("zed-bb"));
@@ -3182,9 +3277,13 @@ mod tests {
         let room = mailroom(dir.path(), "m3");
         let any = Address::parse("*@m3").unwrap();
 
-        // No registry: mail lands in the shared `_any` inbox, unresolved.
+        // No registry: mail parks in the shared `_any` inbox, and the
+        // receipt says so instead of promising a wake (issue 146).
         let envelope = room.compose(&any, "peer@m3", "first".into(), None).unwrap();
-        assert_eq!(room.deliver(&envelope).unwrap(), None);
+        let parked = room.deliver(&envelope).unwrap().unwrap();
+        assert_eq!(parked.inbox, ANY_NAME);
+        assert_eq!(parked.reason.as_deref(), Some(NO_WAKEABLE_CANDIDATE));
+        assert_eq!(parked.wake_path(), None);
         assert!(dir.path().join("inbox/_any/new").exists());
 
         // Stale entries are ignored (a dead Zed must not resolve): an entry
@@ -3213,8 +3312,11 @@ mod tests {
         let envelope = room
             .compose(&any, "peer@m3", "second".into(), None)
             .unwrap();
-        let resolved = room.deliver(&envelope).unwrap();
-        assert_eq!(resolved.as_deref(), Some("zed-idle"));
+        let resolved = room.deliver(&envelope).unwrap().unwrap();
+        assert_eq!(resolved.inbox, "zed-idle");
+        assert_eq!(resolved.provider, Some(census::Provider::Glm));
+        assert_eq!(resolved.reason, None);
+        assert_eq!(resolved.wake_path(), Some("zed-native mail bridge"));
         let claimed = room.claim(&["zed-idle".to_string()]).unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].body, "second");
@@ -3250,7 +3352,9 @@ mod tests {
         };
         let resolve = |body: &str| {
             let envelope = room.compose(&any, "boss@m3", body.into(), None).unwrap();
-            room.deliver(&envelope).unwrap()
+            room.deliver(&envelope)
+                .unwrap()
+                .map(|resolution| resolution.inbox)
         };
         live_entry(&room, "zed-glm", "idle", "thread");
         room.write_live_entry("claude-a", "idle", "thread", census::Provider::Claude);
@@ -3272,6 +3376,63 @@ mod tests {
     }
 
     #[test]
+    fn via_boss_sends_unclaimable_any_mail_to_the_boss_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let any = Address::parse("*@m3").unwrap();
+        let mut envelope = room
+            .compose(&any, "peer@m3", "route me".into(), None)
+            .unwrap();
+        envelope.via_boss = true;
+        let resolution = room.deliver(&envelope).unwrap().unwrap();
+        assert_eq!(resolution.inbox, BOSS_INBOX);
+        assert_eq!(resolution.reason.as_deref(), Some(NO_WAKEABLE_CANDIDATE));
+        assert_eq!(room.claim(&[BOSS_INBOX.to_string()]).unwrap().len(), 1);
+
+        // A live candidate still takes it: the flag only reroutes the park.
+        live_entry(&room, "zed-live", "idle", "thread");
+        let mut envelope = room
+            .compose(&any, "peer@m3", "take me".into(), None)
+            .unwrap();
+        envelope.via_boss = true;
+        assert_eq!(room.deliver(&envelope).unwrap().unwrap().inbox, "zed-live");
+
+        // The flag stays off the wire unless set, so old receivers decode it.
+        envelope.via_boss = false;
+        assert!(
+            !serde_json::to_string(&envelope)
+                .unwrap()
+                .contains("via_boss")
+        );
+    }
+
+    #[test]
+    fn resolution_receipt_round_trips_and_reads_old_receivers() {
+        let resolution = Resolution {
+            inbox: "claude-a".into(),
+            provider: Some(census::Provider::Claude),
+            reason: None,
+        };
+        let mut lines = resolution.wire_lines();
+        lines.push("delivered 01".into());
+        assert_eq!(resolution_from_lines(&lines), Some(resolution));
+
+        let parked = Resolution {
+            inbox: ANY_NAME.into(),
+            provider: None,
+            reason: Some(NO_WAKEABLE_CANDIDATE.into()),
+        };
+        assert_eq!(resolution_from_lines(&parked.wire_lines()), Some(parked));
+
+        // A receiver that predates issue 146 prints only `resolved-to`.
+        assert_eq!(
+            resolution_from_lines(&["resolved-to zed-x".into()]),
+            Some(Resolution::forwarded("zed-x".into()))
+        );
+        assert_eq!(resolution_from_lines(&["delivered 01".into()]), None);
+    }
+
+    #[test]
     fn any_delivery_dedups_across_inboxes_on_retry() {
         let dir = tempfile::tempdir().unwrap();
         let room = mailroom(dir.path(), "m3");
@@ -3281,7 +3442,13 @@ mod tests {
         let mut envelope = room
             .compose(&any, "peer@m3", "once only".into(), None)
             .unwrap();
-        assert_eq!(room.deliver(&envelope).unwrap().as_deref(), Some("zed-one"));
+        assert_eq!(
+            room.deliver(&envelope)
+                .unwrap()
+                .map(|resolution| resolution.inbox)
+                .as_deref(),
+            Some("zed-one")
+        );
 
         // The outbox retry re-sends the same id after the recipient's status
         // changed: it must not land in a second inbox.

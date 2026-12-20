@@ -8,14 +8,18 @@ agent-mail — message coding agents on other machines (and this one) over SSH
 
 USAGE:
   agent-mail send [<name@rig | *@rig | all@rig> | --to ADDR] [--from NAME] [--reply-to ID]
-                       [--at WHEN] [--mode urgent|steering|fyi|queued] [--no-witness] [MESSAGE...]
+                       [--at WHEN] [--mode urgent|steering|fyi|queued] [--no-witness] [--via-boss]
+                       [MESSAGE...]
                        a body pairing a commit sha with remote-state words (origin, pushed,
                        erased, ...) gets a witness footer: each sha checked against the
                        cwd's git checkout (local refs, no network) or marked UNVERIFIED
                        (sprint!438); --no-witness skips it
                        MESSAGE defaults to stdin; everything after a bare `--` is message
                        text (so bodies may start with `-`); `*@rig` = first free agent
-                       there (ONE agent);
+                       there (ONE agent); its receipt names the taker's provider and wake
+                       path, or says `parked in _any: no-wakeable-candidate` when no live
+                       agent could take it (the first claimant does); --via-boss sends
+                       such mail to the boss inbox instead;
                        `all@rig` = broadcast, every agent on that rig gets a copy — refused
                        with the default mode (see below): broadcasts must say `fyi` (no wake)
                        or `urgent`/`steering` (wakes everyone) explicitly.
@@ -290,8 +294,10 @@ fn run(args: Vec<String>) -> Result<i32> {
             let envelope = decode_payload(&args.next().context("deliver needs a payload")?)?;
             // The resolved-to line goes BEFORE the `delivered` marker: the
             // sender's ssh reader returns the pre-marker lines (issue 046).
-            if let Some(name) = room.deliver(&envelope)? {
-                println!("resolved-to {name}");
+            if let Some(resolution) = room.deliver(&envelope)? {
+                for line in resolution.wire_lines() {
+                    println!("{line}");
+                }
             }
             println!("delivered {}", envelope.id);
             Ok(0)
@@ -1463,6 +1469,7 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     let mut words = Vec::new();
     let mut no_more_flags = false;
     let mut witness = true;
+    let mut via_boss = false;
     // The recipient may sit at `--to NAME` or in the first non-flag slot;
     // everything after a bare `--` is message text, so bodies survive args
     // that happen to start with `-`. A leading unknown flag is an error, not
@@ -1494,9 +1501,10 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             }
             (false, "--fyi") => mode = agent_mail::MailMode::Fyi,
             (false, "--no-witness") => witness = false,
+            (false, "--via-boss") => via_boss = true,
             (false, other) if other.starts_with("--") && words.is_empty() => {
                 bail!(
-                    "unknown flag {other}; valid: --to --from --reply-to --at --mode --fyi --no-witness, \
+                    "unknown flag {other}; valid: --to --from --reply-to --at --mode --fyi --no-witness --via-boss, \
                      or `--` to treat the rest as the message"
                 )
             }
@@ -1528,7 +1536,19 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         },
         false => body,
     };
-    deliver_composed(room, to, from, reply_to, deliver_at, mode, body)
+    let delivery = Delivery {
+        deliver_at,
+        mode,
+        via_boss,
+    };
+    deliver_composed(room, to, from, reply_to, delivery, body)
+}
+
+/// How and when `send` delivers, as opposed to whom and what.
+struct Delivery {
+    deliver_at: Option<chrono::DateTime<chrono::Utc>>,
+    mode: agent_mail::MailMode,
+    via_boss: bool,
 }
 
 /// Validates addressing and ships the composed message (the shared tail of
@@ -1538,10 +1558,14 @@ fn deliver_composed(
     to: agent_mail::Address,
     from: Option<String>,
     reply_to: Option<String>,
-    deliver_at: Option<chrono::DateTime<chrono::Utc>>,
-    mode: agent_mail::MailMode,
+    delivery: Delivery,
     body: String,
 ) -> Result<i32> {
+    let Delivery {
+        deliver_at,
+        mode,
+        via_boss,
+    } = delivery;
     let from = match from {
         Some(from) => from,
         None => room.whoami()?,
@@ -1550,6 +1574,7 @@ fn deliver_composed(
     let mut envelope = room.compose(&to, &from, body, reply_to)?;
     envelope.deliver_at = deliver_at.map(|at| at.to_rfc3339());
     envelope.mode = mode;
+    envelope.via_boss = via_boss;
     let report = room.send(&envelope)?;
     if let Some(reason) = &report.queued {
         println!(
@@ -1567,7 +1592,23 @@ fn deliver_composed(
     };
     let resolved_note = report
         .resolved_to
-        .map(|name| format!(" (took it: {name})"))
+        .map(
+            |resolution| match (&resolution.reason, resolution.wake_path()) {
+                (Some(reason), _) => format!(
+                    " (parked in {}: {reason}; the first claimant takes it)",
+                    resolution.inbox
+                ),
+                (None, Some(wake_path)) => format!(
+                    " (took it: {}, {} via {wake_path})",
+                    resolution.inbox,
+                    resolution
+                        .provider
+                        .map(agent_mail::census::Provider::as_str)
+                        .unwrap_or_default()
+                ),
+                (None, None) => format!(" (took it: {})", resolution.inbox),
+            },
+        )
         .unwrap_or_default();
     println!(
         "sent {} to {}{}{}{}{} in {} ms",

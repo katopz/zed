@@ -2315,6 +2315,7 @@ mod workspace_directive_tests {
             reply_to: None,
             deliver_at: None,
             mode: MailMode::Queued,
+            via_boss: false,
             body: body.into(),
         }
     }
@@ -2522,7 +2523,21 @@ impl NativeThreadEnvironment {
                     deliver_at,
                     queued: report.queued,
                     mode,
-                    resolved_to: report.resolved_to,
+                    wake_path: report
+                        .resolved_to
+                        .as_ref()
+                        .and_then(|resolution| resolution.wake_path())
+                        .map(str::to_string),
+                    resolved_provider: report
+                        .resolved_to
+                        .as_ref()
+                        .and_then(|resolution| resolution.provider)
+                        .map(|provider| provider.as_str().to_string()),
+                    reason: report
+                        .resolved_to
+                        .as_ref()
+                        .and_then(|resolution| resolution.reason.clone()),
+                    resolved_to: report.resolved_to.map(|resolution| resolution.inbox),
                 },
             })
         })
@@ -2763,6 +2778,7 @@ mod tests {
             reply_to: None,
             deliver_at: deliver_at.map(str::to_string),
             mode: MailMode::Queued,
+            via_boss: false,
             body: "body".into(),
         };
         // Sent 20 days ago, never scheduled: 20 days old.
