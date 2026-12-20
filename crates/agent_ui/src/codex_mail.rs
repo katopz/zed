@@ -92,7 +92,7 @@ pub(crate) fn start_mail_watch(
                 let inbox = watch.inbox.clone();
                 cx.background_spawn(async move {
                     match status {
-                        Some(status) => mailroom.write_provider_live_entry(
+                        Some(status) => mailroom.write_live_entry(
                             &inbox,
                             status,
                             "thread",

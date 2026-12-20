@@ -380,7 +380,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let room = room(dir.path());
         send_mail(&room, "task-foo", "a Zed is running here");
-        room.write_live_entry("zed-abcd1234", "idle", "thread");
+        room.write_live_entry(
+            "zed-abcd1234",
+            "idle",
+            "thread",
+            crate::census::Provider::Glm,
+        );
         assert!(
             !tick_with_launch_stub(&room, chrono::Utc::now() + grace(), None)
                 .unwrap()
@@ -395,7 +400,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let room = room(dir.path());
         send_mail(&room, "task-foo", "run me on a rig with Zed closed");
-        room.write_provider_live_entry(
+        room.write_live_entry(
             "claude-idle",
             "idle",
             "thread",
@@ -420,7 +425,12 @@ mod tests {
         use crate::session_record::{ClaimerProbe, SessionEvent, SessionSighting, SessionStore};
         let dir = tempfile::tempdir().unwrap();
         let room = room(&dir.path().join("mail"));
-        room.write_live_entry("zed-abcd1234", "idle", "thread");
+        room.write_live_entry(
+            "zed-abcd1234",
+            "idle",
+            "thread",
+            crate::census::Provider::Glm,
+        );
         let cwd = dir.path().display().to_string();
         let names = vec!["claude-ext".to_string()];
         SessionStore::for_mailroom(&room)

@@ -853,7 +853,7 @@ impl AgentMailState {
                             live_mailroom.prune_stale_live_entries();
                         }
                         for (name, status, kind) in entries {
-                            live_mailroom.write_live_entry(&name, status, kind);
+                            live_mailroom.write_live_entry(&name, status, kind, agent_mail::census::Provider::Glm);
                         }
                     })
                     .detach();

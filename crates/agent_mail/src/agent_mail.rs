@@ -569,14 +569,10 @@ impl Mailroom {
 
     /// Records that `name` is a live agent thread right now (issue 046
     /// `*@rig` resolution). Pollers call this every [`LIVE_REFRESH`]; a dead
-    /// poller's entries age past [`LIVE_FRESH`] and stop resolving.
-    pub fn write_live_entry(&self, name: &str, status: &str, kind: &str) {
-        self.write_provider_live_entry(name, status, kind, census::Provider::Glm);
-    }
-
-    /// [`Self::write_live_entry`] for a thread of a given provider (issue
-    /// 143): Zed-hosted Codex threads and idle Claude Code waiters.
-    pub fn write_provider_live_entry(
+    /// poller's entries age past [`LIVE_FRESH`] and stop resolving. Each
+    /// writer names the provider its threads burn (issues 143/146): `*@rig`
+    /// ranks lanes by it, so no writer may default it.
+    pub fn write_live_entry(
         &self,
         name: &str,
         status: &str,
@@ -1556,9 +1552,55 @@ impl Mailroom {
             }
         };
         let path = claude_home()?.join("sessions").join(format!("{pid}.json"));
-        let session = read_claude_session(&path)
+        let session = self
+            .read_claude_session(&path)
             .with_context(|| format!("no Claude session name in {}", path.display()))?;
         Ok(session.name)
+    }
+
+    /// Claude Code auto-titles a session (`nameSource: auto`) about a second
+    /// after start, so its `name` soon stops being a valid inbox. The mail
+    /// name it registered first survives in `aliases/<session_id>`: fall back
+    /// to the newest one, or the session would lose its address, its waiter's
+    /// `*@rig` entry and `whoami` (issue 146).
+    fn read_claude_session(&self, path: &Path) -> Result<ClaudeSession> {
+        let file: ClaudeSessionFile = serde_json::from_slice(&fs::read(path)?)?;
+        let name = match file.name.as_deref().map(validate_name) {
+            Some(Ok(name)) => name.to_string(),
+            _ => self
+                .session_aliases(&file.session_id, None)
+                .pop()
+                .context("session has no valid name and no recorded alias")?,
+        };
+        Ok(ClaudeSession {
+            name,
+            pid: file.pid,
+            path: path.to_path_buf(),
+            entrypoint: file.entrypoint,
+        })
+    }
+
+    fn find_claude_session(
+        &self,
+        sessions_dir: &Path,
+        session_id: &str,
+    ) -> Result<Option<ClaudeSession>> {
+        for entry in fs::read_dir(sessions_dir)?.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(file) = serde_json::from_slice::<ClaudeSessionFile>(&bytes) else {
+                continue;
+            };
+            if file.session_id == session_id {
+                return Ok(self.read_claude_session(&path).ok());
+            }
+        }
+        Ok(None)
     }
 
     /// Claude Code hook entry point. Without `wait`, injects pending mail into
@@ -1590,7 +1632,7 @@ impl Mailroom {
             .as_deref()
             .zip(context.claude_home.as_deref())
             .and_then(|(id, claude_home)| {
-                find_claude_session(&claude_home.join("sessions"), id)
+                self.find_claude_session(&claude_home.join("sessions"), id)
                     .ok()
                     .flatten()
             });
@@ -1735,7 +1777,7 @@ impl Mailroom {
             if let Some(name) = &live_name
                 && live_written.is_none_or(|written| written.elapsed() >= LIVE_REFRESH)
             {
-                self.write_provider_live_entry(name, "idle", "thread", census::Provider::Claude);
+                self.write_live_entry(name, "idle", "thread", census::Provider::Claude);
                 live_written = Some(Instant::now());
             }
             let still_ours = fs::read_to_string(&lock).is_ok_and(|current| current == token);
@@ -2020,36 +2062,6 @@ struct ClaudeSessionFile {
     name: Option<String>,
     #[serde(default)]
     entrypoint: Option<String>,
-}
-
-fn read_claude_session(path: &Path) -> Result<ClaudeSession> {
-    let file: ClaudeSessionFile = serde_json::from_slice(&fs::read(path)?)?;
-    let name = file.name.context("session has no name")?;
-    Ok(ClaudeSession {
-        name: validate_name(&name)?.to_string(),
-        pid: file.pid,
-        path: path.to_path_buf(),
-        entrypoint: file.entrypoint,
-    })
-}
-
-fn find_claude_session(sessions_dir: &Path, session_id: &str) -> Result<Option<ClaudeSession>> {
-    for entry in fs::read_dir(sessions_dir)?.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let Ok(file) = serde_json::from_slice::<ClaudeSessionFile>(&bytes) else {
-            continue;
-        };
-        if file.session_id == session_id {
-            return Ok(read_claude_session(&path).ok());
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(unix)]
@@ -3079,6 +3091,59 @@ mod tests {
     }
 
     #[test]
+    fn auto_titled_claude_session_keeps_its_first_mail_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(&dir.path().join("mail"), "m3");
+        let claude_home = dir.path().join("claude");
+        fs::create_dir_all(claude_home.join("sessions")).unwrap();
+        let pid = std::process::id();
+        let session_file = claude_home.join("sessions").join(format!("{pid}.json"));
+        let write_name = |name: &str| {
+            fs::write(
+                &session_file,
+                format!(r#"{{"pid":{pid},"sessionId":"sid-title","name":"{name}"}}"#),
+            )
+            .unwrap();
+        };
+        let context = HookContext {
+            claude_home: Some(claude_home),
+            skip_wait: true,
+        };
+        let prompt = r#"{"session_id":"sid-title","hook_event_name":"UserPromptSubmit"}"#;
+        write_name("zed-83");
+        room.claude_hook_in(prompt, false, &context).unwrap();
+        // Claude Code's auto-title is not a valid inbox name.
+        write_name("4090 zed build wake closeout");
+        assert_eq!(
+            room.read_claude_session(&session_file).unwrap().name,
+            "zed-83"
+        );
+        room.send(
+            &room
+                .compose(
+                    &Address::parse("zed-83@m3").unwrap(),
+                    "zed-83@m3",
+                    "after the rename".into(),
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let injected = room.claude_hook_in(prompt, false, &context).unwrap();
+        let stdout = injected.stdout.unwrap();
+        assert!(stdout.contains("after the rename"));
+        assert!(stdout.contains("your address is zed-83@"));
+
+        // A session titled before any valid name was recorded has none.
+        fs::write(
+            &session_file,
+            format!(r#"{{"pid":{pid},"sessionId":"sid-fresh","name":"A title"}}"#),
+        )
+        .unwrap();
+        assert!(room.read_claude_session(&session_file).is_err());
+    }
+
+    #[test]
     fn mail_mode_parses_and_defaults_to_queued() {
         assert_eq!(MailMode::parse("urgent").unwrap(), MailMode::Urgent);
         assert_eq!(MailMode::parse(" Steering ").unwrap(), MailMode::Steering);
@@ -3108,7 +3173,7 @@ mod tests {
     }
 
     fn live_entry(room: &Mailroom, name: &str, status: &str, kind: &str) {
-        room.write_live_entry(name, status, kind);
+        room.write_live_entry(name, status, kind, census::Provider::Glm);
     }
 
     #[test]
@@ -3188,8 +3253,8 @@ mod tests {
             room.deliver(&envelope).unwrap()
         };
         live_entry(&room, "zed-glm", "idle", "thread");
-        room.write_provider_live_entry("claude-a", "idle", "thread", census::Provider::Claude);
-        room.write_provider_live_entry("codex-b", "generating", "thread", census::Provider::Codex);
+        room.write_live_entry("claude-a", "idle", "thread", census::Provider::Claude);
+        room.write_live_entry("codex-b", "generating", "thread", census::Provider::Codex);
 
         // No usage reading: neither subscription is known to have room.
         assert_eq!(resolve("1").as_deref(), Some("zed-glm"));
@@ -3220,7 +3285,7 @@ mod tests {
 
         // The outbox retry re-sends the same id after the recipient's status
         // changed: it must not land in a second inbox.
-        room.write_live_entry("zed-two", "idle", "thread");
+        room.write_live_entry("zed-two", "idle", "thread", census::Provider::Glm);
         envelope.mode = MailMode::Steering;
         room.deliver(&envelope).unwrap();
         assert!(room.claim(&["zed-two".to_string()]).unwrap().is_empty());

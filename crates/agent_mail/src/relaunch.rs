@@ -938,7 +938,7 @@ mod tests {
         // A fresh liveness entry for the first inbox (the poller's shape).
         fixture
             .room
-            .write_live_entry("live-inbox", "idle", "native");
+            .write_live_entry("live-inbox", "idle", "native", crate::census::Provider::Glm);
         let now = chrono::Utc::now();
         let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
         assert!(launcher.specs.borrow().is_empty(), "{report:?}");

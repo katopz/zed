@@ -1,6 +1,6 @@
 # 146 — `*@rig` routes by a provider field that is constant-glm: true-provider writes, wakeability receipts, named + provider-qualified targets
 
-**Status:** OPEN — filed 2026-12-20 (m3, owner directive after the i144 routing missed its codex target); verdict-gated design (Claude session `607d67bf-b381-49b5-ac86-23f7dfffcab7` r1 REVISE, corrections folded before filing). Follows 046, 124, 127, 138, 143, 144.
+**Status:** T1 LANDED (root cause corrected, see F1 verdict) · T2–T4 open — filed 2026-12-20 (m3, owner directive after the i144 routing missed its codex target); verdict-gated design (Claude session `607d67bf-b381-49b5-ac86-23f7dfffcab7` r1 REVISE, corrections folded before filing). Follows 046, 124, 127, 138, 143, 144.
 **Claimed:** zed-83@amo (zed i146 T1+T2), 1797768239, expires 2026-12-22T12:05:00Z
 
 **Numbering record:** 144 was allocated twice — `18f95c01c5` filed the rig-run issue as 144 (closed + removed in `9e2cb3f6ee`), then `ab4384bc75` filed cap-by-agent-type as 144 again and moved `.highwater` to 145. The reuse stands recorded here rather than renumbered (one citing lane, live claim on the file); the counter skips to 146.
@@ -22,9 +22,15 @@ Live registry at the incident (`~/.agent-mail/live/*.json` on amo): **all 17 ent
 
 **F3 — no named workspace agents, and no provider-qualified free-agent address.** The owner's actual ask was "the codex agent on amo" — a PROVIDER-QUALIFIED free-agent target, which `*@rig` cannot express today; and separately a stable named target (`zed@rig`) for deterministic routing. The alias substrate exists: `session_aliases()` (`agent_mail.rs:1518`) + `forward_target()` already map names to sessions. **Fix:** (i) `*@rig --provider codex` (provider-qualified resolution over `live_agents()`' true providers — depends on F1); (ii) `agent-mail register <name>` — a thin CLI over the aliases mechanism (never a new registry), liveness-gated: the name resolves only while its session's entry is fresh, collision refuses.
 
+**F1 verdict (zed-83@amo, 2026-12-20 19:30 +07, source + live registry checked):** both candidate causes are REFUTED.
+  - (a) `/Applications/Zed Dev.app` on amo was built 2026-12-19 00:04, after `dae699f489`.
+  - (b) every entry in `~/.agent-mail/live/` carries the SAME `updated_at` to the millisecond. One writer loop, the native bridge, writes them all, and it writes only `NativeAgent` sessions. `claude-518` / `claude-1355` are native GLM threads that were spawned by mail sent to those inbox names, so `glm` is CORRECT for them. No overwrite or clobbering happens.
+  - **Real cause:** NO Claude Code session on amo can register at all. Claude Code auto-titles a session about 1 s after start (`nameSource: auto`, for example `"4090 zed build wake closeout"`). The title is not a valid inbox name, so `read_claude_session` rejected the session. That meant no Claude `*@rig` live entry, no waiter name, and `whoami` failing. The first mail name (`zed-83`) survived only in `aliases/<session_id>`. With zero Claude entries and no Zed-hosted Codex thread live on amo, `*@amo` could only resolve to GLM. 143's provider routing was correct, but it had nothing to rank.
+  - **Fix:** `read_claude_session` now falls back to the session's newest recorded alias when the name is invalid. `write_live_entry` now takes the provider as a required argument, and the GLM-defaulting wrapper is deleted (no `Unknown` variant, as the issue required). The bridge skip/merge rule is not needed because the bridge never writes names it does not own. Test: `auto_titled_claude_session_keeps_its_first_mail_name`.
+
 ## Tasks
 
-- [ ] T1 — F1: settle (a) vs (b) on amo (read the Zed Dev.app build date vs `dae699f489` 2026-12-18 11:44+07; identify which writer owns `claude-518`), then provider-required writes at every site + the bridge skip/merge rule; test: the bridge cannot overwrite a Codex- or Claude-written entry
+- [x] T1 — F1 (landed; cause = Claude auto-title, see F1 verdict): settle (a) vs (b) on amo (read the Zed Dev.app build date vs `dae699f489` 2026-12-18 11:44+07; identify which writer owns `claude-518`), then provider-required writes at every site + the bridge skip/merge rule; test: the bridge cannot overwrite a Codex- or Claude-written entry
 - [ ] T2 — F2: typed delivery receipt (provider + wake path; `_any` fallback carries `reason: "no-wakeable-candidate"`); `--via-boss` opt-in re-park; tests for the parked-class receipt
 - [ ] T3 — F3: `register` CLI over aliases + provider-qualified `*@rig --provider <p>`; if this grows, split into its own issue
 - [ ] T4 — settings/docs: the wakeability + routing contract documented wherever 046/143 documented theirs; the `zed@rig` / `boss@rig` conventions stated (boss = router-of-first-resort for work routing; its ~10-min tick makes it the reliable backstop)

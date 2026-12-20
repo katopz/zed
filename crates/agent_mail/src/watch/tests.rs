@@ -186,7 +186,7 @@ fn deliver_boss_groups_incidents_into_one_mail_per_target() {
     let dir = tempfile::tempdir().unwrap();
     let room = Mailroom::new(dir.path().to_path_buf());
     room.init("amo").unwrap();
-    room.write_live_entry("zed-aaaa", "idle", "thread");
+    room.write_live_entry("zed-aaaa", "idle", "thread", crate::census::Provider::Glm);
     let rigs =
         serde_json::from_str::<crate::Rigs>(r#"{"self":"amo","rigs":{"amo":{"ssh":[]}}}"#).unwrap();
     let amo = serde_json::from_str::<RigProbe>(
@@ -233,7 +233,7 @@ fn a_lane_reply_to_a_boss_wake_never_re_fires_the_drain() {
     let dir = tempfile::tempdir().unwrap();
     let room = Mailroom::new(dir.path().to_path_buf());
     room.init("amo").unwrap();
-    room.write_live_entry("zed-lane", "idle", "thread");
+    room.write_live_entry("zed-lane", "idle", "thread", crate::census::Provider::Glm);
 
     // The backlog: a work order addressed to the boss, past grace.
     let order = room

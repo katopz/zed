@@ -1557,7 +1557,7 @@ mod tests {
         send_mail(&room, "watch-aa", "waiter inbox");
         send_mail(&room, "owner", "owner mail");
         send_mail(&room, "zed-live", "being handled");
-        room.write_live_entry("zed-live", "idle", "thread");
+        room.write_live_entry("zed-live", "idle", "thread", crate::census::Provider::Glm);
 
         let now = chrono::Utc::now();
         let live = room
