@@ -39,6 +39,19 @@ Delivery to the receiving agent (no daemon, files only):
   argv, not stdin, so PowerShell (4090 default shell) and POSIX shells behave the same;
   base64url is shell-inert. Body capped at 16 KiB.
 
+### Routing and wakeability contract (issues 046, 143, 146)
+
+- **Liveness registry** `~/.agent-mail/live/<name>.json`. Each writer states the provider its threads burn; there is no default. Writers:
+  - the Zed native bridge writes GLM, every ~5 s, only for its own sessions (including mail-spawned names such as `claude-518`);
+  - Zed-hosted Codex threads write Codex;
+  - idle Claude Code waiters write Claude.
+  An entry exists only while its writer can wake that inbox. That is the wakeability contract.
+- **Claude session names.** Claude Code auto-titles a session about 1 s after start, and the title is not a valid inbox name. The mail name then comes from the newest valid alias in `aliases/<session_id>` (`whoami`, the hook and the waiter's live entry).
+- **`*@rig`.** Resolution ranks fresh entries by provider route (Codex, then Claude under its usage threshold, then GLM), then idle-before-busy, then freshness. `--provider P` restricts it to one provider. With no candidate, the mail parks in `_any` for the first claimant. `--via-boss` sends it to the `boss` inbox instead. Mail is never refused or dropped.
+- **Typed receipt.** `took it: <inbox>, <provider> via <wake path>`, or `parked in <inbox>: no-wakeable-candidate`. The `deliver` wire prints `resolved-to`, `resolved-provider` and `resolved-reason` lines; older senders read only the first.
+- **Named targets.** `agent-mail register [--release] <name>` (a Claude session only) writes `registered/<name>.json` (session id, owner, pid). The holder's hook claims that inbox's mail. A live holder refuses a second claim, a dead holder's claim is taken over, and `_any`, `_all`, `boss` and `orchestrator` are reserved. Mail to a name whose holder died still lands, with reason `registered-owner-not-live`.
+- **Conventions.** Use `zed@rig` (or another registered lane name) for deterministic routing to a standing lane. `boss@rig` is the router of first resort for work no agent is known to own: its ~10-minute tick is the reliable backstop. Never mail `orchestrator@*`, which is a sink.
+
 ## Tasks
 
 - [x] `crates/agent_mail`: envelope, maildir, rigs, ssh send, `deliver`, `recv`/`peek`, `whoami`, `rigs` ping. Success = the remote's `delivered <id>` line, not ssh's exit: the 4090's OpenSSH client run inside an sshd session delivers but never exits (same quirk as its git-over-ssh), so the client is killed once the marker arrives
