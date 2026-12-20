@@ -1,6 +1,7 @@
 # 146 — `*@rig` routes by a provider field that is constant-glm: true-provider writes, wakeability receipts, named + provider-qualified targets
 
 **Status:** OPEN — filed 2026-12-20 (m3, owner directive after the i144 routing missed its codex target); verdict-gated design (Claude session `607d67bf-b381-49b5-ac86-23f7dfffcab7` r1 REVISE, corrections folded before filing). Follows 046, 124, 127, 138, 143, 144.
+**Claimed:** zed-83@amo (zed i146 T1+T2), 1797768239, expires 2026-12-22T12:05:00Z
 
 **Numbering record:** 144 was allocated twice — `18f95c01c5` filed the rig-run issue as 144 (closed + removed in `9e2cb3f6ee`), then `ab4384bc75` filed cap-by-agent-type as 144 again and moved `.highwater` to 145. The reuse stands recorded here rather than renumbered (one citing lane, live claim on the file); the counter skips to 146.
 
