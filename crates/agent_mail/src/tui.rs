@@ -763,6 +763,7 @@ mod tests {
             deliver_at: None,
             mode: Default::default(),
             via_boss: false,
+            provider: None,
             body: "HEADS-UP: repos vanished — clone them back".into(),
         });
         let text = screen(&mut app, 100, 24);

@@ -2316,6 +2316,7 @@ mod workspace_directive_tests {
             deliver_at: None,
             mode: MailMode::Queued,
             via_boss: false,
+            provider: None,
             body: body.into(),
         }
     }
@@ -2779,6 +2780,7 @@ mod tests {
             deliver_at: deliver_at.map(str::to_string),
             mode: MailMode::Queued,
             via_boss: false,
+            provider: None,
             body: "body".into(),
         };
         // Sent 20 days ago, never scheduled: 20 days old.

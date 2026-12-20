@@ -8,7 +8,7 @@ agent-mail — message coding agents on other machines (and this one) over SSH
 
 USAGE:
   agent-mail send [<name@rig | *@rig | all@rig> | --to ADDR] [--from NAME] [--reply-to ID]
-                       [--at WHEN] [--mode urgent|steering|fyi|queued] [--no-witness] [--via-boss]
+                       [--at WHEN] [--mode urgent|steering|fyi|queued] [--no-witness] [--via-boss] [--provider P]
                        [MESSAGE...]
                        a body pairing a commit sha with remote-state words (origin, pushed,
                        erased, ...) gets a witness footer: each sha checked against the
@@ -19,7 +19,8 @@ USAGE:
                        there (ONE agent); its receipt names the taker's provider and wake
                        path, or says `parked in _any: no-wakeable-candidate` when no live
                        agent could take it (the first claimant does); --via-boss sends
-                       such mail to the boss inbox instead;
+                       such mail to the boss inbox instead; --provider codex|claude|glm
+                       restricts `*@rig` to live agents of that provider;
                        `all@rig` = broadcast, every agent on that rig gets a copy — refused
                        with the default mode (see below): broadcasts must say `fyi` (no wake)
                        or `urgent`/`steering` (wakes everyone) explicitly.
@@ -40,6 +41,9 @@ USAGE:
   agent-mail scheduled [--as NAME]... [--cancel ID]  print your scheduled (not yet due)
                                       mail; --cancel removes one (full id or its last 8+ chars)
   agent-mail whoami                your address (Claude session name, or $AGENT_MAIL_NAME)
+  agent-mail register [--release] <name>  give this Claude session a stable extra inbox
+                                   (`zed@rig`); refused while a live session holds it,
+                                   lapses when this session's process exits
   agent-mail rigs                  list rigs and time an SSH round trip to each
   agent-mail init <rig>            name this rig in ~/.agent-mail/rigs.json
   agent-mail claude-hook [--wait]  Claude Code hook (PostToolUse/UserPromptSubmit; --wait for async Stop)
@@ -251,6 +255,26 @@ fn run(args: Vec<String>) -> Result<i32> {
             match mail.is_empty() {
                 true => println!("no mail"),
                 false => print!("{}", render(&mail, self_name.as_deref())),
+            }
+            Ok(0)
+        }
+        Some("register") => {
+            let (release, name) = match (args.next(), args.next()) {
+                (Some(flag), Some(name)) if flag == "--release" => (true, name),
+                (Some(name), None) if !name.starts_with('-') => (false, name),
+                _ => bail!("usage: agent-mail register [--release] <name>"),
+            };
+            let registration = room.registration_for_current_session(&name)?;
+            let rig = room.rigs()?.self_rig;
+            if release {
+                room.release(&name, &registration.session_id)?;
+                println!("released {name}@{rig}");
+            } else {
+                room.register(&registration)?;
+                println!(
+                    "registered {name}@{rig} -> {} (lapses when pid {} exits)",
+                    registration.owner, registration.pid
+                );
             }
             Ok(0)
         }
@@ -1470,6 +1494,7 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
     let mut no_more_flags = false;
     let mut witness = true;
     let mut via_boss = false;
+    let mut provider = None;
     // The recipient may sit at `--to NAME` or in the first non-flag slot;
     // everything after a bare `--` is message text, so bodies survive args
     // that happen to start with `-`. A leading unknown flag is an error, not
@@ -1502,9 +1527,17 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
             (false, "--fyi") => mode = agent_mail::MailMode::Fyi,
             (false, "--no-witness") => witness = false,
             (false, "--via-boss") => via_boss = true,
+            (false, "--provider") => {
+                let raw = args
+                    .next()
+                    .context("--provider needs codex, claude or glm")?;
+                provider = Some(agent_mail::census::Provider::parse(&raw).with_context(|| {
+                    format!("unknown provider {raw:?}; use codex, claude or glm")
+                })?);
+            }
             (false, other) if other.starts_with("--") && words.is_empty() => {
                 bail!(
-                    "unknown flag {other}; valid: --to --from --reply-to --at --mode --fyi --no-witness --via-boss, \
+                    "unknown flag {other}; valid: --to --from --reply-to --at --mode --fyi --no-witness --via-boss --provider, \
                      or `--` to treat the rest as the message"
                 )
             }
@@ -1513,6 +1546,12 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         }
     }
     let to = Address::parse(&to.context("send needs a recipient")?)?;
+    if provider.is_some() && to.name != agent_mail::ANY_NAME {
+        bail!(
+            "--provider qualifies a `*@rig` free-agent send; {} names an inbox",
+            to.name
+        );
+    }
     let body = match words.is_empty() {
         false => words.join(" "),
         true if std::io::stdin().is_terminal() => {
@@ -1540,6 +1579,7 @@ fn send(room: &Mailroom, args: Vec<String>) -> Result<i32> {
         deliver_at,
         mode,
         via_boss,
+        provider,
     };
     deliver_composed(room, to, from, reply_to, delivery, body)
 }
@@ -1549,6 +1589,7 @@ struct Delivery {
     deliver_at: Option<chrono::DateTime<chrono::Utc>>,
     mode: agent_mail::MailMode,
     via_boss: bool,
+    provider: Option<agent_mail::census::Provider>,
 }
 
 /// Validates addressing and ships the composed message (the shared tail of
@@ -1565,6 +1606,7 @@ fn deliver_composed(
         deliver_at,
         mode,
         via_boss,
+        provider,
     } = delivery;
     let from = match from {
         Some(from) => from,
@@ -1575,6 +1617,7 @@ fn deliver_composed(
     envelope.deliver_at = deliver_at.map(|at| at.to_rfc3339());
     envelope.mode = mode;
     envelope.via_boss = via_boss;
+    envelope.provider = provider;
     let report = room.send(&envelope)?;
     if let Some(reason) = &report.queued {
         println!(

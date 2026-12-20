@@ -185,6 +185,7 @@ mod tests {
             deliver_at: None,
             mode: MailMode::Queued,
             via_boss: false,
+            provider: None,
             body,
         };
         let section = render_handoff_mail(&[envelope], &[]).unwrap();

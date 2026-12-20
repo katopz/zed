@@ -320,6 +320,7 @@ mod tests {
             deliver_at: None,
             mode: crate::MailMode::default(),
             via_boss: false,
+            provider: None,
             body: body.to_string(),
         };
 

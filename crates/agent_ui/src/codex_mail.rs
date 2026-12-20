@@ -297,6 +297,7 @@ mod tests {
             deliver_at: None,
             mode: MailMode::Queued,
             via_boss: false,
+            provider: None,
             body: body.to_string(),
         }
     }

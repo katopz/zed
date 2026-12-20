@@ -15,6 +15,7 @@ mod handoff;
 pub mod jobs;
 pub mod mirror;
 pub mod provider_route;
+pub mod registered;
 pub mod relaunch;
 pub mod rig;
 pub mod session_record;
@@ -157,6 +158,11 @@ pub struct Envelope {
     /// predates the field ignores it and parks the mail in `_any`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub via_boss: bool,
+    /// `send *@rig --provider <p>` (issue 146): only a live agent of this
+    /// provider may take the mail; with none, it parks as unclaimable. A
+    /// receiver that predates the field resolves across every provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<census::Provider>,
     pub body: String,
 }
 
@@ -748,7 +754,11 @@ impl Mailroom {
             .transpose()?
             .filter(|due| *due > self.now());
         let (inbox_name, resolved) = match address.name.as_str() {
-            ANY_NAME => match self.live_agents().into_iter().next() {
+            ANY_NAME => match self.live_agents().into_iter().find(|agent| {
+                envelope
+                    .provider
+                    .is_none_or(|wanted| agent.provider == wanted)
+            }) {
                 Some(agent) => {
                     // Registry names are re-validated: they become directory names.
                     let inbox = validate_name(&agent.name)?.to_string();
@@ -775,7 +785,15 @@ impl Mailroom {
             },
             name => {
                 let inbox = self.forward_target(name);
-                let resolved = (inbox != name).then(|| Resolution::forwarded(inbox.clone()));
+                let resolved = match self.registration(&inbox) {
+                    // Mail is never dropped: it waits for the next holder.
+                    Some(registration) if !registration.is_live() => Some(Resolution {
+                        inbox: inbox.clone(),
+                        provider: None,
+                        reason: Some(registered::REGISTERED_OWNER_NOT_LIVE.to_string()),
+                    }),
+                    _ => (inbox != name).then(|| Resolution::forwarded(inbox.clone())),
+                };
                 (inbox, resolved)
             }
         };
@@ -1235,6 +1253,7 @@ impl Mailroom {
             deliver_at: None,
             mode: MailMode::Queued,
             via_boss: false,
+            provider: None,
             body,
         })
     }
@@ -1647,6 +1666,23 @@ impl Mailroom {
         Ok(session.name)
     }
 
+    /// The Claude Code session of `$CLAUDE_PID` as a registration of `name`
+    /// (issue 146 `register`).
+    pub fn registration_for_current_session(&self, name: &str) -> Result<registered::Registration> {
+        let pid = std::env::var("CLAUDE_PID")
+            .context("register runs inside a Claude Code session ($CLAUDE_PID unset)")?;
+        let path = claude_home()?.join("sessions").join(format!("{pid}.json"));
+        let session = self
+            .read_claude_session(&path)
+            .with_context(|| format!("no Claude session in {}", path.display()))?;
+        Ok(registered::Registration {
+            name: validate_name(name)?.to_string(),
+            session_id: session.session_id,
+            owner: session.name,
+            pid: session.pid,
+        })
+    }
+
     /// Claude Code auto-titles a session (`nameSource: auto`) about a second
     /// after start, so its `name` soon stops being a valid inbox. The mail
     /// name it registered first survives in `aliases/<session_id>`: fall back
@@ -1663,6 +1699,7 @@ impl Mailroom {
         };
         Ok(ClaudeSession {
             name,
+            session_id: file.session_id,
             pid: file.pid,
             path: path.to_path_buf(),
             entrypoint: file.entrypoint,
@@ -1737,8 +1774,10 @@ impl Mailroom {
             names.push(id.to_string());
             // A resumed session gets a new name but keeps its id: mail sent
             // to any earlier name (e.g. a job's --notify) still reaches it.
-            for alias in
-                self.session_aliases(id, session.as_ref().map(|session| session.name.as_str()))
+            for alias in self
+                .session_aliases(id, session.as_ref().map(|session| session.name.as_str()))
+                .into_iter()
+                .chain(self.registered_names(id))
             {
                 if !names.contains(&alias) {
                     names.push(alias);
@@ -2138,6 +2177,7 @@ pub struct HookContext {
 
 struct ClaudeSession {
     name: String,
+    session_id: String,
     pid: u32,
     path: PathBuf,
     entrypoint: Option<String>,
@@ -2569,6 +2609,7 @@ mod tests {
             deliver_at: Some("2026-11-18T22:20:00+00:00".into()),
             mode: MailMode::Queued,
             via_boss: false,
+            provider: None,
             body: "wake".into(),
         };
         let rendered = render(std::slice::from_ref(&scheduled), None);
@@ -2869,6 +2910,7 @@ mod tests {
             deliver_at: None,
             mode: MailMode::Fyi,
             via_boss: false,
+            provider: None,
             body: "hi".into(),
         };
         let text = serde_json::to_string(&envelope).unwrap();
@@ -3000,6 +3042,7 @@ mod tests {
             deliver_at: None,
             mode: MailMode::Fyi,
             via_boss: false,
+            provider: None,
             body: "advisory".into(),
         };
         let text = render(&[envelope], Some("zed-bb"));
@@ -3229,6 +3272,28 @@ mod tests {
         assert!(stdout.contains("after the rename"));
         assert!(stdout.contains("your address is zed-83@"));
 
+        // A registered name's mail reaches the session that holds it.
+        room.register(&registered::Registration {
+            name: "zed".into(),
+            session_id: "sid-title".into(),
+            owner: "zed-83".into(),
+            pid,
+        })
+        .unwrap();
+        room.send(
+            &room
+                .compose(
+                    &Address::parse("zed@m3").unwrap(),
+                    "peer@m3",
+                    "to the stable name".into(),
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let injected = room.claude_hook_in(prompt, false, &context).unwrap();
+        assert!(injected.stdout.unwrap().contains("to the stable name"));
+
         // A session titled before any valid name was recorded has none.
         fs::write(
             &session_file,
@@ -3404,6 +3469,53 @@ mod tests {
                 .unwrap()
                 .contains("via_boss")
         );
+    }
+
+    #[test]
+    fn provider_qualified_any_takes_only_that_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let any = Address::parse("*@m3").unwrap();
+        live_entry(&room, "zed-glm", "idle", "thread");
+        room.write_live_entry("claude-a", "idle", "thread", census::Provider::Claude);
+        let send = |provider| {
+            let mut envelope = room.compose(&any, "peer@m3", "work".into(), None).unwrap();
+            envelope.provider = provider;
+            room.deliver(&envelope).unwrap().unwrap()
+        };
+        let claude = send(Some(census::Provider::Claude));
+        assert_eq!(claude.inbox, "claude-a");
+        assert_eq!(claude.wake_path(), Some("claude waiter hook"));
+        let codex = send(Some(census::Provider::Codex));
+        assert_eq!(codex.inbox, ANY_NAME);
+        assert_eq!(codex.reason.as_deref(), Some(NO_WAKEABLE_CANDIDATE));
+    }
+
+    #[test]
+    fn mail_to_a_registered_name_reports_a_dead_holder_and_reaches_a_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let to = Address::parse("zed@m3").unwrap();
+        let mut holder = registered::Registration {
+            name: "zed".into(),
+            session_id: "sid-a".into(),
+            owner: "zed-83".into(),
+            pid: std::process::id(),
+        };
+        room.register(&holder).unwrap();
+        let envelope = room.compose(&to, "peer@m3", "one".into(), None).unwrap();
+        assert_eq!(room.deliver(&envelope).unwrap(), None);
+
+        holder.pid = u32::MAX;
+        room.register(&holder).unwrap();
+        let envelope = room.compose(&to, "peer@m3", "two".into(), None).unwrap();
+        let resolution = room.deliver(&envelope).unwrap().unwrap();
+        assert_eq!(resolution.inbox, "zed");
+        assert_eq!(
+            resolution.reason.as_deref(),
+            Some(registered::REGISTERED_OWNER_NOT_LIVE)
+        );
+        assert_eq!(room.claim(&["zed".to_string()]).unwrap().len(), 2);
     }
 
     #[test]
