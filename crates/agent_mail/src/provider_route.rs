@@ -4,7 +4,7 @@
 //! they were the only ones in the liveness registry — so GLM burned while the
 //! Codex and Claude subscription windows sat idle. Untargeted mail now
 //! prefers Codex, then Claude, while that provider's usage is under
-//! [`USAGE_ROUTE_THRESHOLD`] and its census lane has room, and falls back to
+//! the route gate ([`RouteInputs::threshold_used`], issue 144) and its census lane has room, and falls back to
 //! GLM. A provider over the threshold stays deliverable, after GLM.
 //!
 //! Zed owns the usage readings (its Codex rollout reader and Claude usage
@@ -18,9 +18,20 @@ use std::path::{Path, PathBuf};
 
 use crate::census::{Census, Provider};
 
-/// A provider at or above this fraction of any of its windows is not
-/// preferred for new work.
-pub const USAGE_ROUTE_THRESHOLD: f32 = 0.60;
+/// The route gate as the owner spells it: prefer a provider while at least
+/// this fraction of its window is LEFT (issue 144, default 0.75). Stored
+/// here only for the docs; the code compares the used fraction
+/// ([`DEFAULT_ROUTE_USAGE_THRESHOLD_USED`]) because the usage snapshots
+/// carry used.
+pub const DEFAULT_ROUTE_USAGE_THRESHOLD_LEFT: f32 = 0.75;
+/// `1.0 - DEFAULT_ROUTE_USAGE_THRESHOLD_LEFT`: a provider at or above this
+/// fraction of any of its windows is not preferred for new work. The
+/// pre-144 hardcoded gate was 0.60 used (40 % left); the operator moves it
+/// via `auto_prompt.json`'s `route_usage_threshold_left` (or its env), which
+/// Zed publishes into the usage snapshot ([`ProviderUsage::
+/// route_threshold_used`]) so `agent-mail` CLI readers route on the same
+/// number without reading the config.
+pub const DEFAULT_ROUTE_USAGE_THRESHOLD_USED: f32 = 1.0 - DEFAULT_ROUTE_USAGE_THRESHOLD_LEFT;
 /// Zed republishes far more often; an older file is a dead Zed's.
 pub const USAGE_SNAPSHOT_MAX_AGE_SECS: i64 = 60 * 60;
 const USAGE_FILE: &str = "provider_usage.json";
@@ -33,6 +44,12 @@ pub struct ProviderUsage {
     pub codex: Option<f32>,
     #[serde(default)]
     pub claude: Option<f32>,
+    /// The operator's route gate as a USED fraction (issue 144) — `1.0 -
+    /// auto_prompt.json`'s `route_usage_threshold_left`. `None` on an older
+    /// snapshot: readers fall back to
+    /// [`DEFAULT_ROUTE_USAGE_THRESHOLD_USED`].
+    #[serde(default)]
+    pub route_threshold_used: Option<f32>,
     /// Unix seconds.
     pub at: i64,
 }
@@ -67,17 +84,36 @@ pub fn read_fresh_usage(home: &Path, now: i64) -> Option<ProviderUsage> {
     (now - usage.at <= USAGE_SNAPSHOT_MAX_AGE_SECS).then_some(usage)
 }
 
-/// The inputs one routing decision reads.
-#[derive(Clone, Debug, Default)]
+/// The inputs one routing decision reads. `threshold_used` is the gate as a
+/// USED fraction (issue 144): the operator's `route_usage_threshold_left`
+/// converted (`used < 1.0 - left`).
+#[derive(Clone, Debug)]
 pub struct RouteInputs {
+    pub threshold_used: f32,
     pub usage: Option<ProviderUsage>,
     pub census: Option<Census>,
 }
 
+impl Default for RouteInputs {
+    fn default() -> Self {
+        Self {
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
+            usage: None,
+            census: None,
+        }
+    }
+}
+
 impl RouteInputs {
     pub fn load(home: &Path, now: i64) -> Self {
+        let usage = read_fresh_usage(home, now);
         Self {
-            usage: read_fresh_usage(home, now),
+            // The operator's published gate wins over the compiled default,
+            // so the boss and the `*@rig` router route on Zed's number.
+            threshold_used: usage
+                .and_then(|usage| usage.route_threshold_used)
+                .unwrap_or(DEFAULT_ROUTE_USAGE_THRESHOLD_USED),
+            usage,
             census: crate::census::read_fresh_snapshot(home, now),
         }
     }
@@ -91,7 +127,7 @@ impl RouteInputs {
         let under_threshold = self
             .usage
             .and_then(|usage| usage.used(provider))
-            .is_some_and(|used| used < USAGE_ROUTE_THRESHOLD);
+            .is_some_and(|used| used < self.threshold_used);
         let lane_open = self
             .census
             .as_ref()
@@ -136,6 +172,7 @@ mod tests {
         Some(ProviderUsage {
             codex,
             claude,
+            route_threshold_used: None,
             at: 0,
         })
     }
@@ -147,8 +184,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_then_claude_then_glm_while_under_sixty_percent() {
+    fn codex_then_claude_then_glm_while_under_75_left() {
+        // Issue 144: the default gate moved from 60 % used to 75 % LEFT
+        // (0.25 used). 10 %/20 % used are both under it.
         let inputs = RouteInputs {
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
             usage: usage(Some(0.10), Some(0.20)),
             census: None,
         };
@@ -159,9 +199,11 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_at_sixty_percent_drops_behind_glm() {
+    fn a_provider_at_75_left_drops_behind_glm() {
+        // At exactly 0.25 used (75 % left) the gate is no longer `under`.
         let codex_spent = RouteInputs {
-            usage: usage(Some(0.60), Some(0.59)),
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
+            usage: usage(Some(0.25), Some(0.24)),
             census: None,
         };
         assert_eq!(
@@ -169,7 +211,8 @@ mod tests {
             [Provider::Claude, Provider::Glm, Provider::Codex]
         );
         let both_spent = RouteInputs {
-            usage: usage(Some(0.95), Some(0.61)),
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
+            usage: usage(Some(0.95), Some(0.30)),
             census: None,
         };
         assert_eq!(
@@ -179,10 +222,55 @@ mod tests {
     }
 
     #[test]
+    fn the_operator_threshold_moves_the_gate() {
+        // Issue 144: `route_usage_threshold_left` is configurable — the old
+        // 0.60-used behavior is a value of the same knob (left = 0.40).
+        let relaxed = RouteInputs {
+            threshold_used: 0.60,
+            usage: usage(Some(0.52), Some(0.59)),
+            census: None,
+        };
+        assert_eq!(
+            order(&relaxed),
+            [Provider::Codex, Provider::Claude, Provider::Glm]
+        );
+    }
+
+    #[test]
+    fn route_inputs_load_honors_the_published_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = ProviderUsage {
+            codex: Some(0.52),
+            claude: Some(0.59),
+            route_threshold_used: Some(0.60),
+            at: 0,
+        };
+        write_usage(dir.path(), &written).unwrap();
+        let inputs = RouteInputs::load(dir.path(), 0);
+        assert_eq!(inputs.threshold_used, 0.60);
+        assert!(inputs.is_preferred(Provider::Codex));
+        assert!(inputs.is_preferred(Provider::Claude));
+
+        // No published threshold -> the compiled default (0.25 used).
+        let bare = ProviderUsage {
+            codex: Some(0.52),
+            claude: Some(0.59),
+            route_threshold_used: None,
+            at: 0,
+        };
+        write_usage(dir.path(), &bare).unwrap();
+        let inputs = RouteInputs::load(dir.path(), 0);
+        assert_eq!(inputs.threshold_used, DEFAULT_ROUTE_USAGE_THRESHOLD_USED);
+        assert!(!inputs.is_preferred(Provider::Codex));
+        assert!(!inputs.is_preferred(Provider::Claude));
+    }
+
+    #[test]
     fn unknown_usage_is_never_preferred() {
         for inputs in [
             RouteInputs::default(),
             RouteInputs {
+                threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
                 usage: usage(None, None),
                 census: None,
             },
@@ -210,6 +298,7 @@ mod tests {
             0,
         );
         let inputs = RouteInputs {
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
             usage: usage(Some(0.1), Some(0.1)),
             census: Some(codex_lane_full),
         };
@@ -225,6 +314,7 @@ mod tests {
         let written = ProviderUsage {
             codex: Some(0.25),
             claude: None,
+            route_threshold_used: Some(0.4),
             at: 1_000,
         };
         write_usage(dir.path(), &written).unwrap();
@@ -242,7 +332,8 @@ mod tests {
     fn an_overflow_successor_follows_codex_then_claude_then_glm() {
         let everywhere = |_: Provider| true;
         let both_under = RouteInputs {
-            usage: usage(Some(0.52), Some(0.59)),
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
+            usage: usage(Some(0.20), Some(0.24)),
             census: None,
         };
         assert_eq!(
@@ -250,7 +341,8 @@ mod tests {
             Provider::Codex
         );
         let codex_spent = RouteInputs {
-            usage: usage(Some(0.61), Some(0.59)),
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
+            usage: usage(Some(0.25), Some(0.24)),
             census: None,
         };
         assert_eq!(
@@ -262,6 +354,7 @@ mod tests {
             Provider::Claude
         );
         let both_spent = RouteInputs {
+            threshold_used: DEFAULT_ROUTE_USAGE_THRESHOLD_USED,
             usage: usage(Some(0.9), Some(0.9)),
             census: None,
         };

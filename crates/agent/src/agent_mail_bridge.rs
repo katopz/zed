@@ -343,6 +343,11 @@ impl AdmissionBackoff {
     }
 }
 
+/// The mail budget's closing reason when the continuation census is full —
+/// compared, not only logged: the boss inbox is exempt from this gate alone
+/// (issue 144).
+const CENSUS_CAP_CLOSED: &str = "the box is at its continuation-thread cap";
+
 /// What one poller tick plans, snapshotted from the agent before any mail
 /// I/O runs.
 #[derive(Debug)]
@@ -807,7 +812,7 @@ impl AgentMailState {
                             } else if state.admission_backoff.is_closed(Instant::now()) {
                                 Some("the model provider is rate-limiting mail-driven turns")
                             } else if census_at_cap {
-                                Some("the box is at its continuation-thread cap")
+                                Some(CENSUS_CAP_CLOSED)
                             } else {
                                 None
                             };
@@ -928,6 +933,35 @@ impl AgentMailState {
                         // turn — so the summary names the stalled lanes and
                         // stale inboxes drain even while every slot is held
                         // (issue 104).
+                        // Issue 144: the boss lane re-fires every other lane,
+                        // so the continuation cap never parks its wake — a
+                        // capped box must keep its recovery driver. Every
+                        // other gate (no host, mail-thread cap, rate-limit
+                        // backoff) still binds it.
+                        let boss_exempt = budget_closed == Some(CENSUS_CAP_CLOSED)
+                            && candidates.iter().any(|name| name == agent_mail::BOSS_INBOX);
+                        let candidates = if boss_exempt {
+                            candidates
+                                .into_iter()
+                                .filter(|name| name != agent_mail::BOSS_INBOX)
+                                .collect()
+                        } else {
+                            candidates
+                        };
+                        let boss_targets = if boss_exempt {
+                            resolve_route_retire(
+                                cx,
+                                &mailroom,
+                                vec![agent_mail::BOSS_INBOX.to_string()],
+                                spawn_enabled,
+                                1,
+                                &mut unresolved,
+                                ticks,
+                            )
+                            .await
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
                         if pending.is_empty() {
                             stall.reset();
                         } else {
@@ -958,7 +992,7 @@ impl AgentMailState {
                             )
                             .await;
                         }
-                        (Vec::new(), Vec::new())
+                        boss_targets
                     };
                     let inbox_by_session: HashMap<acp_v2::SessionId, String> = claims
                         .iter()

@@ -698,7 +698,7 @@ impl Mailroom {
     }
 
     /// Fresh liveness entries, best `*@rig` candidate first: by provider
-    /// preference (issue 143 — Codex, then Claude while under 60 % usage and
+    /// preference (issue 143 — Codex, then Claude while the route gate leaves room — 75 % left by default, issue 144 — and
     /// their lane has room, then GLM, then the spent providers), then idle
     /// top-level threads, idle subagents, busy top-level threads, busy
     /// subagents; newest write first within a class.
@@ -3399,8 +3399,9 @@ mod tests {
     }
 
     #[test]
-    fn any_delivery_prefers_codex_then_claude_under_sixty_percent_then_glm() {
-        // Issue 143: boss re-fires used to land on GLM threads only.
+    fn any_delivery_prefers_codex_then_claude_while_75_left_then_glm() {
+        // Issue 143: boss re-fires used to land on GLM threads only. Issue
+        // 144: the default gate is 75 % left (0.25 used).
         let dir = tempfile::tempdir().unwrap();
         let room = mailroom(dir.path(), "m3");
         let any = Address::parse("*@m3").unwrap();
@@ -3410,6 +3411,7 @@ mod tests {
                 &provider_route::ProviderUsage {
                     codex,
                     claude,
+                    route_threshold_used: None,
                     at: chrono::Utc::now().timestamp(),
                 },
             )
@@ -3428,7 +3430,7 @@ mod tests {
         // No usage reading: neither subscription is known to have room.
         assert_eq!(resolve("1").as_deref(), Some("zed-glm"));
 
-        publish(Some(0.30), Some(0.10));
+        publish(Some(0.20), Some(0.10));
         // A busy Codex thread still beats an idle GLM one: it takes the mail
         // at its turn end.
         assert_eq!(resolve("2").as_deref(), Some("codex-b"));

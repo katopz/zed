@@ -154,6 +154,35 @@ pub struct AutoPromptConfig {
     /// ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS.
     #[serde(default = "default_max_active_continuation_threads")]
     pub max_active_continuation_threads: u32,
+
+    /// Per-provider lane caps (issue 144): each provider lane gets its own
+    /// continuation-cap value instead of three lanes sharing one number.
+    /// `None` (no row in `auto_prompt.json`) = follow the legacy
+    /// `max_active_continuation_threads` key; `0` = unlimited for that lane.
+    /// Env equivalents (winning over the file, like the shared cap):
+    /// ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS_GLM / _CODEX / _CLAUDE.
+    #[serde(default)]
+    pub max_active_continuation_threads_glm: Option<u32>,
+    #[serde(default)]
+    pub max_active_continuation_threads_codex: Option<u32>,
+    #[serde(default)]
+    pub max_active_continuation_threads_claude: Option<u32>,
+
+    /// Route gate for untargeted work (issue 144) as the owner spells it: a
+    /// provider is preferred for new work while at least this fraction of
+    /// its usage window is LEFT. Default 0.75 (75 % left = 25 % used), down
+    /// from the hardcoded 60 %-used gate (issue 143). Read through
+    /// [`Self::route_usage_threshold_used`], which does the conversion.
+    /// Env equivalent: ZED_AUTO_PROMPT_ROUTE_USAGE_THRESHOLD_LEFT.
+    #[serde(default = "default_route_usage_threshold_left")]
+    pub route_usage_threshold_left: f32,
+}
+
+/// Default for [`AutoPromptConfig::route_usage_threshold_left`] (issue 144).
+pub use agent_mail::provider_route::DEFAULT_ROUTE_USAGE_THRESHOLD_LEFT;
+
+fn default_route_usage_threshold_left() -> f32 {
+    DEFAULT_ROUTE_USAGE_THRESHOLD_LEFT
 }
 
 fn default_max_iterations() -> u32 {
@@ -234,6 +263,51 @@ fn default_elicitation_auto_answer_enabled() -> bool {
 /// Shared choice-card countdown for every agent when no setting overrides it.
 pub const DEFAULT_ELICITATION_COUNTDOWN_SECS: u64 = 10;
 
+/// The per-lane cap and route-threshold env mirrors (issue 144): applied
+/// after either load path (file or pure env) so an operator's env beats the
+/// file, like the shared cap env. Values outside `0..=u32::MAX` /
+/// non-finite thresholds are ignored, never fatal.
+fn apply_env_overrides(config: &mut AutoPromptConfig) {
+    for (env, lane) in [
+        (
+            "ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS_GLM",
+            Lane::Glm,
+        ),
+        (
+            "ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS_CODEX",
+            Lane::Codex,
+        ),
+        (
+            "ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS_CLAUDE",
+            Lane::Claude,
+        ),
+    ] {
+        if let Some(cap) = std::env::var(env).ok().and_then(|v| v.parse().ok()) {
+            let slot = match lane {
+                Lane::Glm => &mut config.max_active_continuation_threads_glm,
+                Lane::Codex => &mut config.max_active_continuation_threads_codex,
+                Lane::Claude => &mut config.max_active_continuation_threads_claude,
+            };
+            *slot = Some(cap);
+        }
+    }
+    if let Some(left) = std::env::var("ZED_AUTO_PROMPT_ROUTE_USAGE_THRESHOLD_LEFT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|left| (0.0..=1.0).contains(left))
+    {
+        config.route_usage_threshold_left = left;
+    }
+}
+
+/// The provider lanes a cap row can name (issue 144).
+#[derive(Clone, Copy)]
+enum Lane {
+    Glm,
+    Codex,
+    Claude,
+}
+
 /// A zero or malformed countdown is treated as unset rather than failing the
 /// whole config file, so the next layer (user setting or default) applies.
 fn deserialize_positive_secs<'de, D: serde::Deserializer<'de>>(
@@ -265,11 +339,34 @@ impl Default for AutoPromptConfig {
             paused: default_paused(),
             max_concurrent_streams: default_max_concurrent_streams(),
             max_active_continuation_threads: default_max_active_continuation_threads(),
+            max_active_continuation_threads_glm: None,
+            max_active_continuation_threads_codex: None,
+            max_active_continuation_threads_claude: None,
+            route_usage_threshold_left: default_route_usage_threshold_left(),
         }
     }
 }
 
 impl AutoPromptConfig {
+    /// The lane's configured continuation cap (issue 144): its own row when
+    /// the file carries one, else the legacy shared key. `0` = unlimited.
+    pub fn cap_for(&self, provider: agent_mail::census::Provider) -> u32 {
+        let lane_cap = match provider {
+            agent_mail::census::Provider::Glm => self.max_active_continuation_threads_glm,
+            agent_mail::census::Provider::Codex => self.max_active_continuation_threads_codex,
+            agent_mail::census::Provider::Claude => self.max_active_continuation_threads_claude,
+        };
+        lane_cap.unwrap_or(self.max_active_continuation_threads)
+    }
+
+    /// The route gate as a USED fraction: `1.0 - route_usage_threshold_left`
+    /// (the usage snapshots and the comparisons carry used, the setting
+    /// spells left — issue 144). Clamped to [0.0, 1.0] so a malformed file
+    /// value degrades to the endpoints, never a negative window.
+    pub fn route_usage_threshold_used(&self) -> f32 {
+        1.0 - self.route_usage_threshold_left.clamp(0.0, 1.0)
+    }
+
     /// Effective Claude overflow gate: `claude_context_overflow_tokens`
     /// when explicitly set (positive), otherwise `max_context_tokens` —
     /// identical to the native-agent gate by default.
@@ -304,6 +401,7 @@ impl AutoPromptConfig {
             {
                 config.max_active_continuation_threads = cap;
             }
+            apply_env_overrides(&mut config);
             log::info!(
                 "[auto_prompt::config] Loaded from file: max_iterations={}",
                 config.max_iterations
@@ -414,7 +512,7 @@ impl AutoPromptConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(default_max_active_continuation_threads);
 
-        Self {
+        let mut config = Self {
             system_prompt,
             max_iterations,
             max_context_tokens,
@@ -432,7 +530,13 @@ impl AutoPromptConfig {
             paused,
             max_concurrent_streams,
             max_active_continuation_threads,
-        }
+            max_active_continuation_threads_glm: None,
+            max_active_continuation_threads_codex: None,
+            max_active_continuation_threads_claude: None,
+            route_usage_threshold_left: default_route_usage_threshold_left(),
+        };
+        apply_env_overrides(&mut config);
+        config
     }
 
     /// The legacy countdown (`auto_prompt.json` or env) or the shared default.
@@ -603,11 +707,68 @@ mod tests {
     }
 
     #[test]
-    fn max_active_continuation_threads_defaults_to_three_and_overrides() {
-        // Issue 124: the owner's "3 should be a const that can adjust later".
-        assert_eq!(AutoPromptConfig::default().max_active_continuation_threads, 3);
+    fn per_lane_caps_default_to_the_shared_key_and_fall_back_per_lane() {
+        // Issue 144: defaults 2/2/2 (shared default 2), a lane row overrides
+        // that lane only, `0` = unlimited per lane.
+        let config = AutoPromptConfig::default();
+        for provider in [
+            agent_mail::census::Provider::Glm,
+            agent_mail::census::Provider::Codex,
+            agent_mail::census::Provider::Claude,
+        ] {
+            assert_eq!(config.cap_for(provider), 2, "{provider:?}");
+        }
+
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"max_active_continuation_threads_glm": 4}"#).unwrap();
+        assert_eq!(config.cap_for(agent_mail::census::Provider::Glm), 4);
+        assert_eq!(config.cap_for(agent_mail::census::Provider::Codex), 2);
+        assert_eq!(config.cap_for(agent_mail::census::Provider::Claude), 2);
+
+        // Legacy shared key still steers every lane without its own row.
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"max_active_continuation_threads": 5}"#).unwrap();
+        for provider in [
+            agent_mail::census::Provider::Glm,
+            agent_mail::census::Provider::Codex,
+            agent_mail::census::Provider::Claude,
+        ] {
+            assert_eq!(config.cap_for(provider), 5, "{provider:?}");
+        }
+
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"max_active_continuation_threads_codex": 0}"#).unwrap();
+        assert_eq!(config.cap_for(agent_mail::census::Provider::Codex), 0);
+    }
+
+    #[test]
+    fn route_usage_threshold_left_defaults_to_75_and_converts_to_used() {
+        // Issue 144: 0.75 left = 0.25 used (down from the hardcoded
+        // 0.60-used gate of issue 143); clamped, never negative.
+        assert_eq!(default_route_usage_threshold_left(), 0.75);
+        let config = AutoPromptConfig::default();
+        assert_eq!(config.route_usage_threshold_used(), 0.25);
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"route_usage_threshold_left": 0.4}"#).unwrap();
+        assert_eq!(config.route_usage_threshold_used(), 0.6);
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"route_usage_threshold_left": 5.0}"#).unwrap();
+        assert_eq!(config.route_usage_threshold_used(), 0.0);
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"route_usage_threshold_left": -1.0}"#).unwrap();
+        assert_eq!(config.route_usage_threshold_used(), 1.0);
+    }
+
+    #[test]
+    fn max_active_continuation_threads_defaults_to_two_and_overrides() {
+        // Issue 124: the owner's "3 should be a const that can adjust
+        // later"; issue 144 moved the default to 2 (2/2/2 across lanes).
+        assert_eq!(
+            AutoPromptConfig::default().max_active_continuation_threads,
+            2
+        );
         let config: AutoPromptConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.max_active_continuation_threads, 3);
+        assert_eq!(config.max_active_continuation_threads, 2);
         let config: AutoPromptConfig =
             serde_json::from_str(r#"{"max_active_continuation_threads": 5}"#).unwrap();
         assert_eq!(config.max_active_continuation_threads, 5);

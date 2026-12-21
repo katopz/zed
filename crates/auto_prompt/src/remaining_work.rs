@@ -1485,7 +1485,10 @@ mod tests {
     #[test]
     fn stop_summary_verdict_classifies_bare_text_and_summary() {
         assert_eq!(stop_summary_verdict(None), StopSummaryVerdict::BareStop);
-        assert_eq!(stop_summary_verdict(Some("  \n")), StopSummaryVerdict::BareStop);
+        assert_eq!(
+            stop_summary_verdict(Some("  \n")),
+            StopSummaryVerdict::BareStop
+        );
         assert_eq!(
             stop_summary_verdict(Some("Ran the greps; next I will patch the parser.")),
             StopSummaryVerdict::SectionSetAbsent
@@ -1495,7 +1498,9 @@ mod tests {
             StopSummaryVerdict::SectionSetAbsent
         );
         assert_eq!(
-            stop_summary_verdict(Some("Done.\n\n## Summary\n(1) task\n(3) What remains: NOTHING")),
+            stop_summary_verdict(Some(
+                "Done.\n\n## Summary\n(1) task\n(3) What remains: NOTHING"
+            )),
             StopSummaryVerdict::Present
         );
     }

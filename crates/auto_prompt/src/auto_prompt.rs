@@ -481,6 +481,34 @@ pub fn continuation_cap() -> u32 {
         .unwrap_or(agent_mail::census::DEFAULT_MAX_ACTIVE_CONTINUATION_THREADS)
 }
 
+/// Each provider lane's configured cap (issue 144): the lane's own row, else
+/// the shared [`continuation_cap`]. `0` = unlimited for that lane.
+pub fn continuation_caps() -> agent_mail::census::LaneCaps {
+    let config = load_config_cached().unwrap_or_default();
+    let mut caps = agent_mail::census::LaneCaps::default();
+    for provider in agent_mail::census::Provider::ALL {
+        *caps.slot(provider) = config.cap_for(provider);
+    }
+    caps
+}
+
+/// The census every gate, the sweep and the published snapshot decide on,
+/// carrying the per-lane caps (issue 144).
+pub fn continuation_census(
+    seen: Vec<agent_mail::census::ArmedThread>,
+    at: i64,
+) -> agent_mail::census::Census {
+    agent_mail::census::Census::new_with_caps(seen, continuation_cap(), continuation_caps(), at)
+}
+
+/// The `*@rig` route gate as a USED fraction (issue 144): `1.0 -
+/// route_usage_threshold_left` (default 0.75 left = 0.25 used).
+pub fn route_usage_threshold_used() -> f32 {
+    load_config_cached()
+        .map(|config| config.route_usage_threshold_used())
+        .unwrap_or(agent_mail::provider_route::DEFAULT_ROUTE_USAGE_THRESHOLD_USED)
+}
+
 /// One gate decision into the durable census journal. Never fails the
 /// caller, and never writes from a test binary.
 pub fn journal_census_gate(gate: &str, verdict: &str, census_line: &str, thread: &str, note: &str) {

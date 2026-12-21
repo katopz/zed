@@ -1103,9 +1103,46 @@ async fn test_continuation_census_never_prices_external_threads(cx: &mut TestApp
         assert!(
             census
                 .provenance_line()
-                .ends_with("(+3 external · 0 subagent not priced)")
+                .ends_with("(+3 external not priced)")
         );
     });
+}
+
+/// Issue 144: a verdict reviewer session declared through
+/// `acp_thread::verdict` is classed `Verdict` — listed, never priced — even
+/// on a Codex connection whose other threads fill the Codex lane.
+#[gpui::test]
+async fn test_continuation_census_never_prices_a_declared_verdict_session(cx: &mut TestAppContext) {
+    use agent_mail::census::{Census, LaneCaps, PriceClass, Provider};
+    let (panel, mut cx) = setup_panel(cx).await;
+    let connection = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id(agent_servers::CODEX_ID.into())
+        .with_telemetry_id("codex-stub".into());
+    for _ in 0..3 {
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    }
+    let reviewer = panel.read_with(&cx, |panel, cx| {
+        panel.continuation_census(cx, None, 1)[0].session.clone()
+    });
+    let reviewer = agent_client_protocol::schema::v2::SessionId::new(reviewer);
+    acp_thread::verdict::register(&reviewer);
+
+    panel.read_with(&cx, |panel, cx| {
+        let seen = panel.continuation_census(cx, None, 1);
+        assert_eq!(seen.len(), 3, "the verdict session stays listed");
+        let caps = LaneCaps {
+            codex: 2,
+            claude: 2,
+            glm: 2,
+        };
+        let census = Census::new_with_caps(seen, 2, caps, 0);
+        assert_eq!(census.excluded_verdict, 1);
+        assert_eq!(census.lane_active(Provider::Codex), 2);
+        assert!(census.blocks_continuation(PriceClass::Codex));
+        assert!(!census.blocks_continuation(PriceClass::Verdict));
+    });
+    acp_thread::verdict::complete(&reviewer);
 }
 
 /// Issue 143: Codex threads are priced in their own lane, so three of them

@@ -311,7 +311,10 @@ pub enum WindowVerdict {
 /// watchdog's `sync_due_rigs` already refuses to queue a sync under one.
 pub fn window_verdict(mailroom: &crate::Mailroom) -> WindowVerdict {
     let jobs = mailroom.job_summary();
-    let held = jobs.running.iter().find(|job| job.lane.as_deref() == Some("Exclusive"));
+    let held = jobs
+        .running
+        .iter()
+        .find(|job| job.lane.as_deref() == Some("Exclusive"));
     match held {
         None => WindowVerdict::Clear,
         Some(job) => {

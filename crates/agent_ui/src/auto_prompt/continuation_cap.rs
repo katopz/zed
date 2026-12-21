@@ -8,9 +8,10 @@
 //! rig job burns nothing until its trigger fires, and pricing it walled boxes
 //! at "11 armed / cap 3" with nothing spinning (issue 127). Top-level
 //! threads are priced in their provider's own lane — Codex, Claude and
-//! Zed-native GLM each get the cap (issue 143: 3 + 3 + 3) — while subagents
-//! (any model) and custom external agents are listed as excluded and never
-//! counted (issue 138).
+//! Zed-native GLM each get their own cap value (issue 144: default 2 + 2 + 2,
+//! `max_active_continuation_threads_<lane>`) — while subagents (any model),
+//! custom external agents (issue 138) and the declared verdict/boss roles
+//! (issue 144) are listed as excluded and never counted.
 //!
 //! The census spans every agent panel in the process — each Zed window has
 //! its own panel, and per-panel censuses let two windows each admit under one
@@ -137,7 +138,21 @@ pub(crate) fn thread_provider(thread: &acp_thread::AcpThread) -> Option<Provider
     }
 }
 
-fn price_class(thread: &acp_thread::AcpThread) -> PriceClass {
+/// Declared roles win over the transport (issue 144): a verdict reviewer
+/// session (registered by `request_verdict` at spawn) and the thread
+/// answering the `boss` inbox are never priced, whichever lane they run on.
+fn price_class(thread: &acp_thread::AcpThread, cx: &App) -> PriceClass {
+    let session_id = thread.session_id();
+    if acp_thread::verdict::is_active(session_id) {
+        return PriceClass::Verdict;
+    }
+    let is_boss = cx
+        .try_global::<agent::MailInboxes>()
+        .and_then(|inboxes| inboxes.live_inbox(session_id))
+        .is_some_and(|inbox| inbox == agent_mail::BOSS_INBOX);
+    if is_boss {
+        return PriceClass::Boss;
+    }
     PriceClass::of(
         thread.parent_session_id().is_some(),
         thread_provider(thread),
@@ -155,7 +170,7 @@ pub(crate) fn armed_thread(
     }
     let view = thread_view.read(cx);
     let thread = view.thread.read(cx);
-    let class = price_class(thread);
+    let class = price_class(thread, cx);
     Some(ArmedThread {
         session: thread.session_id().to_string(),
         title: thread
@@ -229,9 +244,8 @@ fn gate_view(
     applicant: PriceClass,
     cx: &App,
 ) -> GateView {
-    let census = Census::new(
+    let census = auto_prompt::continuation_census(
         others_armed(conversation_view, skip_view, cx),
-        auto_prompt::continuation_cap(),
         chrono::Utc::now().timestamp(),
     );
     let breakdown = format!("applicant={applicant:?} {}", census.breakdown());
@@ -255,8 +269,7 @@ pub(super) fn park_stop_over_cap(
     overflow_gate_tokens: usize,
     cx: &mut gpui::Context<ConversationView>,
 ) -> bool {
-    let cap = auto_prompt::continuation_cap();
-    if cap == 0 || matches!(stop_reason, acp::StopReason::MaxTokens) {
+    if matches!(stop_reason, acp::StopReason::MaxTokens) {
         return false;
     }
     let in_overflow = thread
@@ -266,7 +279,7 @@ pub(super) fn park_stop_over_cap(
     if in_overflow {
         return false;
     }
-    let applicant = price_class(thread.read(cx));
+    let applicant = price_class(thread.read(cx), cx);
     let view = gate_view(conversation_view, cx.entity().entity_id(), applicant, cx);
     let census_line = view.census.provenance_line();
     let session_id = thread.read(cx).session_id().to_string();
@@ -338,7 +351,7 @@ pub(super) fn fork_admission(
             .active_thread()
             .map(|view| view.read(cx).thread.read(cx))
             .filter(|thread| thread.session_id() == from_session_id)
-            .map(price_class)
+            .map(|thread| price_class(thread, cx))
             .unwrap_or(PriceClass::Priced),
     };
     let view = gate_view(conversation_view, cx.entity().entity_id(), applicant, cx);
@@ -349,8 +362,14 @@ pub(super) fn fork_admission(
             "{BLOCKED_BANNER_PREFIX} {} active ≥ cap {} — queued.** \
              This successor was created with auto prompt OFF and not submitted \
              (issues 124/127); Zed resubmits it automatically once the box is under the cap.",
-            view.census.active_count(),
-            view.census.cap
+            applicant
+                .provider()
+                .map_or(view.census.active_count(), |provider| view
+                    .census
+                    .lane_active(provider)),
+            applicant
+                .provider()
+                .map_or(view.census.cap, |provider| view.census.lane_cap(provider))
         )
     });
     let verdict = match (blocked, is_manual) {
@@ -379,8 +398,9 @@ pub(super) fn fork_admission(
 }
 
 /// Issue 143 follow-up: an automatic overflow successor runs on the best
-/// provider by the `*@rig` route (Codex, then Claude while under 60 % with
-/// lane room, then GLM), not blindly on its source's agent — otherwise every
+/// provider by the `*@rig` route (Codex, then Claude while at least
+/// `route_usage_threshold_left` of the window is left — default 75 %, issue
+/// 144 — with lane room, then GLM), not blindly on its source's agent — otherwise every
 /// GLM chain stays GLM forever. `None` keeps the source agent: manual forks
 /// (human intent), subagents, unpriced agents, or the source already best.
 pub(super) fn successor_provider(
@@ -400,12 +420,12 @@ pub(super) fn successor_provider(
             thread.session_id() == from_session_id && thread.parent_session_id().is_none()
         })
         .and_then(thread_provider)?;
-    let census = Census::new(
+    let census = auto_prompt::continuation_census(
         others_armed(conversation_view, cx.entity().entity_id(), cx),
-        auto_prompt::continuation_cap(),
         chrono::Utc::now().timestamp(),
     );
     let inputs = agent_mail::provider_route::RouteInputs {
+        threshold_used: auto_prompt::route_usage_threshold_used(),
         usage: Some(provider_usage(cx)),
         census: Some(census),
     };
@@ -587,15 +607,16 @@ fn sweep(census: &Census, cx: &mut App) {
                 already_swept += 1;
             }
         }
+        let lane_cap = census.lane_cap(provider);
         match plan_sweep(
             census.lane_active(provider),
             already_swept,
-            census.cap,
+            lane_cap,
             candidates,
             &toggled,
         ) {
             SweepPlan::Hold => {
-                if lane_dormant > 0 && census.cap > 0 && lane_armed >= census.cap as usize {
+                if lane_dormant > 0 && lane_cap > 0 && lane_armed >= lane_cap as usize {
                     holds.push(provider.as_str());
                 }
             }
@@ -689,7 +710,7 @@ fn recovery_target(
                     .text(cx)
                     .trim_start()
                     .starts_with(BLOCKED_BANNER_PREFIX)
-                && !census.blocks_continuation(price_class(thread_view.thread.read(cx)))
+                && !census.blocks_continuation(price_class(thread_view.thread.read(cx), cx))
         })
         .map(|(_, thread_view, panel, window)| (thread_view, panel, window))
 }
@@ -755,9 +776,8 @@ pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::As
         .await;
     let (census, recovery) = cx.update(|cx| {
         cx.set_global(AwaitedJobSessions(awaited));
-        let census = Census::new(
+        let census = auto_prompt::continuation_census(
             process_armed(None, cx),
-            auto_prompt::continuation_cap(),
             chrono::Utc::now().timestamp(),
         );
         sweep(&census, cx);
@@ -854,6 +874,7 @@ fn provider_usage(cx: &mut App) -> agent_mail::provider_route::ProviderUsage {
     agent_mail::provider_route::ProviderUsage {
         codex,
         claude,
+        route_threshold_used: Some(auto_prompt::route_usage_threshold_used()),
         at: now.timestamp(),
     }
 }

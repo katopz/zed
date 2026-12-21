@@ -13,8 +13,10 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Default for `AutoPromptConfig::max_active_continuation_threads`.
-pub const DEFAULT_MAX_ACTIVE_CONTINUATION_THREADS: u32 = 3;
+/// Default for `AutoPromptConfig::max_active_continuation_threads` (the
+/// legacy shared key) — and so each lane's default when it has no row of its
+/// own (issue 144: 2 + 2 + 2, down from the issue-124 shared 3).
+pub const DEFAULT_MAX_ACTIVE_CONTINUATION_THREADS: u32 = 2;
 /// A snapshot older than this is a dead Zed's, not a census.
 pub const SNAPSHOT_MAX_AGE_SECS: i64 = 5 * 60;
 /// The journal is rotated to `<name>.1` past this size.
@@ -102,12 +104,19 @@ impl Provider {
     }
 }
 
-/// Which budget an armed thread burns (issues 138, 143). Top-level threads
-/// are priced against their provider's lane: Zed-native threads (`Priced`,
-/// kept under its legacy name so older snapshots read as GLM), Codex and
-/// Claude. Subagents are never priced for any provider — their fan-out is
-/// governed per parent by the stream cap — and other external agents
-/// (custom ACP servers) bill accounts the census does not track.
+/// Which budget an armed thread burns (issues 138, 143, 144). Top-level
+/// threads are priced against their provider's lane: Zed-native threads
+/// (`Priced`, kept under its legacy name so older snapshots read as GLM),
+/// Codex and Claude. Subagents are never priced for any provider — their
+/// fan-out is governed per parent by the stream cap — and other external
+/// agents (custom ACP servers) bill accounts the census does not track.
+/// `Verdict` and `Boss` (issue 144) are declared roles, never priced on any
+/// lane: a verdict negotiation declares itself at spawn
+/// (`acp_thread::verdict`), and the boss declares itself by answering the
+/// `boss` inbox. Both stay listed in the census so a stand-down stays
+/// explainable, and the sweep never auto-forks, cap-toggles or auto-stops
+/// them — parking the recovery driver at the fullest moment is exactly
+/// backwards (the 2026-12-11 fleet-at-cap incident).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PriceClass {
@@ -115,6 +124,8 @@ pub enum PriceClass {
     Priced,
     Codex,
     Claude,
+    Verdict,
+    Boss,
     External,
     Subagent,
 }
@@ -138,12 +149,52 @@ impl PriceClass {
             Self::Priced => Some(Provider::Glm),
             Self::Codex => Some(Provider::Codex),
             Self::Claude => Some(Provider::Claude),
-            Self::External | Self::Subagent => None,
+            Self::Verdict | Self::Boss | Self::External | Self::Subagent => None,
         }
     }
 
     pub fn is_priced(self) -> bool {
         self.provider().is_some()
+    }
+}
+
+/// The configured cap per provider lane (issue 144): each lane carries its
+/// own value (default 2, `0` = unlimited). Older snapshots without this
+/// field read every lane from the shared `cap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneCaps {
+    #[serde(default)]
+    pub codex: u32,
+    #[serde(default)]
+    pub claude: u32,
+    #[serde(default)]
+    pub glm: u32,
+}
+
+impl LaneCaps {
+    pub fn get(&self, provider: Provider) -> u32 {
+        match provider {
+            Provider::Codex => self.codex,
+            Provider::Claude => self.claude,
+            Provider::Glm => self.glm,
+        }
+    }
+
+    pub fn slot(&mut self, provider: Provider) -> &mut u32 {
+        match provider {
+            Provider::Codex => &mut self.codex,
+            Provider::Claude => &mut self.claude,
+            Provider::Glm => &mut self.glm,
+        }
+    }
+
+    /// The shared cap when every lane reads the same value, else `None`.
+    pub fn uniform(&self) -> Option<u32> {
+        Provider::ALL
+            .into_iter()
+            .map(|provider| self.get(provider))
+            .reduce(|first, cap| if first == cap { first } else { u32::MAX })
+            .filter(|cap| *cap != u32::MAX)
     }
 }
 
@@ -198,8 +249,14 @@ pub struct Census {
     /// stays explainable from the snapshot and journal.
     #[serde(default)]
     pub excluded: Vec<ArmedThread>,
-    /// Per provider lane (issue 143: 3 + 3 + 3, not 3 shared). `0` = unlimited.
+    /// The legacy shared cap (issue 124/143). Superseded by `caps` when that
+    /// is present; older snapshots read every lane from this field. `0` =
+    /// unlimited.
     pub cap: u32,
+    /// Each lane's own cap (issue 144). `None` on a legacy snapshot: every
+    /// lane reads [`Self::cap`].
+    #[serde(default)]
+    pub caps: Option<LaneCaps>,
     /// Unix seconds.
     pub at: i64,
     /// Derived from `armed`; serialized so agents reading the snapshot see
@@ -215,13 +272,18 @@ pub struct Census {
     pub excluded_external: usize,
     #[serde(default)]
     pub excluded_subagent: usize,
+    /// Declared-role exemptions (issue 144), listed but never priced.
+    #[serde(default)]
+    pub excluded_verdict: usize,
+    #[serde(default)]
+    pub excluded_boss: usize,
 }
 
 impl Census {
     /// Partitions `seen` by [`PriceClass`]: this is the one seam every gate,
     /// the sweep and the published snapshot read, so none of them can price
-    /// an unpriced external or subagent thread.
-    pub fn new(seen: Vec<ArmedThread>, cap: u32, at: i64) -> Self {
+    /// an unpriced external, subagent, verdict or boss thread.
+    pub fn new_with_caps(seen: Vec<ArmedThread>, cap: u32, caps: LaneCaps, at: i64) -> Self {
         let (armed, excluded): (Vec<_>, Vec<_>) = seen
             .into_iter()
             .partition(|thread| thread.class.is_priced());
@@ -235,18 +297,38 @@ impl Census {
             .iter()
             .filter(|thread| thread.class == PriceClass::External)
             .count();
-        let excluded_subagent = excluded.len() - excluded_external;
+        let excluded_verdict = excluded
+            .iter()
+            .filter(|thread| thread.class == PriceClass::Verdict)
+            .count();
+        let excluded_boss = excluded
+            .iter()
+            .filter(|thread| thread.class == PriceClass::Boss)
+            .count();
+        let excluded_subagent =
+            excluded.len() - excluded_external - excluded_verdict - excluded_boss;
         Self {
             armed,
             excluded,
             cap,
+            caps: Some(caps),
             at,
             active,
             dormant,
             lanes,
             excluded_external,
             excluded_subagent,
+            excluded_verdict,
+            excluded_boss,
         }
+    }
+
+    /// The legacy shared form: every lane reads `cap` (the old snapshot
+    /// shape, and the shape every pre-144 caller built).
+    pub fn new(seen: Vec<ArmedThread>, cap: u32, at: i64) -> Self {
+        let mut census = Self::new_with_caps(seen, cap, LaneCaps::default(), at);
+        census.caps = None;
+        census
     }
 
     pub fn armed_count(&self) -> usize {
@@ -270,8 +352,14 @@ impl Census {
         lane_counts(&self.armed).get(provider)
     }
 
+    /// The lane's configured cap: its own row (issue 144), else the shared
+    /// legacy [`Self::cap`] every older snapshot carries.
+    pub fn lane_cap(&self, provider: Provider) -> u32 {
+        self.caps.map(|caps| caps.get(provider)).unwrap_or(self.cap)
+    }
+
     pub fn lane_at_cap(&self, provider: Provider) -> bool {
-        at_or_over_cap(self.lane_active(provider), self.cap)
+        at_or_over_cap(self.lane_active(provider), self.lane_cap(provider))
     }
 
     /// No lane has room: the only state in which an untargeted re-fire has
@@ -293,22 +381,48 @@ impl Census {
     /// The census line a handoff carries in its provenance block.
     pub fn provenance_line(&self) -> String {
         let lanes = lane_counts(&self.armed);
+        let cap_display = match self.caps {
+            None => match self.cap {
+                0 => "unlimited".to_string(),
+                cap => format!("{cap} per provider"),
+            },
+            Some(caps) => match caps.uniform() {
+                Some(0) => "unlimited".to_string(),
+                Some(cap) => format!("{cap} per provider"),
+                None => format!(
+                    "caps codex {}/claude {}/glm {} per lane (0 = unlimited)",
+                    caps.codex, caps.claude, caps.glm
+                ),
+            },
+        };
         let line = format!(
-            "{} [{}]",
-            provenance_line(self.active_count(), self.dormant_count(), self.cap),
+            "threads: {} active (+{} dormant) / cap {} [{}]",
+            self.active_count(),
+            self.dormant_count(),
+            cap_display,
             Provider::ALL
                 .into_iter()
                 .map(|provider| format!("{} {}", provider.as_str(), lanes.get(provider)))
                 .collect::<Vec<_>>()
                 .join(" · ")
         );
-        if self.excluded_external == 0 && self.excluded_subagent == 0 {
+        let mut excluded = Vec::new();
+        if self.excluded_external > 0 {
+            excluded.push(format!("{} external", self.excluded_external));
+        }
+        if self.excluded_subagent > 0 {
+            excluded.push(format!("{} subagent", self.excluded_subagent));
+        }
+        if self.excluded_verdict > 0 {
+            excluded.push(format!("{} verdict", self.excluded_verdict));
+        }
+        if self.excluded_boss > 0 {
+            excluded.push(format!("{} boss", self.excluded_boss));
+        }
+        if excluded.is_empty() {
             return line;
         }
-        format!(
-            "{line} (+{} external · {} subagent not priced)",
-            self.excluded_external, self.excluded_subagent
-        )
+        format!("{line} (+{} not priced)", excluded.join(" · "))
     }
 
     /// [`breakdown`] over priced and excluded threads alike.
@@ -356,6 +470,8 @@ pub fn breakdown<'a>(armed: impl IntoIterator<Item = &'a ArmedThread>) -> String
                 PriceClass::Priced => String::new(),
                 PriceClass::Codex => ":codex".to_string(),
                 PriceClass::Claude => ":claude".to_string(),
+                PriceClass::Verdict => "!verdict".to_string(),
+                PriceClass::Boss => "!boss".to_string(),
                 PriceClass::External => format!("!external{:?}", thread.title),
                 PriceClass::Subagent => format!("!subagent{:?}", thread.title),
             };
@@ -591,6 +707,140 @@ mod tests {
             0,
         );
         assert!(!unlimited.all_lanes_at_cap());
+    }
+
+    #[test]
+    fn verdict_and_boss_roles_are_never_priced_and_stay_listed() {
+        // Issue 144: declared roles never occupy a cap slot on any lane, but
+        // stay visible in the census (class verdict / boss) so a stand-down
+        // stays explainable from the snapshot alone.
+        let census = Census::new(
+            vec![
+                lane("worker", PriceClass::Priced),
+                unpriced("negotiator", "", PriceClass::Verdict, generating()),
+                unpriced("boss", "", PriceClass::Boss, generating()),
+            ],
+            1,
+            0,
+        );
+        assert_eq!(census.active_count(), 1);
+        assert_eq!((census.excluded_verdict, census.excluded_boss), (1, 1));
+        // The one priced GLM worker fills its lane; the roles beside it
+        // neither filled it nor are refused by it.
+        assert!(census.blocks_continuation(PriceClass::Priced));
+        for class in [
+            PriceClass::Verdict,
+            PriceClass::Boss,
+            PriceClass::Codex,
+            PriceClass::Claude,
+        ] {
+            assert!(
+                !census.blocks_continuation(class),
+                "{class:?} never blocked"
+            );
+        }
+        assert!(
+            census
+                .provenance_line()
+                .contains("(+1 verdict · 1 boss not priced)")
+        );
+        let breakdown = census.breakdown();
+        assert!(
+            breakdown.contains("negotiat") && breakdown.contains("!verdict"),
+            "{breakdown}"
+        );
+        assert!(breakdown.contains("!boss"), "{breakdown}");
+    }
+
+    #[test]
+    fn each_lane_reads_its_own_cap_and_a_lane_without_a_row_falls_back() {
+        // Issue 144: per-lane caps. GLM at its cap while Codex has room
+        // admits a Codex applicant (2/2/2 default state); the legacy shared
+        // key still resolves any lane without its own row.
+        let threads = vec![
+            lane("glm-a", PriceClass::Priced),
+            lane("glm-b", PriceClass::Priced),
+        ];
+        let caps = LaneCaps {
+            codex: 2,
+            claude: 2,
+            glm: 2,
+        };
+        let census = Census::new_with_caps(threads, 2, caps, 0);
+        assert!(census.lane_at_cap(Provider::Glm));
+        assert!(census.blocks_continuation(PriceClass::Priced));
+        assert!(!census.blocks_continuation(PriceClass::Codex));
+        assert!(!census.blocks_continuation(PriceClass::Claude));
+        assert_eq!(census.lane_cap(Provider::Codex), 2);
+        assert_eq!(census.lane_cap(Provider::Claude), 2);
+
+        // Legacy snapshot shape: no `caps` field, every lane reads `cap`.
+        let legacy_json = r#"{"armed":[],"cap":5,"at":0,"active":0,"dormant":0}"#;
+        let legacy: Census = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.caps.is_none());
+        for provider in Provider::ALL {
+            assert_eq!(legacy.lane_cap(provider), 5);
+        }
+
+        // `0` = unlimited per lane.
+        let mixed = Census::new_with_caps(
+            vec![
+                lane("codex-a", PriceClass::Codex),
+                lane("claude-a", PriceClass::Claude),
+                lane("claude-b", PriceClass::Claude),
+                lane("claude-c", PriceClass::Claude),
+            ],
+            2,
+            LaneCaps {
+                codex: 0,
+                claude: 3,
+                glm: 2,
+            },
+            0,
+        );
+        assert_eq!(mixed.lane_cap(Provider::Codex), 0);
+        assert!(!mixed.lane_at_cap(Provider::Codex));
+        assert!(mixed.lane_at_cap(Provider::Claude));
+        assert!(
+            mixed
+                .provenance_line()
+                .contains("caps codex 0/claude 3/glm 2 per lane (0 = unlimited)")
+        );
+        assert_eq!(
+            Census::new_with_caps(
+                Vec::new(),
+                2,
+                LaneCaps {
+                    codex: 2,
+                    claude: 2,
+                    glm: 2
+                },
+                0
+            )
+            .provenance_line(),
+            "threads: 0 active (+0 dormant) / cap 2 per provider [codex 0 · claude 0 · glm 0]"
+        );
+    }
+
+    #[test]
+    fn snapshot_roundtrips_per_lane_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let census = Census::new_with_caps(
+            vec![lane("glm-a", PriceClass::Priced)],
+            2,
+            LaneCaps {
+                codex: 1,
+                claude: 4,
+                glm: 2,
+            },
+            1_000,
+        );
+        write_snapshot(dir.path(), &census).unwrap();
+        let read = read_fresh_snapshot(dir.path(), 1_000 + SNAPSHOT_MAX_AGE_SECS).unwrap();
+        assert_eq!(read, census);
+        assert_eq!(read.lane_cap(Provider::Codex), 1);
+        assert_eq!(read.lane_cap(Provider::Claude), 4);
+        assert_eq!(read.lane_cap(Provider::Glm), 2);
     }
 
     #[test]

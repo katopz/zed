@@ -967,9 +967,14 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             stale_mail_inboxes: mail.len(),
             stale_mail_messages: mail.iter().map(|stale| stale.pending).sum(),
             thread_ends: ends.len(),
-            continuation_census: census
-                .as_ref()
-                .map(|census| (census.active_count(), census.cap)),
+            continuation_census: census.as_ref().map(|census| {
+                // Issue 144: one display number; mixed lanes show the shared key.
+                let cap = census
+                    .caps
+                    .and_then(|caps| caps.uniform())
+                    .unwrap_or(census.cap);
+                (census.active_count(), cap)
+            }),
             continuation_lanes: census.as_ref().map(|census| {
                 let mut lanes = crate::census::LaneCounts::default();
                 for provider in crate::census::Provider::ALL {
