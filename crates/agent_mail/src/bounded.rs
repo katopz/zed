@@ -108,9 +108,21 @@ fn run(
 /// `git <args>` in `repo`, bounded by `deadline`: trimmed stdout on success,
 /// an error naming the command (and the timeout, when it fired) otherwise.
 pub(crate) fn git(repo: &Path, args: &[&str], deadline: Duration) -> Result<String> {
+    git_with_env(repo, args, &[], deadline)
+}
+
+/// [`git`] with extra environment variables for the child (issue 148: a
+/// bounded `GIT_SSH_COMMAND` for network steps).
+pub(crate) fn git_with_env(
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    deadline: Duration,
+) -> Result<String> {
     let output = output(
         crate::command("git")
             .args(args)
+            .envs(envs.iter().copied())
             .current_dir(repo)
             // Nobody can answer a credential prompt from a scheduled task or
             // session 0 (issue 111): fail at once instead of at the deadline.

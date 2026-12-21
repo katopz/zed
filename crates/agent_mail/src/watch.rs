@@ -1694,11 +1694,7 @@ pub fn detect(
         let Some(quiet_rig) = rigs.rigs.get(*quiet_name) else {
             continue;
         };
-        if !quiet_rig.accepts_jobs
-            || !quiet_probe.running.is_empty()
-            || !quiet_probe.queued.is_empty()
-            || !quiet_probe.quiet
-        {
+        if !quiet_rig.accepts_jobs || !is_idle_but_housekeeping(quiet_probe) {
             continue;
         }
         for (busy_name, busy_probe) in &online {
@@ -1856,6 +1852,29 @@ pub fn detect(
         });
     }
     incidents
+}
+
+/// Whether a rig is idle for the issue-085 rule: nothing queued, nothing
+/// running but the watchdog's own `rig sync` housekeeping, and no reason to be
+/// not-quiet other than that housekeeping job. Issue 148: a sync that kept
+/// timing out on bmo (dead tailscaled) held a 1-core slot ~15 of every ~18
+/// minutes, which blinded this rule while bmo sat at load 1/30.
+fn is_idle_but_housekeeping(probe: &crate::rig::RigProbe) -> bool {
+    let housekeeping =
+        |job: &crate::jobs::JobLine| job.title.as_deref() == Some(crate::sync::SYNC_JOB_TITLE);
+    if !probe.queued.is_empty() {
+        return false;
+    }
+    if probe.running.is_empty() {
+        return probe.quiet;
+    }
+    if !probe.running.iter().all(housekeeping) {
+        return false;
+    }
+    // Quiet but for the housekeeping seat itself: the only not-quiet reason is
+    // the managed-job count it adds (a contender, battery or blind still blocks).
+    let managed = format!("{} managed job(s) running", probe.running.len());
+    probe.not_quiet_because == [managed]
 }
 
 /// The `(quiet_rig, job_id)` halves of an `idle-rig:<quiet>:<job>`

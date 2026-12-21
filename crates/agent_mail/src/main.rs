@@ -678,7 +678,9 @@ fn run(args: Vec<String>) -> Result<i32> {
                         agent_mail::sync::WindowVerdict::Clear => {}
                     }
                 }
-                let outcomes = agent_mail::sync::sync_workspace(&root, dry_run)?;
+                let outcomes = agent_mail::sync::sync_workspace_with(&root, dry_run, |o| {
+                    eprintln!("· {} {} {}", o.name, o.verdict.label(), o.detail);
+                })?;
                 println!("{}", agent_mail::sync::report(&outcomes));
                 Ok(0)
             }

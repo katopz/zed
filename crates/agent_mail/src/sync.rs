@@ -18,6 +18,7 @@
 //! - on the default branch, `merge --ff-only` its upstream.
 
 use anyhow::{Context as _, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -86,6 +87,163 @@ fn count(repo: &Path, args: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
+/// ssh options every sync fetch carries (issue 148, the fleet ssh law): a dead
+/// host fails in seconds instead of the OS's ~75 s TCP connect timeout, and a
+/// key/host prompt can never wait on a terminal nobody watches.
+const BOUNDED_SSH_OPTS: &str =
+    "-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
+/// Same-repo remotes tried, in order, when `origin`'s host is unreachable —
+/// the amo↔bmo Thunderbolt bridge outlives a down tailscaled (issue 148).
+const FALLBACK_REMOTES: [&str; 2] = ["bridge", "lan"];
+
+/// Per-run fetch state shared across clones: a host that refused a connect
+/// once is skipped for the rest of the run, so one dead host costs one
+/// connect timeout, not one per clone (issue 148 T2).
+#[derive(Debug, Default)]
+pub struct FetchState {
+    unreachable: HashSet<String>,
+    ssh_command: Option<String>,
+}
+
+impl FetchState {
+    /// `GIT_SSH_COMMAND` for this run: the caller's own command (env, else
+    /// global `core.sshCommand`, else `ssh`) with [`BOUNDED_SSH_OPTS`]
+    /// appended. ssh takes the FIRST value of an option, so a caller that
+    /// already pins one keeps it.
+    fn ssh_command(&mut self, repo: &Path) -> &str {
+        self.ssh_command.get_or_insert_with(|| {
+            let base = std::env::var("GIT_SSH_COMMAND")
+                .ok()
+                .filter(|cmd| !cmd.trim().is_empty())
+                .or_else(|| {
+                    git(repo, &["config", "--get", "core.sshCommand"])
+                        .ok()
+                        .filter(|cmd| !cmd.is_empty())
+                })
+                .unwrap_or_else(|| "ssh".into());
+            format!("{base} {BOUNDED_SSH_OPTS}")
+        })
+    }
+}
+
+/// The network host of a git remote URL (`host` or `host:port`), or `None`
+/// for a local path / `file://` URL. Handles `scheme://[user@]host[:port]/…`
+/// and scp-like `[user@]host:path`.
+fn url_host(url: &str) -> Option<String> {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if scheme == "file" {
+            return None;
+        }
+        let authority = rest.split('/').next()?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    let (head, _) = url.split_once(':')?;
+    // `C:\…` is a Windows path, `/a:b` or `./a:b` a local one.
+    if head.len() <= 1 || head.contains('/') || head.contains('\\') {
+        return None;
+    }
+    let host = head.rsplit_once('@').map_or(head, |(_, h)| h);
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The repo name a remote URL points at: last path component, `.git` stripped.
+fn url_repo_name(url: &str) -> Option<&str> {
+    let path = url.trim_end_matches('/');
+    let tail = path.rsplit(['/', ':', '\\']).next()?;
+    let name = tail.strip_suffix(".git").unwrap_or(tail);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether a fetch failure means the HOST could not be reached (as opposed to
+/// a repo/auth/ref problem on a live host).
+fn is_connect_failure(error: &str) -> bool {
+    [
+        "ssh: connect to host",
+        "Could not resolve hostname",
+        "Could not resolve host",
+        "Connection timed out during banner exchange",
+        "Failed to connect to",
+        "Network is unreachable",
+        "No route to host",
+        "killed after",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+/// Fetches `origin` with bounded ssh; when origin's host is unreachable,
+/// fetches the first same-repo [`FALLBACK_REMOTES`] entry INTO
+/// `refs/remotes/origin/*`, so every later verdict (default branch, behind
+/// count, fast-forward) reads the same refs it always does. Returns a note
+/// when a fallback served the fetch.
+fn fetch_origin(repo: &Path, state: &mut FetchState) -> Result<Option<String>> {
+    let ssh = state.ssh_command(repo).to_string();
+    let envs = [("GIT_SSH_COMMAND", ssh.as_str())];
+    // The fallback carries an explicit refspec and NO --prune: pruning
+    // `refs/remotes/origin/*` against another remote's heads could drop the
+    // `origin/HEAD` symref; a stale branch ref is harmless until origin is back.
+    let fetch = |remote: &str, refspec: Option<&str>| {
+        let mut args = vec!["fetch", "--quiet", remote];
+        match refspec {
+            Some(refspec) => args.push(refspec),
+            None => args.insert(1, "--prune"),
+        }
+        crate::bounded::git_with_env(repo, &args, &envs, crate::bounded::GIT_STEP_DEADLINE)
+    };
+    let url_of = |remote: &str| git(repo, &["remote", "get-url", remote]).ok();
+    let origin_url = url_of("origin").unwrap_or_default();
+    let origin_host = url_host(&origin_url);
+
+    let origin_error = match origin_host
+        .as_ref()
+        .filter(|host| state.unreachable.contains(*host))
+    {
+        Some(host) => format!("origin host {host} unreachable earlier this run"),
+        None => match fetch("origin", None) {
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                let error = format!("{error:#}");
+                if !is_connect_failure(&error) {
+                    anyhow::bail!(error);
+                }
+                if let Some(host) = &origin_host {
+                    state.unreachable.insert(host.clone());
+                }
+                error
+            }
+        },
+    };
+
+    let wanted = url_repo_name(&origin_url);
+    for remote in FALLBACK_REMOTES {
+        let Some(url) = url_of(remote) else { continue };
+        if wanted.is_none() || url_repo_name(&url) != wanted {
+            continue; // never refresh origin's refs from a different repo
+        }
+        let host = url_host(&url);
+        if host.as_ref().is_some_and(|h| state.unreachable.contains(h)) {
+            continue;
+        }
+        match fetch(remote, Some("+refs/heads/*:refs/remotes/origin/*")) {
+            Ok(_) => {
+                return Ok(Some(format!(
+                    "fetched via {remote} (origin {})",
+                    origin_host.as_deref().unwrap_or("?")
+                )));
+            }
+            Err(error) => {
+                if let Some(host) = host
+                    && is_connect_failure(&format!("{error:#}"))
+                {
+                    state.unreachable.insert(host);
+                }
+            }
+        }
+    }
+    anyhow::bail!(origin_error)
+}
+
 /// Main clones under `root`, sorted. A linked worktree's `.git` is a file.
 pub fn workspace_clones(root: &Path) -> Result<Vec<PathBuf>> {
     let mut clones = std::fs::read_dir(root)
@@ -149,11 +307,21 @@ fn format_age(age: Duration) -> String {
 /// Syncs one clone. `dry_run` fetches nothing and changes nothing: it
 /// reports what a real run would do against the refs already on disk.
 pub fn sync_clone(repo: &Path, dry_run: bool, now: SystemTime) -> Outcome {
+    sync_clone_with(repo, dry_run, now, &mut FetchState::default())
+}
+
+/// [`sync_clone`] sharing `state` (the unreachable-host cache) across clones.
+pub fn sync_clone_with(
+    repo: &Path,
+    dry_run: bool,
+    now: SystemTime,
+    state: &mut FetchState,
+) -> Outcome {
     let name = repo
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| repo.display().to_string());
-    let (verdict, detail) = match sync_clone_inner(repo, dry_run, now) {
+    let (verdict, detail) = match sync_clone_inner(repo, dry_run, now, state) {
         Ok(result) => result,
         Err(error) => (Verdict::Failed, format!("{error:#}")),
     };
@@ -164,12 +332,18 @@ pub fn sync_clone(repo: &Path, dry_run: bool, now: SystemTime) -> Outcome {
     }
 }
 
-fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verdict, String)> {
+fn sync_clone_inner(
+    repo: &Path,
+    dry_run: bool,
+    now: SystemTime,
+    state: &mut FetchState,
+) -> Result<(Verdict, String)> {
     if git(repo, &["remote", "get-url", "origin"]).is_err() {
         return Ok((Verdict::NoRemote, "no origin remote".into()));
     }
+    let mut notes = Vec::new();
     if !dry_run {
-        git(repo, &["fetch", "--prune", "--quiet", "origin"]).context("fetch")?;
+        notes.extend(fetch_origin(repo, state).context("fetch")?);
     }
     let Some(default) = default_branch(repo) else {
         return Ok((
@@ -177,7 +351,6 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
             "origin has no develop/main/master".into(),
         ));
     };
-    let mut notes = Vec::new();
 
     let dirty = git(repo, &["diff", "--name-only", "HEAD"])?
         .lines()
@@ -287,10 +460,25 @@ fn sync_clone_inner(repo: &Path, dry_run: bool, now: SystemTime) -> Result<(Verd
 }
 
 pub fn sync_workspace(root: &Path, dry_run: bool) -> Result<Vec<Outcome>> {
+    sync_workspace_with(root, dry_run, |_| {})
+}
+
+/// [`sync_workspace`], calling `on_each` as every clone finishes — a job
+/// killed at its timeout still leaves a log of where it got to (issue 148 T4).
+pub fn sync_workspace_with(
+    root: &Path,
+    dry_run: bool,
+    mut on_each: impl FnMut(&Outcome),
+) -> Result<Vec<Outcome>> {
     let now = SystemTime::now();
+    let mut state = FetchState::default();
     Ok(workspace_clones(root)?
         .iter()
-        .map(|repo| sync_clone(repo, dry_run, now))
+        .map(|repo| {
+            let outcome = sync_clone_with(repo, dry_run, now, &mut state);
+            on_each(&outcome);
+            outcome
+        })
         .collect())
 }
 
@@ -524,6 +712,94 @@ mod tests {
         );
         let clones = workspace_clones(&root.join("ws")).unwrap();
         assert_eq!(clones, vec![clone]);
+    }
+
+    #[test]
+    fn remote_urls_parse_to_host_and_repo_name() {
+        assert_eq!(
+            url_host("katopz@100.111.186.76:git/katgpt-rs").as_deref(),
+            Some("100.111.186.76")
+        );
+        assert_eq!(
+            url_host("ssh://t@127.0.0.1:1/srv/x").as_deref(),
+            Some("127.0.0.1:1")
+        );
+        assert_eq!(
+            url_host("https://github.com/o/r.git").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(url_host("/Users/k/git/r"), None);
+        assert_eq!(url_host("file:///tmp/r"), None);
+        assert_eq!(url_host("C:\\git\\r"), None);
+        assert_eq!(
+            url_repo_name("katopz@100.111.186.76:git/katgpt-rs"),
+            Some("katgpt-rs")
+        );
+        assert_eq!(
+            url_repo_name("katopz@192.168.10.1:/Users/k/git/katgpt-rs/"),
+            Some("katgpt-rs")
+        );
+        assert_eq!(url_repo_name("https://github.com/o/r.git"), Some("r"));
+    }
+
+    /// Issue 148: origin's host refuses the connect (bmo's dead tailscaled);
+    /// a same-repo `bridge` remote serves the fetch into origin's refs, the
+    /// dead host is cached so the next clone never dials it, and a bridge
+    /// naming a DIFFERENT repo is never used.
+    #[test]
+    fn unreachable_origin_falls_back_to_a_same_repo_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let now = SystemTime::now();
+        let mut state = FetchState::default();
+        let dead = |name: &str| format!("ssh://t@127.0.0.1:1/srv/{name}-origin");
+
+        let (origin, a) = fixture(root, "fa");
+        commit(&origin, "a.txt", "a\n");
+        run(&a, &["remote", "set-url", "origin", &dead("fa")]);
+        run(&a, &["remote", "add", "bridge", origin.to_str().unwrap()]);
+        let started = std::time::Instant::now();
+        let outcome = sync_clone_with(&a, false, now, &mut state);
+        assert_eq!(outcome.verdict, Verdict::Synced, "{outcome:?}");
+        assert!(outcome.detail.contains("fetched via bridge"), "{outcome:?}");
+        assert_eq!(head(&a), head(&origin));
+        assert!(state.unreachable.contains("127.0.0.1:1"), "{state:?}");
+
+        let (origin, b) = fixture(root, "fb");
+        commit(&origin, "b.txt", "b\n");
+        run(&b, &["remote", "set-url", "origin", &dead("fb")]);
+        run(&b, &["remote", "add", "lan", origin.to_str().unwrap()]);
+        let outcome = sync_clone_with(&b, false, now, &mut state);
+        assert_eq!(outcome.verdict, Verdict::Synced, "{outcome:?}");
+        assert!(outcome.detail.contains("fetched via lan"), "{outcome:?}");
+
+        let (other, c) = fixture(root, "fc");
+        run(&c, &["remote", "set-url", "origin", &dead("fc")]);
+        run(
+            &c,
+            &[
+                "remote",
+                "add",
+                "bridge",
+                other
+                    .to_str()
+                    .unwrap()
+                    .replace("fc-origin", "fa-origin")
+                    .as_str(),
+            ],
+        );
+        let outcome = sync_clone_with(&c, false, now, &mut state);
+        assert_eq!(outcome.verdict, Verdict::Failed, "{outcome:?}");
+        assert!(
+            outcome.detail.contains("unreachable earlier this run"),
+            "{outcome:?}"
+        );
+        // Three clones behind one dead host: well under one OS connect timeout.
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

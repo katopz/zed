@@ -1617,6 +1617,59 @@ fn an_idle_rig_queues_a_fitting_shared_job_as_one_incident() {
     assert!(idle[0].detail.contains("movable"));
 }
 
+/// Issue 148: a rig whose only running job is the watchdog's own `rig sync`
+/// (and whose only not-quiet reason is that seat) is still idle; any other
+/// running job, or a second not-quiet reason, is not.
+#[test]
+fn a_housekeeping_sync_seat_does_not_blind_the_idle_rule() {
+    let rigs = rigs();
+    let mut sync = queued_line("sync-1", 0);
+    sync.title = Some(crate::sync::SYNC_JOB_TITLE.into());
+    sync.position = None;
+    let cases = [
+        (vec![sync.clone()], vec!["1 managed job(s) running"], 1),
+        (
+            vec![sync.clone()],
+            vec!["1 contender(s)", "1 managed job(s) running"],
+            0,
+        ),
+        (
+            vec![sync, queued_line("work", 0)],
+            vec!["2 managed job(s) running"],
+            0,
+        ),
+    ];
+    for (running, reasons, want) in cases {
+        let mut busy = probe("bmo");
+        busy.running.push(crate::jobs::JobLine {
+            title: Some("the 932 guard".into()),
+            lane: Some("Exclusive".into()),
+            position: None,
+            est_secs: Some(8 * 3600),
+            ..queued_line("running-1", 0)
+        });
+        busy.queued.push(queued_line("job-a", 1));
+        let mut idle = probe("amo");
+        idle.running = running.clone();
+        idle.not_quiet_because = reasons.iter().map(|r| r.to_string()).collect();
+        idle.quiet = false;
+        let results = vec![
+            ("bmo".to_string(), Ok(busy), Duration::ZERO),
+            ("amo".to_string(), Ok(idle), Duration::ZERO),
+        ];
+        let fired = detect(&results, &rigs, &[], 10 * 60_000)
+            .iter()
+            .filter(|incident| incident.fingerprint.starts_with("idle-rig:amo:"))
+            .count();
+        assert_eq!(
+            fired,
+            want,
+            "running {} / reasons {reasons:?}",
+            running.len()
+        );
+    }
+}
+
 #[test]
 fn the_auto_move_is_issued_on_the_rig_that_owns_the_job() {
     let mut busy = probe("bmo");
