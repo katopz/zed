@@ -8,8 +8,11 @@ are outside this inventory.
 
 1. The [census](../crates/agent_mail/src/census.rs) counts active top-level
    threads separately for Codex, Claude and native GLM across all windows.
-   A cap of three allows three per provider. Dormant waiters, subagents and
-   custom external agents consume no slots.
+   Each lane has its own cap (issue 144, default 2 + 2 + 2). Dormant waiters,
+   subagents, custom external agents, verdict reviewer sessions
+   (`PriceClass::Verdict`, registered by `request_verdict`) and the thread
+   answering the `boss` inbox (`PriceClass::Boss`) consume no slots; they stay
+   listed in the snapshot. The mail bridge never parks a boss wake on the cap.
 2. For automatic overflow, [provider routing](../crates/agent_mail/src/provider_route.rs)
    ranks installed providers. [Admission](../crates/agent_ui/src/auto_prompt/continuation_cap.rs)
    checks the selected provider's capacity. A full GLM lane can still hand off
@@ -23,6 +26,26 @@ are outside this inventory.
 
 Issue 142 introduced the earlier policy in `92abd3f853`. Issue 143 extended
 provider routing to automatic overflow in `349dbcbeae`.
+
+### Settings (issue 144, `df02a0a701`)
+
+`~/.config/zed/auto_prompt.json`; the env mirror wins over the file.
+
+| key | env | default | meaning |
+|---|---|---|---|
+| `max_active_continuation_threads` | `ZED_AUTO_PROMPT_MAX_ACTIVE_CONTINUATION_THREADS` | 2 | shared fallback for any lane without its own row; `0` = unlimited |
+| `max_active_continuation_threads_glm` | `…_GLM` | shared key | Zed-native lane |
+| `max_active_continuation_threads_codex` | `…_CODEX` | shared key | Codex lane |
+| `max_active_continuation_threads_claude` | `…_CLAUDE` | shared key | Claude lane |
+| `route_usage_threshold_left` | `ZED_AUTO_PROMPT_ROUTE_USAGE_THRESHOLD_LEFT` | 0.75 | route prefers Codex, then Claude, while at least this fraction of the provider's window is LEFT (used < 1 − left); otherwise GLM. Zed publishes it as `route_threshold_used` in `provider_usage.json`, so `agent-mail` readers route on the same number |
+
+Row-7 verdict (issue 144 T5, Claude verdict 2026-12-21): "no cap for the
+default trigger agent" means the routing chain plus the configurable 75 %-left
+threshold, reading (b). Routing never refuses: GLM is always eligible. Reading
+(a), admitting the default-trigger successor past its lane cap, was rejected
+because every overflow handoff and boss re-fire goes through that path. Under
+(a) the per-lane caps (rows 1–3) would throttle almost nothing. The two
+recovery-critical roles are exempt by declared class instead (boss, verdict).
 
 ## Explicit binary targets
 

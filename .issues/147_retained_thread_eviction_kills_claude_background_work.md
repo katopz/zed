@@ -1,6 +1,6 @@
 # 147 — Evicting an idle Claude thread from `retained_threads` closes its ACP session and kills the Claude Code CLI, along with its background shells and subagents
 
-**Status:** FIX LANDED (fix(i147) commit, 2026-12-21 amo) — v1 release detaches, eviction guards + grace + log; open: live sleep-900 verify on a re-dist build, agent-side async-task signal (deferred). Filed 2026-12-21 (m3). Root cause confirmed from logs and code. Related: 003, 006, 089, i118 (eviction guards); 124/127/138 (continuation census).
+**Status:** FIX LANDED `245fdd9dcd` (2026-12-21 amo) — v1 release detaches, eviction guards + grace + log; open: live sleep-900 verify on a re-dist build, agent-side async-task signal (deferred). Filed 2026-12-21 (m3). Root cause confirmed from logs and code. Related: 003, 006, 089, i118 (eviction guards); 124/127/138 (continuation census).
 
 ## Symptoms (2026-12-21, 14:20–14:45 GMT+7 / 07:20–07:45Z, m3)
 
