@@ -78,10 +78,12 @@ fi
 arch="$(uname -m)"   # macOS arm64 / x86_64 — rustc spells arm64 aarch64
 case "$arch" in arm64) arch="aarch64" ;; esac
 triple="${arch}-apple-darwin"
+# bundle-mac builds under CARGO_TARGET_DIR when set (5b046e11c3); look there.
+target_root="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 if [[ "$DEBUG_BUILD" = 1 ]]; then
-  built="$REPO_ROOT/target/$triple/debug/bundle/osx/${APP_NAME}.app"
+  built="$target_root/$triple/debug/bundle/osx/${APP_NAME}.app"
 else
-  built="$REPO_ROOT/target/$triple/release/dmg/${APP_NAME}.app"
+  built="$target_root/$triple/release/dmg/${APP_NAME}.app"
 fi
 if [[ ! -d "$built" ]]; then
   echo "Build output missing: $built" >&2
