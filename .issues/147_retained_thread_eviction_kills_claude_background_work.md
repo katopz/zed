@@ -13,6 +13,8 @@
 
 ## Evidence
 
+**Owner observation (reproducer hypothesis, verbatim — owner katopz, 2026-12-21 ~14:45 Bangkok):** "when I click another thread and leave this thread for a while, it just bugs and stops — too-good GC?" — i.e. switch to another thread, wait, return → the agent process was unloaded and its background children killed. CONFIRMED by the rows below (the eviction is the "GC").
+
 ThreadId → session mapping (`~/Library/Application Support/Zed/db/0-dev/db.sqlite`, table `sidebar_threads`):
 
 | ThreadId | session | agent |
@@ -63,6 +65,7 @@ The retained-thread cap evicts a Claude thread whose turn has ended but whose ag
 - [ ] Never evict the thread the user just left within a grace window (for example 10 min since `interacted_at`). Today the most recently parked view is evictable at once when it is the only idle row.
 - [ ] Enrich the eviction log line: add the session id, agent id, `has_running_background_terminals`, and whether `session/close` was sent. Today the line prints only the ThreadId, which had to be joined with `sidebar_threads` by hand to get to the session.
 - [ ] Correct the `enforce_retained_thread_cap` comment ("the underlying agent-server thread keeps running") or make it true via the first task.
+- [ ] Reproduce (and verify the fix): start a background `sleep 900` in a Claude Code thread (`run_in_background`), switch to other threads for N minutes (enough parked views to exceed the idle floor / hard cap 8), return, and check whether the sleep survived (`pgrep -f 'sleep 900'`) and whether the resumed session reports orphaned tasks. Today: expected killed; after fix: must survive.
 - [ ] Regression test: a v1 stub agent with a background terminal plus a 9th parked view. Assert that the background thread is kept and that no `session/close` is sent.
 
 ## Interim posture for agents (until fixed)
