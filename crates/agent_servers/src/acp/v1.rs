@@ -872,53 +872,35 @@ impl AcpConnection {
         }
     }
 
+    /// Fork divergence (issue 147): disposing a view only detaches, matching
+    /// v2. `session/close` makes claude-agent-acp tear down the session's
+    /// Claude Code CLI, which kills its `run_in_background` shells and
+    /// background subagents — and the retained-thread cap disposes idle views
+    /// whose agent is still working. Reopening resumes the still-open agent
+    /// session; explicit deletion goes through `session/delete`.
     fn release_session(
         self: &Rc<Self>,
         session_id: acp_v2::SessionId,
         thread: WeakEntity<AcpThread>,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        if self.pending_sessions.borrow().contains_key(&session_id)
-            || !self
-                .sessions
-                .borrow()
-                .get(&session_id)
-                .is_some_and(|session| session.thread.entity_id() == thread.entity_id())
-        {
+        // An in-flight load owns the session and closes it itself if every
+        // caller abandoned the load before the agent answered.
+        if self.pending_sessions.borrow().contains_key(&session_id) {
             return;
         }
-
-        if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
-            session.default_config_task.take();
-        }
-
-        let task = cx
-            .spawn({
-                let this = Rc::downgrade(self);
-                let connection = self.connection.clone();
-                let dispatch_tx = self.dispatch_tx.clone();
-                let supports_close = self.agent_supports_session_close();
-                let session_id = session_id.clone();
-                let thread_id = thread.entity_id();
-                async move |_| {
-                    let result = close_session_and_drain(
-                        &connection,
-                        session_id.clone(),
-                        supports_close,
-                        &dispatch_tx,
-                    )
-                    .await;
-                    if let Some(this) = this.upgrade() {
-                        this.remove_session(&session_id, thread_id);
-                        this.remove_pending_session(&session_id, thread_id);
-                    }
-                    result.map_err(Arc::new)
-                }
-            })
-            .shared();
-        self.pending_sessions
-            .borrow_mut()
-            .insert(session_id, PendingAcpSession { thread, task });
+        let detached = {
+            let mut sessions = self.sessions.borrow_mut();
+            if sessions
+                .get(&session_id)
+                .is_some_and(|session| session.thread.entity_id() == thread.entity_id())
+            {
+                sessions.remove(&session_id)
+            } else {
+                None
+            }
+        };
+        drop(detached);
     }
 
     fn agent_supports_session_close(&self) -> bool {
@@ -4699,22 +4681,12 @@ mod tests {
             .expect("child config owner");
         let child_options = child_config.config_options();
         assert_eq!(harness.connection.sessions.borrow().len(), 2);
-        let released = cx.update(|cx| {
+        // Issue 147: release detaches synchronously (no close round-trip).
+        cx.update(|cx| {
             harness
                 .connection
                 .release_session(child_id.clone(), child.downgrade(), cx);
-            harness
-                .connection
-                .pending_sessions
-                .borrow()
-                .get(&child_id)
-                .expect("closing session")
-                .task
-                .clone()
         });
-        released
-            .await
-            .expect("close and drain the released session");
         harness.send_to(
             "child-session",
             json!({"sessionUpdate": "user_message", "messageId": "shared",
@@ -5454,21 +5426,14 @@ mod tests {
             );
         });
 
-        let released = cx.update(|cx| {
-            let session_id = acp_v2::SessionId::new("first");
-            harness
-                .connection
-                .release_session(session_id.clone(), first.downgrade(), cx);
-            harness
-                .connection
-                .pending_sessions
-                .borrow()
-                .get(&session_id)
-                .expect("closing receipt owner")
-                .task
-                .clone()
+        // Issue 147: release detaches synchronously (no close round-trip).
+        cx.update(|cx| {
+            harness.connection.release_session(
+                acp_v2::SessionId::new("first"),
+                first.downgrade(),
+                cx,
+            );
         });
-        released.await.expect("release and drain the receipt owner");
         harness.send_to(
             "first",
             json!({"sessionUpdate": "state_update", "state": "idle"}),
@@ -9540,8 +9505,8 @@ exit 7
 
         assert_eq!(
             close_count.load(Ordering::SeqCst),
-            1,
-            "ACP close_session should be sent exactly once when the last handle drops"
+            0,
+            "issue 147: releasing the last handle detaches without session/close"
         );
         assert!(
             !connection.sessions.borrow().contains_key(&session_id),
@@ -10038,8 +10003,56 @@ exit 7
     }
 
     #[gpui::test]
+    async fn test_releasing_loaded_thread_detaches_without_closing(cx: &mut gpui::TestAppContext) {
+        // Issue 147: evicting an idle retained view must not close the agent
+        // session (claude-agent-acp tears down the CLI and its background work).
+        let (connection, project, load_count, close_count, _updates, _gate, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let session_id = acp_v2::SessionId::new("session-detach-on-release");
+        let work_dirs = util::path_list::PathList::new(&[std::path::Path::new("/a")]);
+        let load = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                connection.clone().load_session(
+                    session_id.clone(),
+                    project.clone(),
+                    work_dirs.clone(),
+                    None,
+                    cx,
+                )
+            })
+        };
+        let thread = load(cx).await.expect("initial load failed");
+        assert!(connection.sessions.borrow().contains_key(&session_id));
+
+        drop(thread);
+        release_dropped_entities(cx);
+        assert_eq!(close_count.load(Ordering::SeqCst), 0);
+        assert!(!connection.sessions.borrow().contains_key(&session_id));
+        assert!(
+            !connection
+                .pending_sessions
+                .borrow()
+                .contains_key(&session_id)
+        );
+
+        let reopened = load(cx).await.expect("reopen failed");
+        assert_eq!(load_count.load(Ordering::SeqCst), 2);
+        assert_eq!(close_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            connection
+                .sessions
+                .borrow()
+                .get(&session_id)
+                .map(|session| session.thread.entity_id()),
+            Some(reopened.entity_id())
+        );
+    }
+
+    #[gpui::test]
     async fn test_reopening_session_waits_for_close_acknowledgement(cx: &mut gpui::TestAppContext) {
-        for abandon_load in [false, true] {
+        // Only an abandoned in-flight load closes; releasing a loaded thread
+        // detaches (issue 147, see the test above).
+        for abandon_load in [true] {
             let (close_gate_tx, close_gate_rx) = async_channel::bounded::<()>(1);
             let (
                 connection,
@@ -10178,7 +10191,7 @@ exit 7
 
             drop(replacement);
             release_dropped_entities(cx);
-            assert_eq!(close_count.load(Ordering::SeqCst), 2);
+            assert_eq!(close_count.load(Ordering::SeqCst), 1);
             assert!(!connection.sessions.borrow().contains_key(&session_id));
             assert!(
                 !connection
@@ -10359,8 +10372,8 @@ exit 7
         release_dropped_entities(cx);
         assert_eq!(
             close_count.load(Ordering::SeqCst),
-            1,
-            "close_session RPC should fire exactly once when the last handle is released"
+            0,
+            "issue 147: releasing the last handle detaches without session/close"
         );
         assert!(
             !connection.sessions.borrow().contains_key(&session_id),

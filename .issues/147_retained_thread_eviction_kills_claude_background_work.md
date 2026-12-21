@@ -1,6 +1,6 @@
 # 147 — Evicting an idle Claude thread from `retained_threads` closes its ACP session and kills the Claude Code CLI, along with its background shells and subagents
 
-**Status:** OPEN — filed 2026-12-21 (m3, investigation only, no code touched). Root cause confirmed from logs and code. Related: 003, 006, 089, i118 (eviction guards); 124/127/138 (continuation census).
+**Status:** FIX LANDED (fix(i147) commit, 2026-12-21 amo) — v1 release detaches, eviction guards + grace + log; open: live sleep-900 verify on a re-dist build, agent-side async-task signal (deferred). Filed 2026-12-21 (m3). Root cause confirmed from logs and code. Related: 003, 006, 089, i118 (eviction guards); 124/127/138 (continuation census).
 
 ## Symptoms (2026-12-21, 14:20–14:45 GMT+7 / 07:20–07:45Z, m3)
 
@@ -59,14 +59,15 @@ The retained-thread cap evicts a Claude thread whose turn has ended but whose ag
 
 ## Fix tasks
 
-- [ ] v1 release must detach, never close. `should_close_sessions_on_release` should return false for v1 too, matching v2's posture. Only an explicit user action (delete or close thread) may send `session/close`. Pin it with a test: evict a retained v1 thread, then assert `close_session_count == 0`.
-- [ ] Make the eviction predicate see background work. `is_thread_evictable` should refuse any thread with `has_running_background_terminals(cx)`, whatever its auto_prompt state. It should also refuse a thread whose agent reports live async tasks (claude-acp's background subagents / `ASYNC_TASK` notifications). Add an `AcpThread::has_agent_background_work()` fed by those notifications, so subagents count, not only terminals.
-- [ ] Route every stop of a thread with background terminals through `WaitingForBackground`, even when auto_prompt is off or not chaining the thread, or decouple the eviction guard from auto_prompt state entirely (the previous task).
-- [ ] Never evict the thread the user just left within a grace window (for example 10 min since `interacted_at`). Today the most recently parked view is evictable at once when it is the only idle row.
-- [ ] Enrich the eviction log line: add the session id, agent id, `has_running_background_terminals`, and whether `session/close` was sent. Today the line prints only the ThreadId, which had to be joined with `sidebar_threads` by hand to get to the session.
-- [ ] Correct the `enforce_retained_thread_cap` comment ("the underlying agent-server thread keeps running") or make it true via the first task.
+- [x] v1 release must detach, never close. (Done: `AcpConnection::release_session` in `acp/v1.rs` now only unregisters the session; v1 never overrode `should_close_sessions_on_release` (default `supports_close_session()` = false), the close lived in v1's own `observe_release`. An abandoned in-flight load still closes; explicit delete uses `session/delete`. Pinned by `test_releasing_loaded_thread_detaches_without_closing`; claude-agent-acp 0.118.1 `loadAndReplay` reuses a still-open session on reopen.) `should_close_sessions_on_release` should return false for v1 too, matching v2's posture. Only an explicit user action (delete or close thread) may send `session/close`. Pin it with a test: evict a retained v1 thread, then assert `close_session_count == 0`.
+- [x] Make the eviction predicate see background work. (Terminals done: `is_thread_evictable` refuses `has_running_background_terminals`.) `is_thread_evictable` should refuse any thread with `has_running_background_terminals(cx)`, whatever its auto_prompt state. It should also refuse a thread whose agent reports live async tasks (claude-acp's background subagents / `ASYNC_TASK` notifications). Add an `AcpThread::has_agent_background_work()` fed by those notifications, so subagents count, not only terminals.
+  - [-] `AcpThread::has_agent_background_work()` from claude-acp async-task notifications — deferred: with release detaching, eviction no longer kills subagents (it only drops the view), so this is a retention nicety, not a correctness fix.
+- [x] (Decoupled instead — see the predicate task.) Route every stop of a thread with background terminals through `WaitingForBackground`, even when auto_prompt is off or not chaining the thread, or decouple the eviction guard from auto_prompt state entirely (the previous task).
+- [x] (Done for the hard-cap backstop: `RETAINED_THREAD_PARK_GRACE` = 10 min since park; `cleanup_retained_threads` still honors `max_idle_retained_threads` — it keeps the newest idle views and an explicit `0` means unload-on-park.) Never evict the thread the user just left within a grace window (for example 10 min since `interacted_at`). Today the most recently parked view is evictable at once when it is the only idle row.
+- [x] Enrich the eviction log line (both eviction paths, `describe_retained_thread`): add the session id, agent id, `has_running_background_terminals`, and whether `session/close` was sent. Today the line prints only the ThreadId, which had to be joined with `sidebar_threads` by hand to get to the session.
+- [x] Correct the `enforce_retained_thread_cap` comment ("the underlying agent-server thread keeps running") or make it true via the first task.
 - [ ] Reproduce (and verify the fix): start a background `sleep 900` in a Claude Code thread (`run_in_background`), switch to other threads for N minutes (enough parked views to exceed the idle floor / hard cap 8), return, and check whether the sleep survived (`pgrep -f 'sleep 900'`) and whether the resumed session reports orphaned tasks. Today: expected killed; after fix: must survive.
-- [ ] Regression test: a v1 stub agent with a background terminal plus a 9th parked view. Assert that the background thread is kept and that no `session/close` is sent.
+- [x] (Pinned as `test_releasing_loaded_thread_detaches_without_closing` (v1, close count 0) + `test_hard_cap_keeps_freshly_parked_idle_threads_within_grace` (9th parked view kept); no stub with a live display terminal was built.) Regression test: a v1 stub agent with a background terminal plus a 9th parked view. Assert that the background thread is kept and that no `session/close` is sent.
 
 ## Interim posture for agents (until fixed)
 

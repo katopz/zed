@@ -4314,6 +4314,7 @@ impl AgentPanel {
         self.remove_retained_thread(&thread_id);
         self.retained_threads
             .insert(thread_id, conversation_view.clone());
+        self.note_retained_thread_parked(thread_id, cx);
         self.observe_retained_thread(thread_id, conversation_view, cx);
         self.enforce_retained_thread_cap(cx);
     }
@@ -4351,6 +4352,7 @@ impl AgentPanel {
 
     fn remove_retained_thread(&mut self, thread_id: &ThreadId) -> Option<Entity<ConversationView>> {
         self.retained_thread_subscriptions.remove(thread_id);
+        self.forget_retained_thread_parked(thread_id);
         self.retained_threads.shift_remove(thread_id)
     }
 
@@ -4371,7 +4373,12 @@ impl AgentPanel {
             .take(n)
             .collect::<Vec<_>>();
         for id in to_remove {
+            let description = self.describe_retained_thread(&id, cx);
             self.remove_retained_thread(&id);
+            log::info!(
+                "[agent_panel] evicted idle retained thread {description} \
+                 (over max_idle_retained_threads={max_idle})"
+            );
         }
     }
 

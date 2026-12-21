@@ -7427,8 +7427,8 @@ pub(crate) mod tests {
         release_dropped_entities(cx);
         assert_eq!(
             close_session_count.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "dropping the thread views after a thread exit should close the ACP session"
+            0,
+            "issue 147: dropping the thread views detaches; release never sends session/close"
         );
     }
 

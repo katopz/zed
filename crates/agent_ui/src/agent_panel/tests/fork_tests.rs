@@ -609,7 +609,9 @@ async fn test_hard_cap_evicts_idle_thread_not_generating(cx: &mut TestAppContext
     }
 
     // Retained = 5 idle + 4 generating = 9 threads (cap is 8); opening
-    // the 10th moves thread 9 into retained and trips the hard cap.
+    // the 10th moves thread 9 into retained and trips the hard cap. The idle
+    // threads must be past the park grace (issue 147) to be evictable.
+    cx.executor().advance_clock(RETAINED_THREAD_PARK_GRACE);
     let (_session_id_10, _thread_id_10) =
         open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
 
@@ -667,6 +669,58 @@ async fn test_hard_cap_exceeds_cap_when_all_threads_busy(cx: &mut TestAppContext
                 "generating threads must survive the hard-cap backstop"
             );
         }
+    });
+}
+
+/// Issue 147: the thread the user just left must survive the hard cap inside
+/// the park grace window — the hard cap evicted the only idle row seconds
+/// after its turn ended, and (on ACP v1) eviction closed the session, killing
+/// the agent's background shells and subagents. Past the grace window the
+/// oldest idle thread is evictable again.
+#[gpui::test]
+async fn test_hard_cap_keeps_freshly_parked_idle_threads_within_grace(cx: &mut TestAppContext) {
+    let (panel, mut cx) = setup_panel(cx).await;
+    let connection = StubAgentConnection::new()
+        .with_supports_load_session(true)
+        .with_agent_id("loadable-stub".into())
+        .with_telemetry_id("loadable-stub".into());
+
+    let mut idle_thread_ids = Vec::new();
+    for _ in 0..5 {
+        let (session_id, thread_id) =
+            open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+        park_idle_thread(&panel, &connection, &session_id, &mut cx);
+        idle_thread_ids.push(thread_id);
+    }
+    for _ in 0..4 {
+        open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    }
+    // The 10th open parks the 9th thread: 5 idle (all inside the grace) + 4
+    // generating = 9 retained, over the cap of 8.
+    open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    panel.read_with(&cx, |panel, _cx| {
+        assert_eq!(
+            panel.retained_threads.len(),
+            MAX_RETAINED_THREADS + 1,
+            "freshly parked idle threads exceed the cap instead of being evicted"
+        );
+        for thread_id in &idle_thread_ids {
+            assert!(panel.retained_threads.contains_key(thread_id));
+        }
+    });
+
+    cx.executor().advance_clock(RETAINED_THREAD_PARK_GRACE);
+    open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+    panel.read_with(&cx, |panel, _cx| {
+        assert_eq!(
+            panel.retained_threads.len(),
+            MAX_RETAINED_THREADS,
+            "past the grace window the cap is enforced again"
+        );
+        assert!(
+            !panel.retained_threads.contains_key(&idle_thread_ids[0]),
+            "the oldest idle thread is evictable once its grace expires"
+        );
     });
 }
 

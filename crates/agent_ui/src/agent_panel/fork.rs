@@ -271,6 +271,10 @@ pub(super) struct ForkAgentPanelState {
     /// hosting sweep runs on a subscription that can fire repeatedly for the
     /// same session, and the warning is per-session noise after the first.
     pub(super) warned_missing_metadata: HashMap<acp_v2::SessionId, ()>,
+    /// Issue 147: when each retained view was parked (executor clock), so the
+    /// thread the user just left is not evicted inside
+    /// [`RETAINED_THREAD_PARK_GRACE`].
+    pub(super) retained_parked_at: HashMap<ThreadId, std::time::Instant>,
 }
 
 impl Default for ForkAgentPanelState {
@@ -282,6 +286,7 @@ impl Default for ForkAgentPanelState {
             _mail_sessions_subscription: None,
             thread_broadcast_tails: HashMap::default(),
             warned_missing_metadata: HashMap::default(),
+            retained_parked_at: HashMap::default(),
         }
     }
 }
@@ -366,6 +371,12 @@ pub(super) fn open_project_auto_prompt(
 /// is dropped from memory; its metadata stays in `ThreadMetadataStore` so the
 /// user can reopen it from the sidebar.
 pub(super) const MAX_RETAINED_THREADS: usize = 8;
+
+/// Issue 147: the hard-cap backstop never evicts a view parked within this
+/// window. The owner's "switch to another thread, come back later" flow parked
+/// the only idle row and the hard cap evicted it seconds after its turn ended.
+pub(super) const RETAINED_THREAD_PARK_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
 
 impl AgentPanel {
     /// Fork tasks started once the panel exists: the verdict reviewer
@@ -899,7 +910,7 @@ impl AgentPanel {
     /// — issue 006 found those paths grew `retained_threads` without bound.
     /// `cleanup_retained_threads` skips busy threads, so when every retained
     /// thread is busy it is a no-op and only this backstop applies; it still
-    /// never evicts a busy thread (see [`Self::is_thread_evictable`]).
+    /// never evicts a busy thread (see [`Self::is_retained_thread_evictable`]).
     pub(super) fn enforce_retained_thread_cap(&mut self, cx: &App) {
         self.cleanup_retained_threads(cx);
 
@@ -911,31 +922,88 @@ impl AgentPanel {
         // that are the only recovery paths for a wedged stream (issue 003).
         // When no thread is evictable we deliberately exceed the cap — the cap
         // exists to bound idle-thread memory (issue 006), not to kill work.
-        // The underlying agent-server thread keeps running and its metadata
-        // stays in `ThreadMetadataStore`, so the user can reopen it from the
-        // sidebar.
+        // Eviction drops only the view: the agent session survives only where
+        // the connection detaches on release (native, ACP v1 and v2 since issue
+        // 147); a connection that closes on release cancels the agent's work,
+        // which is why the eviction line logs `closes_session`.
         while self.retained_threads.len() > MAX_RETAINED_THREADS {
             let Some(oldest_id) = self
                 .retained_threads
                 .iter()
-                .find(|(_id, view)| self.is_thread_evictable(view, cx))
+                .find(|(id, view)| self.is_retained_thread_evictable(id, view, cx))
                 .map(|(id, _)| *id)
             else {
                 log::warn!(
-                    "[agent_panel] retained_threads ({}) all busy; exceeding hard cap of {} \
-                     instead of evicting active work",
+                    "[agent_panel] retained_threads ({}) all busy or in park grace; exceeding \
+                     hard cap of {} instead of evicting active work",
                     self.retained_threads.len(),
                     MAX_RETAINED_THREADS
                 );
                 break;
             };
+            let description = self.describe_retained_thread(&oldest_id, cx);
             self.remove_retained_thread(&oldest_id);
             log::info!(
                 "[agent_panel] retained_threads exceeded hard cap of {MAX_RETAINED_THREADS} \
-                 (all idle slots taken); evicted oldest idle thread {oldest_id:?} \
+                 (all idle slots taken); evicted oldest idle thread {description} \
                  (metadata preserved in ThreadMetadataStore)"
             );
         }
+    }
+
+    /// [`Self::is_thread_evictable`] plus the per-slot park grace (issue 147).
+    /// Only the hard-cap backstop applies the grace: `cleanup_retained_threads`
+    /// already keeps the newest `max_idle_retained_threads` idle views, and an
+    /// explicit `0` there means "unload on park" — the grace must not undo it.
+    pub(super) fn is_retained_thread_evictable(
+        &self,
+        thread_id: &ThreadId,
+        conversation_view: &Entity<ConversationView>,
+        cx: &App,
+    ) -> bool {
+        !self.is_in_park_grace(thread_id, cx) && self.is_thread_evictable(conversation_view, cx)
+    }
+
+    pub(super) fn note_retained_thread_parked(&mut self, thread_id: ThreadId, cx: &App) {
+        self.fork
+            .retained_parked_at
+            .insert(thread_id, cx.background_executor().now());
+    }
+
+    pub(super) fn forget_retained_thread_parked(&mut self, thread_id: &ThreadId) {
+        self.fork.retained_parked_at.remove(thread_id);
+    }
+
+    fn is_in_park_grace(&self, thread_id: &ThreadId, cx: &App) -> bool {
+        self.fork
+            .retained_parked_at
+            .get(thread_id)
+            .is_some_and(|parked_at| {
+                cx.background_executor()
+                    .now()
+                    .saturating_duration_since(*parked_at)
+                    < RETAINED_THREAD_PARK_GRACE
+            })
+    }
+
+    /// The eviction log identity (issue 147): the bare ThreadId had to be
+    /// joined with `sidebar_threads` by hand to find the agent session.
+    pub(super) fn describe_retained_thread(&self, thread_id: &ThreadId, cx: &App) -> String {
+        let Some(view) = self.retained_threads.get(thread_id) else {
+            return format!("{thread_id:?}");
+        };
+        let Some(acp_thread) = view.read(cx).root_thread(cx) else {
+            return format!("{thread_id:?} (not connected)");
+        };
+        let acp_thread = acp_thread.read(cx);
+        let connection = acp_thread.connection();
+        format!(
+            "{thread_id:?} session={} agent={} background_terminals={} closes_session={}",
+            acp_thread.session_id(),
+            connection.agent_id(),
+            acp_thread.has_running_background_terminals(cx),
+            connection.should_close_sessions_on_release()
+        )
     }
 
     /// Whether a retained thread may be dropped from `retained_threads`
@@ -960,6 +1028,12 @@ impl AgentPanel {
         let acp_thread = thread_view.thread.read(cx);
         // Only consider truly-idle, loadable threads for cleanup.
         if !acp_thread.connection().supports_load_session() || !acp_thread.is_idle_for_retention() {
+            return false;
+        }
+        // Issue 147: an agent's `run_in_background` shells outlive its turn,
+        // so the thread reads Idle while work is still running — whatever the
+        // auto_prompt state (the guard below only sees chained stops).
+        if acp_thread.has_running_background_terminals(cx) {
             return false;
         }
         // A thread parked on agent-mail (a reply or an armed `deliver_at`
