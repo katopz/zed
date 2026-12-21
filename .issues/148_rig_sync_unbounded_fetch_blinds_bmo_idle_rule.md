@@ -1,6 +1,7 @@
 # 148 — `rig sync` fetches `origin` with no connect bound. With bmo's Tailscale down, every run uses its full 900 s timeout, so bmo is never "empty" and the idle-rig rule (085) never fires for it
 
-**Status:** OPEN — filed 2026-12-21 18:05 GMT+7 (amo, katgpt-rs-37). Root cause measured live on bmo. Related: 085 (idle-rig rule), 086 (rig sync), 109 (managed-idle starvation).
+**Status:** IN PROGRESS — T1–T6 implemented in worktree `~/git/zed-i148` (uncommitted), clippy+test queued as amo job `01a2984a` (behind the s546 isolated seat); lands on green. Filed 2026-12-21 18:05 GMT+7 (amo, katgpt-rs-37). Related: 085 (idle-rig rule), 086 (rig sync), 109 (managed-idle starvation).
+**Claimed:** katgpt-rs-37@amo, 1797851370, expires 2026-12-23T11:09:30Z
 
 ## Symptoms (2026-12-21, measured from amo over the TB bridge)
 
