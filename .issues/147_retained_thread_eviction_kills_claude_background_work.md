@@ -1,0 +1,71 @@
+# 147 — Evicting an idle Claude thread from `retained_threads` closes its ACP session and kills the Claude Code CLI, along with its background shells and subagents
+
+**Status:** OPEN — filed 2026-12-21 (m3, investigation only, no code touched). Root cause confirmed from logs and code. Related: 003, 006, 089, i118 (eviction guards); 124/127/138 (continuation census).
+
+## Symptoms (2026-12-21, 14:20–14:45 GMT+7 / 07:20–07:45Z, m3)
+
+- Within about 20 minutes, the Claude Code session `9e9acd45-0c81-427e-bb13-60224f1e1e92` ("Mainnet headless multiplayer e2e and gram-it", claude-acp) lost its CLI process twice. Each time Zed resumed the session.
+- After each resume, the harness reported every `run_in_background` shell and every background subagent as "didn't finish before the previous session ended … may have been running when the previous Claude Code process exited".
+- A mainnet deploy started as a plain background shell (a child of the session) was killed during the image upload with `FATAL: aborted before completion (exit trap)`. A deploy started with `nohup … & disown` survived the second restart and completed.
+- Background subagents lost their in-flight state. Their worktree edits survived on disk.
+- The conversation itself continued. No context-overflow summary ran, so this was not an auto_prompt overflow fork.
+- The owner's report: it happens after switching to **another** thread and leaving this one inactive for a while. The evidence confirms this.
+
+## Evidence
+
+ThreadId → session mapping (`~/Library/Application Support/Zed/db/0-dev/db.sqlite`, table `sidebar_threads`):
+
+| ThreadId | session | agent |
+|---|---|---|
+| `e0a3acc3-e651-46cf-a6b7-47fbe37ce181` | `9e9acd45-…` (the victim) | claude-acp |
+| `964fa522-fd08-4b41-8360-8dbc3c940013` | `e2bce92f-…` ("riir-retro demo run") | claude-acp |
+
+`~/Library/Logs/Zed/Zed.log` (times GMT+7). Each eviction is followed by a fresh `session/create … resume=` for the same session:
+
+```
+14:17:24 [agent_panel] retained_threads exceeded hard cap of 8 (all idle slots taken); evicted oldest idle thread ThreadId(964fa522-…)
+14:23:07 agent stderr: [session/create] sessionId=e2bce92f-… phase=validate-cwd            <- second victim reloaded
+14:25:06 [agent_panel] retained_threads exceeded hard cap of 8 (all idle slots taken); evicted oldest idle thread ThreadId(e0a3acc3-…)
+14:25:08 agent stderr: [session/query] sessionId=9e9acd45-… resume=9e9acd45-…            <- restart #1
+14:29:59 [agent_panel] retained_threads exceeded hard cap of 8 (all idle slots taken); evicted oldest idle thread ThreadId(e0a3acc3-…)
+14:36:12 agent stderr: [session/create] sessionId=9e9acd45-… phase=validate-cwd            <- restart #2 (owner's next prompt)
+```
+
+The same log shows that only one slot was evictable each time: `WARN retained_threads (13|14) all busy; exceeding hard cap of 8 instead of evicting active work`. The only idle row, the Claude thread the owner had just left, was the one that got evicted.
+
+`~/.claude/projects/-Users-kat-git-katgpt-rs/9e9acd45-….jsonl`:
+- `07:24:39Z stop_hook_summary`: the turn ends and the thread goes Idle while its background shells and subagents are still running. It was evicted 27 s later (14:25:06).
+- `07:25:08Z queue-operation enqueue <task-notification> … __orphan_sum…`: the resumed CLI reports the orphaned tasks.
+- `07:29:26Z stop_hook_summary`: the turn ends. Evicted 33 s later (14:29:59).
+- `07:36:12Z queue-operation enqueue <task-notification>` ×3: orphan notices after restart #2.
+
+The ACP adapter process `claude-agent-acp` (pid 84301, v0.118.1) stayed up the whole time. One adapter serves all sessions. What died was each session's Claude Code CLI query, together with the background children that query had spawned.
+
+Ruled out: there were no Zed crashes or restarts in the window, no adapter restart, and no auto_prompt overflow fork for this session. The continuation census log (`~/.agent-mail/continuation_census.log`) shows only `stop admitted` rows.
+
+## Code path (zed `develop` @ `ce25e0afcb`)
+
+1. The view is parked when the owner switches threads. `insert_retained_thread` → `enforce_retained_thread_cap` (`crates/agent_ui/src/agent_panel.rs:4308`, `crates/agent_ui/src/agent_panel/fork.rs:903`). The hard cap is `MAX_RETAINED_THREADS = 8` (`fork.rs:368`). `cleanup_retained_threads` (`agent_panel.rs:4357`) also evicts down to `max_idle_retained_threads` (default 5, `assets/settings/default.json:1192`), and it runs on every `StatusChanged` to idle (`observe_retained_thread`, `agent_panel.rs:4322`).
+2. The busy predicate misses agent-side background work. `is_thread_evictable` (`fork.rs:947`) calls `AcpThread::is_idle_for_retention` (`crates/acp_thread/src/acp_thread.rs:4458`), which checks only status, submissions, permissions and elicitations. The predicate refuses `AutoPromptState::WaitingForBackground`, but that state is set only when auto_prompt chains the stop (`conversation_view/fork.rs:~195`). The 14:24:39 and 14:29:26 stops of `9e9acd45` produced no auto_prompt `ENTRY POINT` line, so the thread was `Idle` with no wait state. The predicate never calls `has_running_background_terminals` (`acp_thread.rs:4850`) itself. Background **subagents** (Agent tool with `run_in_background`) have no display terminal at all, so no Zed-side predicate can see them today.
+3. Eviction drops the last strong ref, which releases the `AcpThread`. The default connection is v1: `acp.rs:127` uses v2 only behind `AcpBetaFeatureFlag`. In v1, `observe_release(thread)` → `release_session` → `close_session_and_drain` sends `session/close` (`crates/agent_servers/src/acp/v1.rs:831`, `:875`, `:55`). v2 detaches on release instead (`v2.rs:1598`: "V2 close cancels agent-owned work; disposing a view must only detach"). v1 has no such guard.
+4. In the adapter, `closeSession` → `endSession` → `teardownSession` ends the session's Claude Code query. The CLI exits and takes its `run_in_background` shells (children in its process group) and in-flight background subagents with it. A `nohup … & disown` child survives because it was re-parented away from the CLI.
+5. The comment in `enforce_retained_thread_cap` (`fork.rs:~914`) says "The underlying agent-server thread keeps running and its metadata stays in ThreadMetadataStore". That holds for v2 but not for v1: in v1, eviction closes the session.
+
+## Root cause
+
+The retained-thread cap evicts a Claude thread whose turn has ended but whose agent still runs background work. Its "idle" test is Zed-side only. On the default v1 ACP connection, releasing the evicted `AcpThread` sends `session/close`. The adapter then tears down the Claude Code CLI, and every background shell and subagent dies with it. Switching to another thread is the trigger, because parking that view is what runs cap enforcement.
+
+## Fix tasks
+
+- [ ] v1 release must detach, never close. `should_close_sessions_on_release` should return false for v1 too, matching v2's posture. Only an explicit user action (delete or close thread) may send `session/close`. Pin it with a test: evict a retained v1 thread, then assert `close_session_count == 0`.
+- [ ] Make the eviction predicate see background work. `is_thread_evictable` should refuse any thread with `has_running_background_terminals(cx)`, whatever its auto_prompt state. It should also refuse a thread whose agent reports live async tasks (claude-acp's background subagents / `ASYNC_TASK` notifications). Add an `AcpThread::has_agent_background_work()` fed by those notifications, so subagents count, not only terminals.
+- [ ] Route every stop of a thread with background terminals through `WaitingForBackground`, even when auto_prompt is off or not chaining the thread, or decouple the eviction guard from auto_prompt state entirely (the previous task).
+- [ ] Never evict the thread the user just left within a grace window (for example 10 min since `interacted_at`). Today the most recently parked view is evictable at once when it is the only idle row.
+- [ ] Enrich the eviction log line: add the session id, agent id, `has_running_background_terminals`, and whether `session/close` was sent. Today the line prints only the ThreadId, which had to be joined with `sidebar_threads` by hand to get to the session.
+- [ ] Correct the `enforce_retained_thread_cap` comment ("the underlying agent-server thread keeps running") or make it true via the first task.
+- [ ] Regression test: a v1 stub agent with a background terminal plus a 9th parked view. Assert that the background thread is kept and that no `session/close` is sent.
+
+## Interim posture for agents (until fixed)
+
+- Start long or irreversible work (deploys, uploads, long builds) detached: `nohup … >log 2>&1 & disown`, or `agent-mail rig run`. Never use a plain `run_in_background` child of the Claude session for it.
+- Owner workaround: keep the thread with live background work open, or keep at most a few idle threads. `agent.max_idle_retained_threads` raises only the idle floor; the hard cap of 8 still applies.
