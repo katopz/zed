@@ -1,6 +1,6 @@
 # 150 — A Claude ACP thread's scheduled self-wake is claimed from its inbox on time but never reaches the thread (no turn, payload lost)
-
-**Status:** OPEN — filed 2026-12-23 (m3, katgpt-rs-0c). Evidence collected live; root cause narrowed to the waiter's claim-before-delivery + the ACP CLI lifecycle, not proven to one hop. Related: 080/090 (scheduled-wake arm + overdue flag, native only), 143 (Claude waiters as `*@rig`), 147 (idle Claude thread eviction kills the CLI).
+**Status:** IN PROGRESS — claimed by zed-e9@amo (handed over by filer katgpt-rs-0c, mail 01a2a218-c598) — filed 2026-12-23 (m3, katgpt-rs-0c). Evidence collected live; root cause narrowed to the waiter's claim-before-delivery + the ACP CLI lifecycle, not proven to one hop. Related: 080/090 (scheduled-wake arm + overdue flag, native only), 143 (Claude waiters as `*@rig`), 147 (idle Claude thread eviction kills the CLI).
+**Claimed:** zed-e9@amo, 2026-12-24T08:51:14Z
 
 ## Symptom (2026-12-23, m3)
 
