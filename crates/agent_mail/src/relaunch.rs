@@ -194,6 +194,24 @@ fn default_claude_bin() -> String {
         .unwrap_or_else(|| "claude".to_string())
 }
 
+/// Whether the relaunch job's program would actually spawn: a recorded path
+/// must exist as a file, a bare name must resolve on `path_var`. The pass
+/// pre-flights this instead of queueing a job that dies `could not start:
+/// No such file or directory` with a thin log — a rig without the provider
+/// binary (amo has no `claude` CLI; katgpt-rs issue 1284) refuses up front
+/// with the remedy named, and the wake keeps its T-c ceiling.
+fn claude_bin_resolves(claude_bin: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    if claude_bin.contains('/') || claude_bin.contains('\\') {
+        return std::path::Path::new(claude_bin).is_file();
+    }
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var)
+        .map(|dir| dir.join(claude_bin))
+        .any(|candidate| candidate.is_file())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launched {
     pub session_id: String,
@@ -523,6 +541,29 @@ pub fn pass(
                 }
                 continue;
             }
+            if !claude_bin_resolves(&context.claude_bin, std::env::var_os("PATH").as_deref()) {
+                if past_expire {
+                    expire(
+                        &mut report,
+                        &mut state,
+                        &envelope,
+                        &inbox,
+                        "with no resumable provider binary on this rig",
+                    );
+                } else {
+                    incident(
+                        &mut report,
+                        format!("relaunch:no-claude-bin:{}", envelope.id),
+                        format!(
+                            "wake {} in {inbox}: session {} is dead but its relaunch program \
+                             '{}' resolves to no file on this rig (recorded path or PATH lookup) \
+                             — set {CLAUDE_BIN_ENV} or install Claude Code; the wake waits",
+                            envelope.id, record.session_id, context.claude_bin
+                        ),
+                    );
+                }
+                continue;
+            }
             if state.session_last_launch.contains_key(&record.session_id) {
                 report.deferred.push(envelope.id.clone());
                 continue;
@@ -663,6 +704,9 @@ mod tests {
         dir: tempfile::TempDir,
         room: Mailroom,
         cwd: PathBuf,
+        /// A real file: the provider-binary pre-flight (issue 1284) resolves
+        /// the recorded path like the executor's spawn would.
+        claude_bin: PathBuf,
     }
 
     impl Fixture {
@@ -672,7 +716,15 @@ mod tests {
             room.init("m3").unwrap();
             let cwd = dir.path().join("work");
             fs::create_dir_all(&cwd).unwrap();
-            Self { dir, room, cwd }
+            let claude_bin = dir.path().join("bin/claude");
+            fs::create_dir_all(claude_bin.parent().unwrap()).unwrap();
+            fs::write(&claude_bin, "#!/bin/sh\n").unwrap();
+            Self {
+                dir,
+                room,
+                cwd,
+                claude_bin,
+            }
         }
 
         fn context<'a>(&self, launcher: &'a dyn JobLauncher) -> RelaunchContext<'a> {
@@ -683,7 +735,7 @@ mod tests {
                     waiters_dir: self.room.home().join("waiters"),
                     process_alive: &alive,
                 },
-                claude_bin: "/test/bin/claude".to_string(),
+                claude_bin: self.claude_bin.display().to_string(),
                 launcher,
                 max_per_tick: MAX_LAUNCHES_PER_TICK,
             }
@@ -753,7 +805,12 @@ mod tests {
         assert_eq!(spec.notify_mode, MailMode::Fyi);
         assert_eq!(
             spec.argv[..4],
-            ["/test/bin/claude", "--resume", "sid-dead", "-p"]
+            [
+                fixture.claude_bin.to_str().unwrap().to_string(),
+                "--resume".to_string(),
+                "sid-dead".to_string(),
+                "-p".to_string()
+            ]
         );
         assert_eq!(spec.argv.len(), 5);
         assert!(spec.argv[4].contains(&wake.id) && spec.argv[4].contains("resume the checkpoint"));
@@ -1037,5 +1094,96 @@ mod tests {
                 .join("dead")
                 .is_dir()
         );
+    }
+
+    #[test]
+    fn a_missing_provider_bin_refuses_instead_of_queueing_a_doomed_job() {
+        // Issue 1284: the relaunch pass used to queue `claude --resume` on a
+        // rig with no `claude` binary — the job died `could not start: No
+        // such file or directory` with a thin log and the wake stayed in
+        // limbo. The pass now refuses up front with the remedy named.
+        let fixture = Fixture::new();
+        fixture.record_session("sid-dead", "mbx-bin", DEAD_PID, Some("cli"));
+        let wake = fixture.wake("mbx-bin", 5, MailMode::Queued);
+        let launcher = CapturingLauncher::new(false);
+        let mut context = fixture.context(&launcher);
+        context.claude_bin = fixture.dir.path().join("bin/gone").display().to_string();
+        let report = pass(&fixture.room, &context, chrono::Utc::now()).unwrap();
+        assert!(
+            launcher.specs.borrow().is_empty(),
+            "no doomed job is queued: {report:?}"
+        );
+        assert!(report.launched.is_empty());
+        assert_eq!(
+            report
+                .incidents
+                .iter()
+                .map(|incident| incident.fingerprint.as_str())
+                .collect::<Vec<_>>(),
+            vec![format!("relaunch:no-claude-bin:{}", wake.id)],
+            "{report:?}"
+        );
+        assert_eq!(
+            fixture.room.peek(&["mbx-bin".to_string()]).len(),
+            1,
+            "the wake waits for its rig fix"
+        );
+    }
+
+    #[test]
+    fn a_missing_provider_bin_dead_letters_the_wake_past_the_ceiling() {
+        // A rig without the binary is a permanent refusal — past the T-c
+        // ceiling it expires exactly like a not-claude record.
+        let fixture = Fixture::new();
+        fixture.record_session("sid-dead", "mbx-binold", DEAD_PID, Some("cli"));
+        let wake = fixture.wake("mbx-binold", 25 * 60, MailMode::Queued);
+        let launcher = CapturingLauncher::new(false);
+        let mut context = fixture.context(&launcher);
+        context.claude_bin = fixture.dir.path().join("bin/gone").display().to_string();
+        let report = pass(&fixture.room, &context, chrono::Utc::now()).unwrap();
+        assert!(launcher.specs.borrow().is_empty());
+        assert_eq!(report.expired, vec![wake.id], "{report:?}");
+        assert!(
+            report
+                .incidents
+                .iter()
+                .any(|incident| incident.fingerprint.starts_with("relaunch:expired:")),
+            "the expiry fingerprints, not the refusal: {report:?}"
+        );
+        assert!(
+            fixture
+                .room
+                .home()
+                .join("inbox")
+                .join("mbx-binold")
+                .join("dead")
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn the_bin_resolver_checks_the_recorded_path_then_path_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("claude");
+        fs::write(&real, "bin").unwrap();
+        assert!(
+            claude_bin_resolves(&real.display().to_string(), None),
+            "an existing recorded path needs no PATH"
+        );
+        assert!(
+            !claude_bin_resolves(&dir.path().join("gone").display().to_string(), None),
+            "a missing recorded path refuses"
+        );
+        let path_var = std::env::join_paths([dir.path()]).unwrap();
+        assert!(
+            claude_bin_resolves("claude", Some(&path_var)),
+            "a bare name resolves on the provided PATH"
+        );
+        let empty = std::env::join_paths(std::iter::empty::<&std::path::Path>()).unwrap();
+        assert!(
+            !claude_bin_resolves("claude", Some(&empty)),
+            "a bare name with no matching dir refuses"
+        );
+        assert!(!claude_bin_resolves("claude", None));
     }
 }

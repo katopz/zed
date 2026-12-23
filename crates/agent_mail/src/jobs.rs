@@ -2650,11 +2650,18 @@ impl Mailroom {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let mut line = format!("could not start: {error}\n");
+                let mut line = match record.spec.argv.first() {
+                    Some(program) => format!("could not start `{program}`: {error}\n"),
+                    None => format!("could not start: {error}\n"),
+                };
                 if let Some(reason) = spawn_failure_reason(&record.spec.argv) {
                     // sprint!463 T3: the terminal FAILED mail's log tail
                     // then carries the class, not a bare ENOENT.
                     line.push_str(&format!("# class: {reason}\n"));
+                } else if error.kind() == std::io::ErrorKind::NotFound {
+                    // Issue 1284: the bare io error never named the program;
+                    // the tail now names it and the not-found class.
+                    line.push_str("# class: program not found on PATH or at its recorded path\n");
                 }
                 fs::write(&log_path, line).ok();
                 self.cleanup_worktree(checkout.as_ref());

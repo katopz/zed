@@ -435,6 +435,12 @@ mod tests {
             crate::census::Provider::Glm,
         );
         let cwd = dir.path().display().to_string();
+        // The provider-binary pre-flight (issue 1284) resolves the recorded
+        // path like the executor's spawn would — the fixture writes a real
+        // file.
+        let claude_bin = dir.path().join("bin/claude");
+        std::fs::create_dir_all(claude_bin.parent().unwrap()).unwrap();
+        std::fs::write(&claude_bin, "#!/bin/sh\n").unwrap();
         let names = vec!["claude-ext".to_string()];
         SessionStore::for_mailroom(&room)
             .record(
@@ -464,7 +470,7 @@ mod tests {
                 waiters_dir: room.home().join("waiters"),
                 process_alive: &dead,
             },
-            claude_bin: "/test/claude".to_string(),
+            claude_bin: claude_bin.display().to_string(),
             launcher: &launcher,
             max_per_tick: 2,
         };

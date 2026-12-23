@@ -38,6 +38,40 @@ fn the_spawn_failure_class_names_the_backslash_mangle() {
     assert!(super::spawn_failure_reason(&["true".into()]).is_none());
 }
 
+/// Issue 1284: the executor's spawn-failure log used to carry the bare io
+/// error only — `could not start: No such file or directory (os error 2)` —
+/// never naming the program it tried to run. The tail now names the program
+/// and the not-found class, so a rig-side path drift is diagnosable from
+/// the FAILED mail's log alone.
+#[cfg(unix)]
+#[test]
+fn a_spawn_failure_log_names_the_program_and_the_not_found_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("amo").unwrap();
+    let mut spec = ex_job("01i1284000000000000000000000001", 0.0);
+    spec.argv = vec!["/definitely/not/here-claude".into(), "--resume".into()];
+    let running = dir.path().join("jobs/running");
+    fs::create_dir_all(&running).unwrap();
+    fs::create_dir_all(dir.path().join("jobs/logs")).unwrap();
+    write_json(&running.join(format!("{}.starting", spec.id)), &spec).unwrap();
+    room.execute_job(&spec.id).unwrap();
+    let log = fs::read_to_string(
+        dir.path()
+            .join("jobs/logs")
+            .join(format!("{}.log", spec.id)),
+    )
+    .unwrap();
+    assert!(
+        log.contains("could not start `/definitely/not/here-claude`"),
+        "the log names the program: {log}"
+    );
+    assert!(
+        log.contains("# class: program not found"),
+        "the log carries the not-found class: {log}"
+    );
+}
+
 #[test]
 fn notify_targets_split_the_comma_form_and_drop_garbage_loudly() {
     // The loud half of a dropped target is the eprintln on the runner's
