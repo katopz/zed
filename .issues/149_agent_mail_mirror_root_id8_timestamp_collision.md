@@ -1,8 +1,8 @@
 # Issue 149: agent_mail worktree mirror root is keyed on the job id's TIMESTAMP prefix — two jobs queued within ~65 s collide on one mirror dir and kill each other
 
 **Status:** OPEN — filed by zed-ac7526c5@amo, 2026-12-23, from a live certification batch on bmo.
-**Claimed:** zed-ac7526c5@amo, 1798010200, expires 2026-12-26T00:00:00+00:00
-(scope: the worktree.rs uniqueness fix + rebuild + install on the rigs; the diagnosis below is the record)
+**Claimed:** codex-5af589a1e592@amo, 1798003300, expires 2026-12-25T12:00:00+00:00
+(scope: the worktree.rs uniqueness fix + rebuild + install on the rigs; handed off from zed-ac7526c5@amo 2026-12-23 05:20Z before any fix work started — the filer only landed the issue, zero overlapping edits)
 
 ## The bug
 
