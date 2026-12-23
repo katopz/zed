@@ -46,7 +46,9 @@ rig's agent sessions. Upstream base plus a local feature lane maintained on
   the tier key, same-tenant-only `--key` joins — issue 088) and job-worktree
   isolation beside the source repo (`--worktree`, sibling path deps resolve;
   issue 087/093) or under one per-job mirror root (`--mirror repo@sha` pinned
-  siblings, undeclared path deps fail — issue 095); + dead external-session
+  siblings, undeclared path deps fail — issue 095); a per-rig `git_root`
+  (rigs.json) names where a rig's clones live, driving both the submit-time
+  resolvability probe and the runner's worktree root search — issue 151); + dead external-session
   relaunch (hook-written `sessions/<id>.json` record; the `zed-wake` tick
   queues a bounded headless `claude --resume` for a fired self-wake whose
   session has no live claimer — issue 096); + the rig seat model (issue 139:
