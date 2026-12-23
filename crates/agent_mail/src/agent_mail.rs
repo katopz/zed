@@ -1874,6 +1874,26 @@ impl Mailroom {
         })
     }
 
+    /// Current mail names of every other live Claude Code session.
+    fn live_claude_names(&self, sessions_dir: &Path, own_session_id: &str) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(sessions_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .filter_map(|path| {
+                let file: ClaudeSessionFile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+                let name = file.name.filter(|name| validate_name(name).is_ok())?;
+                (file.session_id != own_session_id && process_alive(file.pid)).then_some(name)
+            })
+            .collect()
+    }
+
     fn find_claude_session(
         &self,
         sessions_dir: &Path,
@@ -1940,13 +1960,21 @@ impl Mailroom {
             .filter(|id| validate_name(id).is_ok())
         {
             names.push(id.to_string());
+            // Issue 150: Claude Code mints `<cwd>-<2 hex>` names, so an old
+            // alias of this session is often another live session's current
+            // name. Claiming it would steal that session's mail.
+            let taken = context
+                .claude_home
+                .as_deref()
+                .map(|claude_home| self.live_claude_names(&claude_home.join("sessions"), id))
+                .unwrap_or_default();
             // A resumed session gets a new name but keeps its id: mail sent
             // to any earlier name (e.g. a job's --notify) still reaches it.
-            for alias in self
+            let aliases = self
                 .session_aliases(id, session.as_ref().map(|session| session.name.as_str()))
                 .into_iter()
-                .chain(self.registered_names(id))
-            {
+                .filter(|alias| !taken.contains(alias));
+            for alias in aliases.chain(self.registered_names(id)) {
                 if !names.contains(&alias) {
                     names.push(alias);
                 }
@@ -3662,6 +3690,58 @@ mod tests {
         assert_eq!(room.recover_orphaned_deliveries(), 1);
         assert!(orphan_path.exists());
         assert!(!orphan_spooled.exists());
+    }
+
+    /// Issue 150: an old 2-hex alias that another live session now holds
+    /// as its current name belongs to that session.
+    #[test]
+    fn an_alias_another_live_session_holds_is_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(&dir.path().join("mail"), "m3");
+        let claude_home = dir.path().join("claude");
+        let sessions = claude_home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let pid = std::process::id();
+        room.session_aliases("sid-mine", Some("repo-7a"));
+        room.session_aliases("sid-mine", Some("repo-0c"));
+        fs::write(
+            sessions.join("mine.json"),
+            format!(r#"{{"pid":{pid},"sessionId":"sid-mine","name":"repo-0c"}}"#),
+        )
+        .unwrap();
+        let context = HookContext {
+            claude_home: Some(claude_home),
+            skip_wait: true,
+        };
+        let prompt = r#"{"session_id":"sid-mine","hook_event_name":"UserPromptSubmit"}"#;
+        let send_to = |name: &str, body: &str| {
+            room.send(
+                &room
+                    .compose(
+                        &Address::parse(&format!("{name}@m3")).unwrap(),
+                        "peer@m3",
+                        body.into(),
+                        None,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+        send_to("repo-7a", "to the old alias");
+        let injected = room.claude_hook_in(prompt, false, &context).unwrap();
+        assert!(injected.stdout.unwrap().contains("to the old alias"));
+
+        fs::write(
+            sessions.join("other.json"),
+            format!(r#"{{"pid":{pid},"sessionId":"sid-other","name":"repo-7a"}}"#),
+        )
+        .unwrap();
+        send_to("repo-7a", "for the other session");
+        assert_eq!(
+            room.claude_hook_in(prompt, false, &context).unwrap(),
+            HookOutcome::default()
+        );
+        assert!(room.has_mail(&["repo-7a".to_string()]));
     }
 
     #[test]
