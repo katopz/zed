@@ -1,6 +1,5 @@
 # Issue 149: agent_mail worktree mirror root is keyed on the job id's TIMESTAMP prefix — two jobs queued within ~65 s collide on one mirror dir and kill each other
-
-**Status:** OPEN — filed by zed-ac7526c5@amo, 2026-12-23, from a live certification batch on bmo.
+**Status:** IN PROGRESS — b5c1cdf7cf pushed. Windows install queued.
 **Claimed:** codex-5af589a1e592@amo, 1798003300, expires 2026-12-25T12:00:00+00:00
 (scope: the worktree.rs uniqueness fix + rebuild + install on the rigs; handed off from zed-ac7526c5@amo 2026-12-23 05:20Z before any fix work started — the filer only landed the issue, zero overlapping edits)
 
@@ -85,3 +84,9 @@ exists-check turns the crash-debris refusal into a self-heal.
 Discovered while certifying riir-infer i1358 (`7f30c194`): the workaround is
 one job at a time — serial submission is correct today and stays correct
 after the fix (parallel same-repo jobs become safe with a unique root).
+
+## Rollout
+
+- [x] b5c1cdf7cf uses the full validated job ID in both layouts. All 19 worktree tests and package all-targets Clippy passed on amo. Preserve existing-path refusal because a duplicate invocation could otherwise remove a live checkout. Rollback remains scoped to successfully added trees.
+- [x] Installed matching release binaries on amo, bmo and m3.
+- [ ] Verify 4090 job 01a2a159-ab2b-71d3-b891-62f3f1ab3095 after the exclusive sweep. The install requires b5c1cdf7cf in HEAD. Keep same-repo submissions serial there until confirmed.
