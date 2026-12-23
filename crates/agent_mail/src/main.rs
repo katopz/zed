@@ -98,12 +98,14 @@ USAGE:
                                    resolves to the MIRRORED lib, never a live checkout. This
                                    changes the cwd: it is the ROOT — `cd <repo>` from it works
                                    (the shape gate scripts know); `--cwd DIR` joins under the
-                                   root. CARGO_TARGET_DIR is the primary's <worktree>.target;
+                                   changes the cwd: it is the ROOT — `cd <repo>` from it works (the shape gate scripts know); `--cwd DIR` joins under
+                                   the root. CARGO_TARGET_DIR is the primary's <worktree>.target;
                                    each worktree has its own, listed space-separated as
                                    repo=<dir> in AGENT_MAIL_MIRROR_TARGETS (root in
                                    AGENT_MAIL_MIRROR_ROOT). Every repo@sha is probed on the
-                                   target at submit — one bounded probe — and an unresolvable
-                                   one refuses naming it. A path dep in the primary's Cargo.toml
+                                   target at submit — one bounded probe, against the rig's
+                                   configured `git_root` (rigs.json, default `$HOME/git`) — and
+                                   an unresolvable one refuses naming it. A path dep in the primary's Cargo.toml
                                    that leaves the mirror, or names an undeclared sibling, fails
                                    the job at start. The mirror set joins the --key identity.
                                    Refused: duplicate siblings, the primary listed as a sibling,

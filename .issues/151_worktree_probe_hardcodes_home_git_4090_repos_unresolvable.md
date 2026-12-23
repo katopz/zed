@@ -1,6 +1,7 @@
 # 151 — worktree submit probe hardcodes `$HOME/git` as the rig's repos root: every `--worktree`/`--mirror` job refuses at submit on rigs whose clones live elsewhere (4090: `E:\git`)
 
-**Status:** OPEN — filed 2026-12-23 (zed-c57e3468@amo). Workaround applied on 4090 (additive, reversible): NTFS junctions `C:\Users\katop\git\{zed,katgpt-rs,riir-infer}` → `E:\git\...`. The real `C:\Users\katop\git` holds 4 unrelated user items, so the root itself was NOT aliased. Related: 149 (worktree isolation), the 4090 CLI swaps (i144, i150 job 4ff530e8).
+**Status:** FIX LANDED (this commit) — per-rig `git_root` in rigs.json drives both the submit probe and the runner's worktree root search; `$HOME/git` stays the default. Claimed and implemented by zed-c57e3468@amo after the route mail went unanswered (zed-e9's agent_mail lane had cleared).
+**Claimed:** zed-c57e3468@amo
 
 ## The bug
 
@@ -26,6 +27,7 @@ Per-rig repos root in `~/.agent-mail/rigs.json` (e.g. `"git_root": "E:\\git"`), 
 
 ## Rollout
 
-- [ ] Add per-rig `git_root` to the rigs.json schema + probe plumbing + a test fixture whose rig root differs from `$HOME/git`.
-- [ ] Remove the 4090 junctions once the knob ships — `cmd /c rmdir C:\Users\katop\git\zed` per junction (rmdir removes only the junction; never a recursive delete through one).
-- [ ] Re-verify: `rig run 4090 --worktree zed@<sha> -- ...` resolves with `git_root` configured and the junctions gone.
+- [x] Per-rig `git_root` added to the `Rig` record (optional, absent decodes `None` → `$HOME/git`), plumbed through `probe_resolvable_with` (target rig's record overrides the fallback) and `prepare_worktree` (the runner's own record is prepended to the root search path). The 4090-only `E:/git` literal in `prepare_worktree` is replaced by the knob. Tests: `a_rig_git_root_drives_the_probe_and_the_worktree_search` (probe resolves + mirror root lands under the configured root); all 388 crate tests green; clippy clean.
+- [ ] Deploy: set `git_root: "E:/git"` on the 4090's own record in `C:\Users\katop\.agent-mail\rigs.json`, then install the new CLI there (rename-then-copy dance; `cargo install --force` hits the running-exe lock). amo/bmo/m3 need the rebuild too but no config.
+- [ ] Remove the 4090 junctions once the knob ships there — `cmd /c rmdir C:\Users\katop\git\zed` per junction (rmdir removes only the junction; never a recursive delete through one).
+- [ ] Re-verify: `rig run 4090 --worktree zed@<sha> -- ...` resolves with `git_root` configured and the junctions gone; worktree dirs land under `E:/git`.

@@ -364,6 +364,14 @@ pub struct Rig {
     /// [`crate::jobs::DEFAULT_MAX_EXCLUSIVE_SEATS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_exclusive_seats: Option<usize>,
+    /// Issue 151: where this rig keeps its clones, e.g. `E:/git` on the 4090
+    /// instead of the historical `$HOME/git`. Read twice: the submit-time
+    /// resolvability probe interpolates it into the command it runs THERE,
+    /// and the job runner prepends it to the worktree root search path. A
+    /// shell expression (`$HOME/git` stays valid) without quotes or spaces;
+    /// absent decodes `None` and everything reads `$HOME/git` as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_root: Option<String>,
 }
 
 impl Default for Rig {
@@ -377,6 +385,7 @@ impl Default for Rig {
             tenant_quotas: BTreeMap::new(),
             max_shared_seats: None,
             max_exclusive_seats: None,
+            git_root: None,
         }
     }
 }

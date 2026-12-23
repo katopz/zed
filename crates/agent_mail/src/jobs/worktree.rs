@@ -290,10 +290,18 @@ impl Mailroom {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .context("no home directory")?;
-        self.prepare_worktree_under(
-            spec,
-            &[PathBuf::from(&home).join("git"), PathBuf::from("E:/git")],
-        )
+        // Issue 151: the runner's own rig record names its clone root, so a
+        // rig whose clones live elsewhere (`E:/git` on the 4090) needs no
+        // filesystem aliases. `$HOME/git` stays last as the fallback.
+        let mut roots = Vec::new();
+        if let Ok(rigs) = self.rigs()
+            && let Some(rig) = rigs.rigs.get(&rigs.self_rig)
+            && let Some(git_root) = &rig.git_root
+        {
+            roots.push(PathBuf::from(git_root));
+        }
+        roots.push(PathBuf::from(&home).join("git"));
+        self.prepare_worktree_under(spec, &roots)
     }
 
     // The roots parameter exists for tests: real lookup reads $HOME, and
@@ -473,6 +481,10 @@ impl Mailroom {
         let targets = mirror::resolve_targets(worktree, mirror)?;
         let rigs = self.rigs()?;
         let rig = rigs.rigs.get(target).context("unknown target rig")?;
+        // Issue 151: ask where THIS rig's clones are. A configured git_root
+        // replaces the `$HOME/git` default the macs happen to satisfy; the
+        // parameter stays as the fallback so tests can pin a fixture root.
+        let git_root = rig.git_root.as_deref().unwrap_or(git_root);
         // The probe string must match the shell that parses it WHERE IT RUNS
         // (issue 1278): locally that is this platform; remotely it is read
         // from the target's live status probe, and anything unknown reads
@@ -1248,5 +1260,43 @@ mod tests {
                 .join(format!("{}.json", spec.id))
                 .exists()
         );
+    }
+
+    // ── Issue 151: a rig's clones may live outside `$HOME/git` ───────
+
+    #[test]
+    fn a_rig_git_root_drives_the_probe_and_the_worktree_search() {
+        let (dir, room) = rehome_room();
+        let git_root = dir.path().join("elsewhere");
+        let fixture = mirror_repo_fixture(&git_root, "");
+        // Declare the rig's real clone root. The probe fallback stays the
+        // historical `$HOME/git`, which holds no repos in this fixture —
+        // everything below can only pass through the knob.
+        let rigs_path = dir.path().join("rigs.json");
+        fs::write(
+            &rigs_path,
+            format!(
+                r#"{{"self":"bmo","orchestrator":"bmo","rigs":{{"bmo":{{"ssh":[],"git_root":"{}"}},"amo":{{"ssh":[]}}}}}}"#,
+                git_root.display(),
+            ),
+        )
+        .unwrap();
+
+        // The probe resolves through the configured root.
+        room.ensure_worktree_resolvable("bmo", &format!("app@{}", fixture.app_sha), None)
+            .unwrap();
+
+        // The runner searches the configured root first, so the mirror root
+        // and the worktree land beside the repos that were found there.
+        let mut spec = job("01gtr000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{}", fixture.app_sha));
+        spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
+        let (_cwd, checkout) = room.prepare_worktree(&spec).unwrap();
+        let checkout = checkout.expect("worktree prepared");
+        let root = git_root.join(format!(".agent-mail-mirror-{}", spec.id));
+        assert_eq!(checkout.root.as_deref(), Some(root.as_path()));
+        assert_eq!(checkout.path, root.join("app"));
+        assert_eq!(checkout.siblings.len(), 1);
+        assert_eq!(checkout.siblings[0].1.path, root.join("lib"));
     }
 }
