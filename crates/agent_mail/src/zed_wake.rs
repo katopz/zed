@@ -91,6 +91,9 @@ fn tick_impl(
     launch_stub: Option<bool>,
     relaunch_context: Option<&RelaunchContext<'_>>,
 ) -> Result<WakeReport> {
+    // Issue 150: a waiter that claimed for a CLI which then died leaves the
+    // row in delivering/, where no pending scan below would see it.
+    mailroom.recover_orphaned_deliveries();
     // Before the live-Zed early return: external Claude sessions write no
     // live entry, so a running Zed must never block their relaunch.
     let relaunch = relaunch_context.and_then(|context| {

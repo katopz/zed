@@ -55,6 +55,14 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_NAME_LEN: usize = 64;
 const CLAIMED_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const WAIT_POLL: Duration = Duration::from_millis(500);
+/// Issue 150: the waiter's claim spool, `delivering/<cli pid>_<id>.json`.
+const DELIVERING_DIR: &str = "delivering";
+/// How long a rewake may take to show up in the transcript before its row
+/// counts as dropped and goes back to `new/`.
+const DELIVERY_CONFIRM_GRACE: Duration = Duration::from_secs(60);
+/// Delivered mail sits near the end of the transcript; long sessions make
+/// the whole file tens of megabytes.
+const TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 // Long enough to sleep through a multi-day scheduled wake; the waiter also
 // exits as soon as its session dies.
 const WAIT_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -814,14 +822,18 @@ impl Mailroom {
         // connection drops), so a redelivered id is dropped here.
         let already_held = inbox.join("new").join(&file_name).exists()
             || inbox.join("cur").join(&file_name).exists()
-            || fs::read_dir(inbox.join("later")).is_ok_and(|entries| {
-                entries.flatten().any(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.ends_with(&format!("_{file_name}")))
-                })
-            });
+            || [Path::new("later"), Path::new(DELIVERING_DIR)]
+                .iter()
+                .any(|sub| {
+                    fs::read_dir(inbox.join(sub)).is_ok_and(|entries| {
+                        entries.flatten().any(|entry| {
+                            entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|name| name.ends_with(&format!("_{file_name}")))
+                        })
+                    })
+                });
         if already_held {
             return Ok(resolved);
         }
@@ -860,9 +872,8 @@ impl Mailroom {
         };
         inboxes.flatten().any(|inbox| {
             let dir = inbox.path();
-            ["new", "cur"]
+            ["new", "cur", "later", DELIVERING_DIR]
                 .into_iter()
-                .chain(std::iter::once("later"))
                 .any(|sub| {
                     fs::read_dir(dir.join(sub)).is_ok_and(|entries| {
                         entries.flatten().any(|entry| {
@@ -1189,6 +1200,38 @@ impl Mailroom {
     /// parse error and aborted the batch, leaving every earlier rename claimed
     /// but never delivered — and the loop continues with the rest.
     pub fn claim(&self, names: &[String]) -> Result<Vec<Envelope>> {
+        Ok(self.claim_into(names, |inbox, file_name| {
+            Some(inbox.join("cur").join(file_name))
+        }))
+    }
+
+    /// Issue 150: the asyncRewake waiter's claim. Rows move to
+    /// `delivering/<pid>_<id>.json` instead of `cur/`, because the waiter's
+    /// exit 2 is only a request to wake the CLI `pid`: if that CLI died or
+    /// was respawned meanwhile, or the adapter dropped the rewake, a row
+    /// already in `cur/` was lost silently. [`Self::settle_deliveries`]
+    /// moves a row to `cur/` once the session's transcript shows it, and
+    /// back to `new/` when it never landed.
+    pub(crate) fn claim_for_delivery(&self, names: &[String], pid: u32) -> Vec<Envelope> {
+        self.claim_into(names, |inbox, file_name| {
+            let delivering = inbox.join(DELIVERING_DIR);
+            fs::create_dir_all(&delivering)
+                .map_err(|error| {
+                    eprintln!(
+                        "agent-mail: creating {} failed: {error}",
+                        delivering.display()
+                    )
+                })
+                .ok()?;
+            Some(delivering.join(format!("{pid}_{}", file_name.to_string_lossy())))
+        })
+    }
+
+    fn claim_into(
+        &self,
+        names: &[String],
+        target_for: impl Fn(&Path, &std::ffi::OsStr) -> Option<PathBuf>,
+    ) -> Vec<Envelope> {
         let mut claimed = Vec::new();
         for path in self.pending_files(names) {
             let (Some(new_dir), Some(file_name)) = (path.parent(), path.file_name()) else {
@@ -1197,7 +1240,9 @@ impl Mailroom {
             let Some(inbox) = new_dir.parent() else {
                 continue;
             };
-            let target = inbox.join("cur").join(file_name);
+            let Some(target) = target_for(inbox, file_name) else {
+                continue;
+            };
             match fs::rename(&path, &target) {
                 Ok(()) => match read_envelope(&target) {
                     Ok(envelope) => {
@@ -1220,7 +1265,130 @@ impl Mailroom {
                 ),
             }
         }
-        Ok(claimed)
+        claimed
+    }
+
+    /// Issue 150: settles this session's `delivering/` rows at its next
+    /// hook. A row whose waiter CLI has exited goes back to `new/`. A row
+    /// claimed for the current CLI goes to `cur/` once the transcript holds
+    /// its rendered `id="…"` attribute (the thread's own `sent <id>` output
+    /// never matches), and back to `new/` when it is still absent after
+    /// [`DELIVERY_CONFIRM_GRACE`]; this hook then delivers it again. Rows
+    /// held by another live CLI (a 2-hex name collision) are left alone.
+    /// Without a transcript there is nothing to check, so a row past the
+    /// grace is taken as delivered rather than replayed on every hook.
+    fn settle_deliveries(
+        &self,
+        names: &[String],
+        current_pid: Option<u32>,
+        transcript: Option<&Path>,
+    ) {
+        let mut transcript_tail: Option<String> = None;
+        for name in names {
+            let inbox = self.inbox(name);
+            let Ok(rows) = fs::read_dir(inbox.join(DELIVERING_DIR)) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let row_name = row.file_name();
+                let Some((pid, file_name)) = parse_delivering_row(&row_name) else {
+                    continue;
+                };
+                let path = row.path();
+                let mail_id = file_name.trim_end_matches(".json");
+                let verdict = if !process_alive(pid) {
+                    Settle::Redeliver("its waiter's CLI exited before the rewake landed")
+                } else if current_pid != Some(pid) {
+                    Settle::Leave
+                } else {
+                    let tail = transcript.map(|transcript| {
+                        transcript_tail
+                            .get_or_insert_with(|| read_tail(transcript, TRANSCRIPT_TAIL_BYTES))
+                            .as_str()
+                    });
+                    let shown = tail.is_some_and(|tail| transcript_shows(tail, mail_id));
+                    let young = row
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|claimed| SystemTime::now().duration_since(claimed).ok())
+                        .is_none_or(|age| age < DELIVERY_CONFIRM_GRACE);
+                    match (shown, young, tail.is_some()) {
+                        (true, _, _) | (false, false, false) => Settle::Delivered,
+                        (false, true, _) => Settle::Leave,
+                        (false, false, true) => {
+                            Settle::Redeliver("the rewake never reached the transcript")
+                        }
+                    }
+                };
+                let target = match verdict {
+                    Settle::Leave => continue,
+                    Settle::Delivered => inbox.join("cur").join(file_name),
+                    Settle::Redeliver(reason) => {
+                        eprintln!(
+                            "agent-mail: claimed-not-delivered {mail_id} in {name}: {reason}; \
+                             back to new/"
+                        );
+                        inbox.join("new").join(file_name)
+                    }
+                };
+                match fs::rename(&path, &target) {
+                    Ok(()) => {
+                        if matches!(verdict, Settle::Delivered) {
+                            stamp_claimed(&target);
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!("agent-mail: settling {} failed: {error}", path.display())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue 150: returns every `delivering/` row whose waiter CLI has
+    /// exited to `new/`, rig-wide. A session that never runs another hook
+    /// cannot settle its own rows, and a row stuck in `delivering/` is
+    /// invisible to every pending scan, including the dead-session relaunch
+    /// pass. Run from the zed-wake tick.
+    pub fn recover_orphaned_deliveries(&self) -> usize {
+        let mut recovered = 0;
+        let Ok(inboxes) = fs::read_dir(self.home.join("inbox")) else {
+            return recovered;
+        };
+        for inbox in inboxes.flatten() {
+            let inbox = inbox.path();
+            let Ok(rows) = fs::read_dir(inbox.join(DELIVERING_DIR)) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let row_name = row.file_name();
+                let Some((pid, file_name)) = parse_delivering_row(&row_name) else {
+                    continue;
+                };
+                if process_alive(pid) {
+                    continue;
+                }
+                match fs::rename(row.path(), inbox.join("new").join(file_name)) {
+                    Ok(()) => {
+                        eprintln!(
+                            "agent-mail: claimed-not-delivered {} in {}: its waiter's CLI \
+                             {pid} exited; back to new/",
+                            file_name.trim_end_matches(".json"),
+                            inbox.display()
+                        );
+                        recovered += 1;
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => eprintln!(
+                        "agent-mail: recovering {} failed: {error}",
+                        row.path().display()
+                    ),
+                }
+            }
+        }
+        recovered
     }
 
     pub fn compose(
@@ -1784,6 +1952,11 @@ impl Mailroom {
                 }
             }
         }
+        self.settle_deliveries(
+            &names,
+            session.as_ref().map(|session| session.pid),
+            input.transcript_path.as_deref(),
+        );
         let self_name = session.as_ref().map(|session| session.name.as_str());
         let reader = self_name
             .map(str::to_string)
@@ -1909,10 +2082,16 @@ impl Mailroom {
                 live_written = Some(Instant::now());
             }
             let still_ours = fs::read_to_string(&lock).is_ok_and(|current| current == token);
-            let session_alive = session
-                .as_ref()
-                .is_none_or(|session| session.path.exists() && process_alive(session.pid));
-            if !still_ours || !session_alive || started.elapsed() > WAIT_MAX {
+            // Issue 150: re-read the session file every poll. A respawned
+            // CLI rewrites it under a new pid, and this waiter's exit 2
+            // would then land on a process that no longer exists.
+            let session_alive = session.as_ref().is_none_or(|session| {
+                process_alive(session.pid)
+                    && self
+                        .read_claude_session(&session.path)
+                        .is_ok_and(|current| current.pid == session.pid)
+            });
+            if !still_ours || !session_alive || orphaned() || started.elapsed() > WAIT_MAX {
                 break HookOutcome::default();
             }
             if self.has_mail(&names) || self.has_broadcast(&reader) {
@@ -1927,7 +2106,10 @@ impl Mailroom {
                 let fyi_only = !peeked.is_empty()
                     && peeked.iter().all(|envelope| envelope.mode == MailMode::Fyi);
                 if !fyi_only {
-                    let mut mail = self.claim(&names)?;
+                    let mut mail = match &session {
+                        Some(session) => self.claim_for_delivery(&names, session.pid),
+                        None => self.claim(&names)?,
+                    };
                     mail.extend(self.take_broadcasts(&reader));
                     if !mail.is_empty() {
                         break HookOutcome {
@@ -2100,6 +2282,44 @@ fn recover_stale_sends(sending: &Path, rig_dir: &Path) {
     }
 }
 
+enum Settle {
+    Leave,
+    Delivered,
+    Redeliver(&'static str),
+}
+
+/// `<pid>_<id>.json` → (pid, `<id>.json`).
+fn parse_delivering_row(file_name: &std::ffi::OsStr) -> Option<(u32, &str)> {
+    let (pid, rest) = file_name.to_str()?.split_once('_')?;
+    Some((pid.parse().ok()?, rest))
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    if file
+        .seek(SeekFrom::Start(length.saturating_sub(max_bytes)))
+        .is_err()
+    {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The rendered `id="<id>"` attribute, raw or JSON-escaped as the
+/// transcript stores it.
+fn transcript_shows(transcript: &str, mail_id: &str) -> bool {
+    transcript.contains(&format!("id=\"{mail_id}\""))
+        || transcript.contains(&format!("id=\\\"{mail_id}\\\""))
+}
+
 fn read_envelope(path: &Path) -> Result<Envelope> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
@@ -2191,6 +2411,19 @@ struct ClaudeSessionFile {
     name: Option<String>,
     #[serde(default)]
     entrypoint: Option<String>,
+}
+
+/// Issue 150: a waiter reparented to init outlived the CLI that spawned it
+/// and must not keep claiming mail for that CLI's names.
+#[cfg(unix)]
+fn orphaned() -> bool {
+    // SAFETY: getppid has no preconditions and cannot fail.
+    unsafe { libc::getppid() == 1 }
+}
+
+#[cfg(not(unix))]
+fn orphaned() -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -3301,6 +3534,134 @@ mod tests {
         )
         .unwrap();
         assert!(room.read_claude_session(&session_file).is_err());
+    }
+
+    /// Issue 150: the waiter's exit 2 may land nowhere (CLI respawned,
+    /// rewake dropped). Its claim must survive until the transcript shows
+    /// the mail, and a dead CLI's claim must return to `new/`.
+    #[test]
+    // A synchronous `true` child gives a pid known to be dead.
+    #[allow(clippy::disallowed_methods)]
+    fn a_rewake_that_never_lands_is_redelivered_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(&dir.path().join("mail"), "m3");
+        let claude_home = dir.path().join("claude");
+        fs::create_dir_all(claude_home.join("sessions")).unwrap();
+        let pid = std::process::id();
+        fs::write(
+            claude_home.join("sessions").join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"sid-wake","name":"zed-wk"}}"#),
+        )
+        .unwrap();
+        let waiting = HookContext {
+            claude_home: Some(claude_home.clone()),
+            skip_wait: false,
+        };
+        let injecting = HookContext {
+            claude_home: Some(claude_home),
+            skip_wait: true,
+        };
+        let inbox = room.home().join("inbox").join("zed-wk");
+        let send_self = |body: &str| {
+            let envelope = room
+                .compose(
+                    &Address::parse("zed-wk@m3").unwrap(),
+                    "zed-wk@m3",
+                    body.into(),
+                    None,
+                )
+                .unwrap();
+            room.send(&envelope).unwrap();
+            envelope.id
+        };
+        let age = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - DELIVERY_CONFIRM_GRACE * 2)
+                .unwrap();
+        };
+        let transcript = dir.path().join("transcript.jsonl");
+        // The thread's own `send` output names the id, which is no delivery.
+        let lost = send_self("self-wake one");
+        fs::write(
+            &transcript,
+            format!("{{\"text\":\"sent {lost} to zed-wk@m3\"}}\n"),
+        )
+        .unwrap();
+        let stop = format!(
+            r#"{{"session_id":"sid-wake","hook_event_name":"Stop","transcript_path":"{}"}}"#,
+            transcript.display()
+        );
+        let prompt = format!(
+            r#"{{"session_id":"sid-wake","hook_event_name":"UserPromptSubmit","transcript_path":"{}"}}"#,
+            transcript.display()
+        );
+
+        let woke = room.claude_hook_in(&stop, true, &waiting).unwrap();
+        assert_eq!(woke.exit_code, 2);
+        let spooled = inbox
+            .join(DELIVERING_DIR)
+            .join(format!("{pid}_{lost}.json"));
+        assert!(
+            spooled.exists(),
+            "the waiter claims into delivering/, not cur/"
+        );
+        assert!(!inbox.join("cur").join(format!("{lost}.json")).exists());
+
+        // Within the grace the row waits for the rewake's turn.
+        assert_eq!(
+            room.claude_hook_in(&prompt, false, &injecting).unwrap(),
+            HookOutcome::default()
+        );
+        assert!(spooled.exists());
+
+        // Past the grace with no delivery in the transcript: back to new/,
+        // and this very hook delivers it.
+        age(&spooled);
+        let replayed = room.claude_hook_in(&prompt, false, &injecting).unwrap();
+        assert!(replayed.stdout.unwrap().contains("self-wake one"));
+        assert!(!spooled.exists());
+        assert!(inbox.join("cur").join(format!("{lost}.json")).exists());
+
+        // A rewake the transcript shows (JSON-escaped) settles to cur/ once.
+        let landed = send_self("self-wake two");
+        let woke = room.claude_hook_in(&stop, true, &waiting).unwrap();
+        assert!(woke.stderr.unwrap().contains(&format!("id=\"{landed}\"")));
+        let spooled = inbox
+            .join(DELIVERING_DIR)
+            .join(format!("{pid}_{landed}.json"));
+        age(&spooled);
+        fs::write(
+            &transcript,
+            format!("{{\"text\":\"<agent_mail from=\\\"zed-wk@m3\\\" id=\\\"{landed}\\\">\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            room.claude_hook_in(&prompt, false, &injecting).unwrap(),
+            HookOutcome::default(),
+            "a confirmed delivery is never replayed"
+        );
+        assert!(inbox.join("cur").join(format!("{landed}.json")).exists());
+
+        // A claim held for a CLI that has exited returns to new/ rig-wide,
+        // and a redelivered copy of a spooled id is dropped.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let orphan = send_self("self-wake three");
+        let orphan_path = inbox.join("new").join(format!("{orphan}.json"));
+        let orphan_spooled = inbox
+            .join(DELIVERING_DIR)
+            .join(format!("{dead_pid}_{orphan}.json"));
+        fs::rename(&orphan_path, &orphan_spooled).unwrap();
+        let resent: Envelope = read_envelope(&orphan_spooled).unwrap();
+        room.send(&resent).unwrap();
+        assert!(!orphan_path.exists(), "a spooled id counts as held");
+        assert_eq!(room.recover_orphaned_deliveries(), 1);
+        assert!(orphan_path.exists());
+        assert!(!orphan_spooled.exists());
     }
 
     #[test]
