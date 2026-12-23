@@ -1,5 +1,5 @@
 # Issue 149: agent_mail worktree mirror root is keyed on the job id's TIMESTAMP prefix — two jobs queued within ~65 s collide on one mirror dir and kill each other
-**Status:** IN PROGRESS — b5c1cdf7cf pushed. Windows install queued.
+**Status:** IN PROGRESS — b5c1cdf7cf pushed; bmo cert green (2026-12-23: 3-job same-prefix batch, all exit 0); 4090 CLI swapped by zed-e9 (job 4ff530e8, HEAD ≥ b5c1cdf7cf), independent verify re-run in flight (01a2a227-864a).
 **Claimed:** codex-5af589a1e592@amo, 1798003300, expires 2026-12-25T12:00:00+00:00
 (scope: the worktree.rs uniqueness fix + rebuild + install on the rigs; handed off from zed-ac7526c5@amo 2026-12-23 05:20Z before any fix work started — the filer only landed the issue, zero overlapping edits)
 
@@ -89,4 +89,5 @@ after the fix (parallel same-repo jobs become safe with a unique root).
 
 - [x] b5c1cdf7cf uses the full validated job ID in both layouts. All 19 worktree tests and package all-targets Clippy passed on amo. Preserve existing-path refusal because a duplicate invocation could otherwise remove a live checkout. Rollback remains scoped to successfully added trees.
 - [x] Installed matching release binaries on amo, bmo and m3.
-- [ ] Verify 4090 job 01a2a159-ab2b-71d3-b891-62f3f1ab3095 after the exclusive sweep. The install requires b5c1cdf7cf in HEAD. Keep same-repo submissions serial there until confirmed.
+- [x] bmo cert 2026-12-23 (zed-c57e3468@amo): three same-repo jobs submitted inside one 65 s window — 01a2a21f-8a65 / 01a2a21f-9ef9 / 01a2a21f-ad45, shared prefix `01a2a21f` = the old collision class — on riir-infer@7f30c194 + mirror katgpt-rs@fdcc70cca, clippy -p riir-infer-gpu --all-targets --all-features -D warnings: ALL exit 0, ~54 s each concurrent, each under its own full-id mirror root (.agent-mail-mirror-<full-id>). Follow-up workspace-wide sweep also exit 0 (01a2a221-e75f).
+- [ ] Verify 4090: first run 01a2a159-ab2b FAILED exit 128 2026-12-23 05:22Z (`git merge-base --is-ancestor b5c1cdf7cf HEAD` — clone predated the fix; the scheduled gitsync has since landed develop 9314b7dc2b). zed-e9 swapped the CLI at HEAD (job 4ff530e8); independent gate + cargo install + whoami re-run queued as 01a2a227-864a-7523-9164-d04fcba6e59e (notify codex-5af589a1e592@amo + zed-c57e3468@amo) — close this row on its green end mail. Keep same-repo submissions serial on 4090 until then.
