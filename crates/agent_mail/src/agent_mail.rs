@@ -57,6 +57,12 @@ const CLAIMED_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const WAIT_POLL: Duration = Duration::from_millis(500);
 /// Issue 150: the waiter's claim spool, `delivering/<cli pid>_<id>.json`.
 const DELIVERING_DIR: &str = "delivering";
+/// Issue 1284: a scheduled wake claimed into `cur/` and left there longer
+/// than this was never rendered — the silent-vanish class (witness wake
+/// `01a29885` sat claimed for days past its due). Requeued to `new/` loudly;
+/// the worst case re-fires a wake a day late, which is noise, while the
+/// alternative is a wake that never fires at all.
+const CLAIMED_WAKE_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a rewake may take to show up in the transcript before its row
 /// counts as dropped and goes back to `new/`.
 const DELIVERY_CONFIRM_GRACE: Duration = Duration::from_secs(60);
@@ -563,6 +569,18 @@ pub struct HookOutcome {
     pub exit_code: i32,
 }
 
+/// Issue 1284: the delivery-ack view of a wake — armed (waiting in `later/`),
+/// claimed-but-unconfirmed (a claimer holds it in `delivering/` or `cur/` and
+/// no scan can prove it reached a turn), dead-lettered (`dead/`). The silent
+/// vanish class is a row sitting claimed forever; this view makes it
+/// greppable and countable.
+#[derive(Debug, Default)]
+pub struct ScheduledStates {
+    pub armed: Vec<Envelope>,
+    pub claimed: Vec<Envelope>,
+    pub dead: Vec<Envelope>,
+}
+
 #[derive(Deserialize)]
 struct HookInput {
     session_id: Option<String>,
@@ -1059,14 +1077,46 @@ impl Mailroom {
     /// arm leg that read as "nothing is armed" and unpinned live threads.
     /// The unreadable row stays on disk.
     pub fn scheduled(&self, names: &[String]) -> Vec<Envelope> {
-        let mut files: Vec<PathBuf> = names
-            .iter()
-            .filter_map(|name| fs::read_dir(self.inbox(name).join("later")).ok())
-            .flatten()
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .collect();
-        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        read_envelopes_lenient(&files)
+        self.scheduled_states(names).armed
+    }
+
+    /// Issue 1284: the delivery-ack view of scheduled self-wakes — armed
+    /// (`later/`), claimed-but-unconfirmed (`delivering/` + scheduled rows in
+    /// `cur/`, the plain-claim black hole that silently ate witness wake
+    /// `01a29885`), and dead-lettered (`dead/`). Every row carries its
+    /// `deliver_at`; ordinary claimed mail is not a wake and is not listed.
+    /// Corrupt rows are skipped per row, never as a batch (issue 094 row A).
+    pub fn scheduled_states(
+        &self,
+        names: &[String],
+    ) -> ScheduledStates {
+        let mut armed = Vec::new();
+        let mut claimed = Vec::new();
+        let mut dead = Vec::new();
+        for name in names {
+            let inbox = self.inbox(name);
+            armed.extend(read_envelopes_lenient(&list_dir(&inbox.join("later"))));
+            let delivering_rows = list_dir(&inbox.join(DELIVERING_DIR));
+            let mut claimed_rows = list_dir(&inbox.join("cur"));
+            claimed_rows.extend(delivering_rows);
+            claimed.extend(
+                read_envelopes_lenient(&claimed_rows)
+                    .into_iter()
+                    .filter(|envelope| envelope.deliver_at.is_some()),
+            );
+            dead.extend(
+                read_envelopes_lenient(&list_dir(&inbox.join("dead")))
+                    .into_iter()
+                    .filter(|envelope| envelope.deliver_at.is_some()),
+            );
+        }
+        let sort = |rows: &mut Vec<Envelope>| {
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+        };
+        sort(&mut armed);
+        sort(&mut claimed);
+        sort(&mut dead);
+        ScheduledStates { armed, claimed, dead }
     }
 
     /// Inbox names with any row still parked in `later/` (scheduled, not yet
@@ -1361,6 +1411,10 @@ impl Mailroom {
     /// cannot settle its own rows, and a row stuck in `delivering/` is
     /// invisible to every pending scan, including the dead-session relaunch
     /// pass. Run from the zed-wake tick.
+    /// Issue 1284: also requeues scheduled wakes (`deliver_at` set) claimed
+    /// into `cur/` longer than [`CLAIMED_WAKE_STALE`] ago — the plain-claim
+    /// black hole (witness `01a29885` sat claimed in `katgpt-rs-3b/cur/`
+    /// for days past its due, invisible to every scan, never rendered).
     pub fn recover_orphaned_deliveries(&self) -> usize {
         let mut recovered = 0;
         let Ok(inboxes) = fs::read_dir(self.home.join("inbox")) else {
@@ -1397,7 +1451,71 @@ impl Mailroom {
                 }
             }
         }
+        recovered += self.requeue_stale_claimed_wakes();
         recovered
+    }
+
+    /// Issue 1284: scheduled wakes claimed into `cur/` and abandoned there —
+    /// every other spool state is scanned or recovered, but `cur/` is the
+    /// delivered-pile, so a row claimed by a process that died before
+    /// rendering it (a `recv`, a hook fallback, the pre-i150 waiter) used to
+    /// sit forever. Past the stale threshold the wake re-queues loudly: it
+    /// re-enters `new/`, visible to every scan, and the claim re-stamps on
+    /// redelivery so the heartbeat stays bounded at one line per stale day.
+    fn requeue_stale_claimed_wakes(&self) -> usize {
+        let mut requeued = 0;
+        let Ok(inboxes) = fs::read_dir(self.home.join("inbox")) else {
+            return requeued;
+        };
+        for inbox in inboxes.flatten() {
+            let inbox = inbox.path();
+            let Ok(rows) = fs::read_dir(inbox.join("cur")) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let path = row.path();
+                if path.extension().is_none_or(|extension| extension != "json") {
+                    continue;
+                }
+                let stale = path
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|claimed| SystemTime::now().duration_since(claimed).ok())
+                    .is_some_and(|age| age >= CLAIMED_WAKE_STALE);
+                if !stale {
+                    continue;
+                }
+                let Ok(envelope) = read_envelope(&path) else {
+                    continue;
+                };
+                if envelope.deliver_at.is_none() {
+                    continue;
+                }
+                let file_name = row.file_name();
+                let Some(file_name) = file_name.to_str() else {
+                    continue;
+                };
+                match fs::rename(&path, inbox.join("new").join(file_name)) {
+                    Ok(()) => {
+                        eprintln!(
+                            "agent-mail: claimed-not-delivered scheduled wake {} in {}: \
+                             claimed past {}h with no delivery; back to new/",
+                            envelope.id,
+                            inbox.display(),
+                            CLAIMED_WAKE_STALE.as_secs() / 3600
+                        );
+                        requeued += 1;
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => eprintln!(
+                        "agent-mail: requeueing {} failed: {error}",
+                        path.display()
+                    ),
+                }
+            }
+        }
+        requeued
     }
 
     pub fn compose(
@@ -2360,6 +2478,19 @@ fn transcript_shows(transcript: &str, mail_id: &str) -> bool {
 fn read_envelope(path: &Path) -> Result<Envelope> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Every file path in one directory, sorted by name; missing directory reads
+/// as empty (the spool dirs are created lazily).
+fn list_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    paths
 }
 
 /// Read envelopes, skipping rows that fail to parse with a loud line each:
@@ -3699,6 +3830,147 @@ mod tests {
         assert_eq!(room.recover_orphaned_deliveries(), 1);
         assert!(orphan_path.exists());
         assert!(!orphan_spooled.exists());
+    }
+
+    /// Issue 1284: `scheduled` is the delivery-ack view — armed rows render
+    /// as mail, and claimed-but-unconfirmed / dead-lettered wakes are named
+    /// state rows instead of vanishing. Ordinary claimed mail is not a wake
+    /// and stays out of the view.
+    #[test]
+    fn scheduled_states_name_the_claimed_and_dead_wakes() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let inbox = dir.path().join("inbox").join("sleeper");
+        // Scheduled rows land in later/; grab each row by id from wherever
+        // the spool put it.
+        let row_of = |id: &str| {
+            let mut hit = None;
+            for sub in ["new", "later"] {
+                for entry in fs::read_dir(inbox.join(sub)).unwrap().flatten() {
+                    if entry.file_name().to_string_lossy().contains(id) {
+                        hit = Some(entry.path());
+                    }
+                }
+            }
+            hit.expect("the row exists in the spool")
+        };
+        let move_to = |sub: &str, id: &str| {
+            let from = row_of(id);
+            fs::create_dir_all(inbox.join(sub)).unwrap();
+            let file_name = from.file_name().unwrap().to_owned();
+            fs::rename(&from, inbox.join(sub).join(file_name)).unwrap();
+        };
+        let send_wake = |body: &str| {
+            let mut envelope = room
+                .compose(&Address::parse("sleeper").unwrap(), "me", body.into(), None)
+                .unwrap();
+            envelope.deliver_at = Some("2030-01-01T00:00:00Z".into());
+            room.send(&envelope).unwrap();
+            envelope
+        };
+        let armed = send_wake("future wake");
+        let mut claimed = send_wake("claimed wake");
+        claimed.deliver_at = Some("2026-12-21T16:30:00Z".into());
+        // Simulate the plain-claim black hole: a scheduled row sitting in
+        // cur/ (witness 01a29885), plus one a waiter still holds, plus one
+        // dead-lettered, beside an ordinary claimed message.
+        move_to("cur", &claimed.id);
+        let held = send_wake("held wake");
+        move_to("delivering", &held.id);
+        let dead = send_wake("dead wake");
+        move_to("dead", &dead.id);
+        let ordinary = room
+            .compose(&Address::parse("sleeper").unwrap(), "me", "not a wake".into(), None)
+            .unwrap();
+        room.send(&ordinary).unwrap();
+        move_to("cur", &ordinary.id);
+
+        let states = room.scheduled_states(&["sleeper".to_string()]);
+        assert_eq!(states.armed, vec![armed]);
+        let claimed_ids: Vec<&str> = states.claimed.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(claimed_ids, vec![claimed.id.as_str(), held.id.as_str()]);
+        assert_eq!(states.dead, vec![dead]);
+    }
+
+    /// Issue 1284: a scheduled wake claimed into `cur/` and abandoned past
+    /// the stale threshold re-queues loudly instead of sitting forever (the
+    /// witness wake `01a29885` sat claimed for days past its due). Fresh
+    /// claims and ordinary claimed mail stay put.
+    #[test]
+    fn a_stale_claimed_wake_requeues_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let send_wake = |body: &str| {
+            let mut envelope = room
+                .compose(
+                    &Address::parse("sleeper").unwrap(),
+                    "me",
+                    body.into(),
+                    None,
+                )
+                .unwrap();
+            envelope.deliver_at = Some("2026-12-21T16:30:00Z".into());
+            room.send(&envelope).unwrap();
+            envelope.id
+        };
+        let inbox = dir.path().join("inbox").join("sleeper");
+        let row_of = |id: &str| {
+            let mut hit = None;
+            for sub in ["new", "later", "cur"] {
+                for entry in fs::read_dir(inbox.join(sub)).unwrap().flatten() {
+                    if entry.file_name().to_string_lossy().contains(id) {
+                        hit = Some(entry.path());
+                    }
+                }
+            }
+            hit.expect("the row exists in the spool")
+        };
+        let move_to_cur = |id: &str| {
+            let from = row_of(id);
+            fs::create_dir_all(inbox.join("cur")).unwrap();
+            let file_name = from.file_name().unwrap().to_owned();
+            fs::rename(&from, inbox.join("cur").join(file_name)).unwrap();
+        };
+        let stale = send_wake("stale claimed wake");
+        move_to_cur(&stale);
+        let fresh = send_wake("fresh claimed wake");
+        move_to_cur(&fresh);
+        let ordinary = room
+            .compose(&Address::parse("sleeper").unwrap(), "me", "not a wake".into(), None)
+            .unwrap();
+        room.send(&ordinary).unwrap();
+        fs::rename(
+            inbox.join("new").join(format!("{}.json", ordinary.id)),
+            inbox.join("cur").join(format!("{}.json", ordinary.id)),
+        )
+        .unwrap();
+        let backdate = |path: &Path, age: Duration| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+        let stale_cur = row_of(&stale);
+        let stale_cur = inbox
+            .join("cur")
+            .join(stale_cur.file_name().unwrap());
+        let ordinary_cur = inbox.join("cur").join(format!("{}.json", ordinary.id));
+        backdate(&stale_cur, CLAIMED_WAKE_STALE * 2);
+        backdate(&ordinary_cur, CLAIMED_WAKE_STALE * 2);
+
+        assert_eq!(room.recover_orphaned_deliveries(), 1);
+        let requeued = row_of(&stale);
+        assert!(
+            requeued.parent() == Some(inbox.join("new").as_path()),
+            "the stale claimed wake is back in new/, visible to every scan"
+        );
+        assert!(row_of(&fresh).parent() == Some(inbox.join("cur").as_path()), "a fresh claim is not touched");
+        assert!(
+            ordinary_cur.exists(),
+            "ordinary claimed mail is never requeued"
+        );
     }
 
     /// Issue 150: an old 2-hex alias that another live session now holds

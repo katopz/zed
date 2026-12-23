@@ -254,6 +254,28 @@ fn run(args: Vec<String>) -> Result<i32> {
                     _ => {}
                 }
             }
+            if command == "scheduled" {
+                // Issue 1284: the delivery-ack view. Armed rows render as
+                // mail; claimed-unconfirmed and dead-lettered wakes print as
+                // labeled state rows — a claimed wake the renderer never
+                // touched is the silent-vanish class, and it must be
+                // greppable here, not just on disk.
+                let states = room.scheduled_states(&names);
+                for envelope in &states.claimed {
+                    println!(
+                        "claimed-unconfirmed {} due {} (a claimer holds it; no delivery ack)",
+                        envelope.id,
+                        envelope.deliver_at.as_deref().unwrap_or("?")
+                    );
+                }
+                for envelope in &states.dead {
+                    println!(
+                        "dead-lettered {} due {} (recoverable in the inbox's dead/)",
+                        envelope.id,
+                        envelope.deliver_at.as_deref().unwrap_or("?")
+                    );
+                }
+            }
             match mail.is_empty() {
                 true => println!("no mail"),
                 false => print!("{}", render(&mail, self_name.as_deref())),
