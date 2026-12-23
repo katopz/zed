@@ -275,7 +275,7 @@ pub struct JobSpec {
     /// `lib@sha2,render@sha3` (issue 095): pin every sibling the primary's
     /// path deps reach, instead of building against their live checkouts.
     /// Needs `worktree`. The primary AND each sibling are worktree-added under
-    /// ONE per-job root as `<root>/<repo>` (`<repo parent>/.agent-mail-mirror-<id8>`),
+    /// ONE per-job root as `<root>/<repo>` (`<repo parent>/.agent-mail-mirror-<id>`),
     /// so `../lib` resolves to the mirrored `lib`, never to a live tree. The
     /// job's cwd is the ROOT: `cd <repo>` works from it, and `--cwd DIR` joins
     /// under the root. `CARGO_TARGET_DIR` is the primary's `<worktree>.target`;

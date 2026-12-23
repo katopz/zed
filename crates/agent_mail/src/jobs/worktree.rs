@@ -328,7 +328,13 @@ impl Mailroom {
                 .with_context(|| format!("repo {name} not found under the git roots"))
         };
         let repo_path = find_repo(repo)?;
-        let id8: String = spec.id.chars().take(8).collect();
+        // UUIDv7 prefixes repeat across a batch. Keep the entire identifier
+        // and validate it before using it as part of a path component.
+        let id = &spec.id;
+        anyhow::ensure!(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid worktree job id"
+        );
         // Issue 087: fleet repos resolve siblings by relative path
         // (`../seal-std`, `../../riir-shader`), which resolve against the
         // worktree's location — under the temp dir there are no siblings.
@@ -341,11 +347,11 @@ impl Mailroom {
         let repo_parent = repo_path.parent().context("repo parent")?;
         let root = match siblings.is_empty() {
             true => None,
-            false => Some(repo_parent.join(format!(".agent-mail-mirror-{id8}"))),
+            false => Some(repo_parent.join(format!(".agent-mail-mirror-{id}"))),
         };
         let worktree_path = |name: &str| match &root {
             Some(root) => root.join(name),
-            None => repo_parent.join(format!("{name}-job-{id8}")),
+            None => repo_parent.join(format!("{name}-job-{id}")),
         };
         let primary_path = worktree_path(repo);
         anyhow::ensure!(
@@ -565,7 +571,7 @@ mod tests {
         assert_eq!(worktree.path.parent().unwrap(), git_root);
         assert_eq!(
             worktree.path.file_name().unwrap().to_string_lossy(),
-            format!("app-job-{}", spec.id.chars().take(8).collect::<String>())
+            format!("app-job-{}", spec.id)
         );
         // The sibling-safe property: `../lib` FROM the worktree resolves to
         // the real checkout — the two-repo shape the %TEMP% placement broke.
@@ -577,10 +583,7 @@ mod tests {
         // The dot-safety of the target dir: appended, not extension-rewritten.
         assert_eq!(
             worktree.target_dir(),
-            git_root.join(format!(
-                "app-job-{}.target",
-                spec.id.chars().take(8).collect::<String>()
-            ))
+            git_root.join(format!("app-job-{}.target", spec.id))
         );
         // Cleanup contract: the worktree and its target dir are gone.
         room.cleanup_worktree(Some(&worktree));
@@ -598,7 +601,7 @@ mod tests {
         let mut spec = job("01clh000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{sha}"));
         // Debris from a crashed run occupies the spot this job would take.
-        fs::create_dir_all(git_root.join("app-job-01clh000")).unwrap();
+        fs::create_dir_all(git_root.join(format!("app-job-{}", spec.id))).unwrap();
         let error = room
             .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
             .expect_err("a clash must refuse");
@@ -672,8 +675,8 @@ mod tests {
         let mut spec = job("01mir000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{}", fixture.app_sha));
         spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
-        let id8: String = spec.id.chars().take(8).collect();
-        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+        let id = &spec.id;
+        let root = git_root.join(format!(".agent-mail-mirror-{id}"));
 
         let (cwd, checkout) = room
             .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
@@ -690,7 +693,7 @@ mod tests {
         assert_eq!(sibling.path, root.join("lib"));
         assert_eq!(sibling.repo, git_root.join("lib"));
         assert!(
-            !git_root.join("app-job-01mir000").exists(),
+            !git_root.join(format!("app-job-{}", spec.id)).exists(),
             "no beside-repo worktree"
         );
         // The isolation property: `../lib` FROM the primary resolves to the
@@ -764,8 +767,8 @@ mod tests {
         let mut spec = job("01und000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{}", fixture.app_sha));
         spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
-        let id8: String = spec.id.chars().take(8).collect();
-        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+        let id = &spec.id;
+        let root = git_root.join(format!(".agent-mail-mirror-{id}"));
 
         let error = room
             .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
@@ -812,7 +815,9 @@ mod tests {
             "{error:#}"
         );
         assert!(
-            !git_root.join(".agent-mail-mirror-01esc0000").exists(),
+            !git_root
+                .join(format!(".agent-mail-mirror-{}", spec.id))
+                .exists(),
             "rolled back"
         );
     }
@@ -831,8 +836,8 @@ mod tests {
             "lib@{},render@{}",
             fixture.lib_sha, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
         ));
-        let id8: String = spec.id.chars().take(8).collect();
-        let root = git_root.join(format!(".agent-mail-mirror-{id8}"));
+        let id = &spec.id;
+        let root = git_root.join(format!(".agent-mail-mirror-{id}"));
 
         let error = room
             .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
@@ -857,6 +862,36 @@ mod tests {
     }
 
     #[test]
+    fn jobs_with_the_same_timestamp_can_overlap_in_both_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let roots = [dir.path().join("gitroot")];
+        let fixture = mirror_repo_fixture(&roots[0], "");
+        for mirror in [None, Some(format!("lib@{}", fixture.lib_sha))] {
+            let prepare = |id| {
+                let mut spec = job(id, Lane::Shared, 0.0);
+                spec.worktree = Some(if mirror.is_some() {
+                    format!("app@{}", fixture.app_sha)
+                } else {
+                    format!("lib@{}", fixture.lib_sha)
+                });
+                spec.mirror = mirror.clone();
+                room.prepare_worktree_under(&spec, &roots)
+                    .unwrap()
+                    .1
+                    .unwrap()
+            };
+            let a = prepare("01a2a156-5af8-7033-8643-512161ef17d9");
+            let b = prepare("01a2a156-5af8-7033-8643-512161ef17da");
+            assert_ne!(a.path, b.path);
+            room.cleanup_worktree(Some(&a));
+            assert!(b.path.join(".git").is_file());
+            room.cleanup_worktree(Some(&b));
+            assert_eq!(registered_worktrees(&roots[0].join("app")).len(), 1);
+        }
+    }
+
+    #[test]
     fn a_mirror_root_clash_refuses_instead_of_building_into_debris() {
         let dir = tempfile::tempdir().unwrap();
         let room = Mailroom::new(dir.path().to_path_buf());
@@ -866,7 +901,7 @@ mod tests {
         spec.worktree = Some(format!("app@{}", fixture.app_sha));
         spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
         // Debris from a crashed run occupies the root this job would take.
-        fs::create_dir_all(git_root.join(".agent-mail-mirror-01mcl000")).unwrap();
+        fs::create_dir_all(git_root.join(format!(".agent-mail-mirror-{}", spec.id))).unwrap();
         let error = room
             .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
             .expect_err("a clash must refuse");
