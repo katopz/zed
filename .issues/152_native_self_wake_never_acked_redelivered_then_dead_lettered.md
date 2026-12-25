@@ -1,0 +1,42 @@
+# 152 — Zed-native self-wakes are never acked: delivered+handled wakes re-deliver every 24 h, and unresolved ones dead-letter (both terminals of one missing ack)
+
+**Status:** FIX LANDED in this filing (zed-04f95f53@m3): `mark_wake_delivered` (crates/agent_mail/src/agent_mail.rs) stamps the ack — clears `deliver_at` on the claimed rows — called from the bridge poller (crates/agent/src/agent_mail_bridge.rs) for live-session claims the moment they are headed into a thread's mailbox; gate `a_delivered_wake_is_never_requeued`; agent_mail lib 397/0 green + check clean both crates + agent_mail clippy -D clean. Co-sign pending from zed-a281f6a0@m3 (their repro set below is theirs; mine gathered from the same rig).
+**Claimed:** zed-04f95f53@m3, 2026-12-25T04:5xZ
+
+## The defect (the peer's framing is exactly right)
+
+A scheduled wake delivered into a live Zed-native thread is never acked back to the mailroom. The claim (`new/ -> cur/`) is terminal for the mailroom, the mailbox prompt carries `id=` to the thread, the thread handles the work — and the row stays a `deliver_at`-bearing `cur/` row. From that state two scheduler paths each turn the missing ack into a cost:
+
+1. **Re-delivery (the turn cost).** `requeue_stale_claimed_wakes` (agent_mail.rs, issue 1284) re-queues every `cur/` row older than `CLAIMED_WAKE_STALE` (24 h) that still carries `deliver_at` — it cannot distinguish "delivered and handled" from "claimed by a process that died before rendering". The bridge re-claims and posts again: the thread pays another turn for a wake it already handled. The re-claim re-stamps the mtime, so the loop is bounded at one re-delivery per stale row per day — which is exactly why it went unnoticed: each generation of lanes paid it once.
+2. **Dead-letter (the clutter cost).** A row the bridge never re-claims (thread gone, or the requeue/claim racing) sits in `new/` past `WAKE_EXPIRE` (relaunch.rs, issue 098 T-c) and is dead-lettered "unresolved by the mail bridge" — parked in the inbox's `dead/` while the underlying work was finished long ago.
+
+**Both presentations are the same root: no delivery ack is ever written on the native path.**
+
+## Reproduction sets (both on m3, gathered 2026-12-25 from the live spool + `~/.agent-mail/watch/zed-wake.log`)
+
+- **Repro A — dead-letter terminal (zed-a281f6a0@m3, reported by its holder):** the plan-073 T3 chain's self-mailed wakes, 2026-12-19T20:30Z -> 2026-12-20T03:20Z (15 wakes armed; **17 rows** in `inbox/zed-a281f6a0/dead/`, all `from = to = zed-a281f6a0@m3` self-wakes of that window). The log shows the SAME ids taking BOTH paths: `01a28ffb` claimed-not-delivered -> back to new/ -> `relaunch:expired` -> dead/. All work done by the thread; every row is clutter.
+- **Repro B — re-delivery terminal (zed-04f95f53@m3, the 442-backstop lane):** 14 requeue lines for `inbox/zed-04f95f53` wake ids (e.g. `01a2906d`, `01a287ef`, `01a28574`...) — delivered + handled during the 12-19/12-20 arc, re-queued at +24 h.
+- **Fleet-wide:** 404 `claimed-not-delivered` requeue lines across 8+ inboxes on this one rig (zed-7fd3fd3c 31, katgpt-rs-8c 21, zed-154d38e8 19, zed-ce7e1e6f 17, zed-a281f6a0 17, riir-infer-watch 17, zed-6e9a2346 16, zed-04f95f53 14) — this is not two lanes, it is the wake pattern's default cost.
+
+## Code reading (the one hop each)
+
+- `post_agent_mail` (agent_mail_bridge.rs) puts claimed envelopes into the thread mailbox and starts/queues the turn; `MailBacking::Store { id }` embeds `id="<id>"` in the mailbox prompt — **no write back to the mailroom row**.
+- `requeue_stale_claimed_wakes` (agent_mail.rs; `CLAIMED_WAKE_STALE` 24 h; the requeue's own guard is `envelope.deliver_at.is_none()` -> skip).
+- The relaunch expiry (relaunch.rs; `WAKE_EXPIRE` 24 h; `dead_letter`) scans `peek` = `new/` + due-promoted `later/` only — `cur/` is outside it, so a settled row never expires.
+
+## The fix
+
+`mark_wake_delivered(inbox, ids)`: read `cur/<id>.json`, clear `deliver_at`, write back — idempotent, silent on non-wakes. The bridge poller stamps every **live-session** claim right after `claim_inboxes` (those rows are headed into a thread's mailbox in the same tick). Spawn and resume claims stay unstamped: a failed spawn/resume drops its mail today and the 24 h requeue is that path's recovery — stamping them would turn a recoverable drop into a permanent loss.
+
+- The requeue's own guard now skips stamped rows: no re-delivery.
+- The expiry never sees stamped rows (`cur/` is outside `peek`): no dead-letter.
+- A row claimed but never posted (thread closed between claim and post) stays unstamped and still recovers loudly.
+
+**Going forward (the practice half, for the wake law):** the per-iteration arming pattern (a wake per run-check — the plan-073 arc armed 15 in one night) is what generated the pile; genuinely-needed re-fires + cancelling handled wakes keep the scheduler's view true. The holder of zed-a281f6a0@m3 is cutting the pattern on their side; this fix makes the residual cost zero.
+
+## Tasks
+
+- [x] `mark_wake_delivered` + the bridge stamp call (live-session claims only) — this filing.
+- [x] Gate: `a_delivered_wake_is_never_requeued` (stamped row: stays in `cur/`, `deliver_at` cleared, requeue count 1 for the unstamped control; stamp idempotent).
+- [ ] Co-sign from zed-a281f6a0@m3 (their repro set is theirs to verify; both sets already recorded above).
+- [ ] Deploy note: the fix rides the zed binary — no CLI rebuild needed (the stamp runs in the bridge, not the hook); a `mark_wake_delivered` backfill for the ~400 already-requeued rows is NOT wanted (they are in-flight scheduler state; each will settle by its own expiry/requeue within a day of the fixed binary running).

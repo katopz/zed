@@ -1518,6 +1518,59 @@ impl Mailroom {
         requeued
     }
 
+    /// Issue 152: write the delivery ack on claimed scheduled wakes. The
+    /// native bridge claims a due wake into `cur/` and posts it into the
+    /// thread's mailbox in the same tick, but nothing recorded the delivery —
+    /// so a handled wake stayed a `deliver_at`-bearing `cur/` row, which
+    /// reads identical to the plain-claim black hole (issue 1284):
+    /// [`Self::requeue_stale_claimed_wakes`] re-queued it every
+    /// [`CLAIMED_WAKE_STALE`] (the thread paid another turn for a wake it
+    /// already handled — 404 rig-wide requeue lines measured 2026-12-25), and
+    /// a row the bridge never re-claimed was dead-lettered by the relaunch
+    /// expiry as "unresolved by the mail bridge" (issue 098 T-c) despite the
+    /// work being done. Clearing `deliver_at` is the ack: the requeue's own
+    /// guard skips the row, and the expiry scans `new/`/`later/` only, never
+    /// `cur/`. Idempotent and silent on rows that are not wakes (no
+    /// `deliver_at`) or no longer in `cur/`.
+    pub fn mark_wake_delivered(&self, inbox: &str, ids: &[String]) -> usize {
+        let mut stamped = 0;
+        for id in ids {
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let path = self.inbox(inbox).join("cur").join(format!("{id}.json"));
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(mut envelope) = serde_json::from_slice::<Envelope>(&bytes) else {
+                eprintln!(
+                    "agent-mail: unreadable claimed wake {} in {inbox}: skipping the ack stamp",
+                    path.display()
+                );
+                continue;
+            };
+            if envelope.deliver_at.is_none() {
+                continue;
+            }
+            envelope.deliver_at = None;
+            let serialized = match serde_json::to_vec(&envelope) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    eprintln!("agent-mail: stamping delivered wake {id} in {inbox} failed: {error}");
+                    continue;
+                }
+            };
+            match fs::write(&path, serialized) {
+                Ok(()) => stamped += 1,
+                Err(error) => {
+                    eprintln!("agent-mail: stamping delivered wake {id} in {inbox} failed: {error}")
+                }
+            }
+        }
+        stamped
+    }
+
     pub fn compose(
         &self,
         to: &Address,
@@ -3970,6 +4023,96 @@ mod tests {
         assert!(
             ordinary_cur.exists(),
             "ordinary claimed mail is never requeued"
+        );
+    }
+
+    /// Issue 152: a claimed wake the bridge stamped as delivered is never
+    /// re-queued — the ack (clearing `deliver_at`) is what separates a
+    /// handled wake from the plain-claim black hole. The stamped row keeps
+    /// its id and stays in `cur/`.
+    #[test]
+    fn a_delivered_wake_is_never_requeued() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let send_wake = |body: &str| {
+            let mut envelope = room
+                .compose(
+                    &Address::parse("sleeper").unwrap(),
+                    "me",
+                    body.into(),
+                    None,
+                )
+                .unwrap();
+            envelope.deliver_at = Some("2026-12-21T16:30:00Z".into());
+            room.send(&envelope).unwrap();
+            envelope.id
+        };
+        let inbox = dir.path().join("inbox").join("sleeper");
+        let row_of = |id: &str| {
+            let mut hit = None;
+            for sub in ["new", "later", "cur"] {
+                for entry in fs::read_dir(inbox.join(sub)).unwrap().flatten() {
+                    if entry.file_name().to_string_lossy().contains(id) {
+                        hit = Some(entry.path());
+                    }
+                }
+            }
+            hit.expect("the row exists in the spool")
+        };
+        let handled = send_wake("handled wake");
+        let abandoned = send_wake("abandoned wake");
+        for id in [&handled, &abandoned] {
+            let from = row_of(id);
+            fs::create_dir_all(inbox.join("cur")).unwrap();
+            let file_name = from.file_name().unwrap().to_owned();
+            fs::rename(&from, inbox.join("cur").join(file_name)).unwrap();
+        }
+        let backdate = |path: &Path, age: Duration| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+        for id in [&handled, &abandoned] {
+            backdate(
+                &inbox.join("cur").join(format!("{id}.json")),
+                CLAIMED_WAKE_STALE * 2,
+            );
+        }
+        // The bridge posts both rows into a live thread's mailbox: stamp the
+        // ack on the handled one only.
+        assert_eq!(
+            room.mark_wake_delivered("sleeper", &[handled.clone()]),
+            1,
+            "the stamp writes once"
+        );
+        assert_eq!(
+            room.mark_wake_delivered("sleeper", &[handled.clone()]),
+            0,
+            "the stamp is idempotent"
+        );
+        let stamped = serde_json::from_slice::<Envelope>(
+            &fs::read(inbox.join("cur").join(format!("{handled}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            stamped.deliver_at.is_none(),
+            "the ack cleared the wake's due time"
+        );
+        assert_eq!(
+            room.recover_orphaned_deliveries(),
+            1,
+            "only the unstamped wake requeues"
+        );
+        assert!(
+            row_of(&handled).parent() == Some(inbox.join("cur").as_path()),
+            "the handled wake stays in cur/, off every recovery scan"
+        );
+        assert!(
+            row_of(&abandoned).parent() == Some(inbox.join("new").as_path()),
+            "the abandoned wake still recovers loudly"
         );
     }
 

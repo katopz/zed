@@ -1011,6 +1011,36 @@ impl AgentMailState {
                             mail.len()
                         );
                     }
+                    // Issue 152: the delivery ack. These rows are headed into a
+                    // live thread's mailbox this tick; without the stamp they
+                    // re-queue at CLAIMED_WAKE_STALE (another turn for handled
+                    // work) and expire dead-lettered if a re-claim is missed.
+                    // Spawn and resume claims stay unstamped: a failed spawn or
+                    // resume drops its mail today and re-claims on the next
+                    // pass — the requeue is that path's recovery.
+                    if !claimed.is_empty() {
+                        let stamp_rows: Vec<(String, Vec<String>)> = claimed
+                            .iter()
+                            .filter_map(|(session_id, mail)| {
+                                let inbox = inbox_by_session.get(session_id)?;
+                                let ids: Vec<String> = mail
+                                    .iter()
+                                    .filter(|envelope| envelope.deliver_at.is_some())
+                                    .map(|envelope| envelope.id.clone())
+                                    .collect();
+                                (!ids.is_empty()).then(|| (inbox.clone(), ids))
+                            })
+                            .collect();
+                        if !stamp_rows.is_empty() {
+                            let mailroom = mailroom.clone();
+                            cx.background_spawn(async move {
+                                for (inbox, ids) in stamp_rows {
+                                    mailroom.mark_wake_delivered(&inbox, &ids);
+                                }
+                            })
+                            .detach();
+                        }
+                    }
                     let claimed_spawns = if spawn_targets.is_empty() {
                         Vec::new()
                     } else {
