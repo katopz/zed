@@ -4084,12 +4084,12 @@ mod tests {
         // The bridge posts both rows into a live thread's mailbox: stamp the
         // ack on the handled one only.
         assert_eq!(
-            room.mark_wake_delivered("sleeper", &[handled.clone()]),
+            room.mark_wake_delivered("sleeper", std::slice::from_ref(&handled)),
             1,
             "the stamp writes once"
         );
         assert_eq!(
-            room.mark_wake_delivered("sleeper", &[handled.clone()]),
+            room.mark_wake_delivered("sleeper", std::slice::from_ref(&handled)),
             0,
             "the stamp is idempotent"
         );

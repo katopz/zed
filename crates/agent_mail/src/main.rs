@@ -852,7 +852,14 @@ fn run(args: Vec<String>) -> Result<i32> {
             Ok(0)
         }
         Some("version") => {
-            println!("agent-mail {}", env!("CARGO_PKG_VERSION"));
+            // The commit stamp decides "is this bin current" fleet-wide; a
+            // build outside a git tree (or a tarball) ships an empty stamp.
+            match option_env!("AGENT_MAIL_BUILD_COMMIT") {
+                Some(commit) if !commit.is_empty() => {
+                    println!("agent-mail {} ({commit})", env!("CARGO_PKG_VERSION"));
+                }
+                _ => println!("agent-mail {}", env!("CARGO_PKG_VERSION")),
+            }
             Ok(0)
         }
         _ => {
