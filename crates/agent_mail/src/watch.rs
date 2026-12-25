@@ -182,6 +182,12 @@ struct WatchState {
     /// Empty until the boss lane's first tick on this rig.
     #[serde(default)]
     snapshot: Option<WorkSnapshot>,
+    /// The rig the last tick's election picked for the boss lane (issue 151);
+    /// `Some(this rig)` on the acting boss. Reported in the beat so a probe
+    /// verifies the fleet converged on one boss. `None` before the first
+    /// election ran here.
+    #[serde(default)]
+    leader: Option<String>,
 }
 
 /// The queue as the boss saw it at one tick (issue 091).
@@ -657,6 +663,9 @@ pub struct BossStatus {
     /// The queue the boss judged at its last tick; `None` until the boss lane
     /// has run here once.
     pub snapshot: Option<WorkSnapshot>,
+    /// The rig the last tick's election picked to run the boss lane (issue
+    /// 151); `None` before the first election ran here.
+    pub leader: Option<String>,
 }
 
 /// A unix-millisecond timestamp as a local RFC 3339 string (what the rig
@@ -693,11 +702,12 @@ fn boss_status(
     };
     let mut incidents: Vec<TrackedIncident> = Vec::new();
     let mut actions: Vec<BossAction> = Vec::new();
-    let (mut last_tick, mut ticks, mut snapshot) = (String::new(), 0, None);
+    let (mut last_tick, mut ticks, mut snapshot, mut leader) = (String::new(), 0, None, None);
     if let Some(state) = state {
         last_tick = local_clock(state.last_tick_ms);
         ticks = state.ticks;
         snapshot = state.snapshot.clone();
+        leader = state.leader.clone();
         actions = state.actions.iter().rev().cloned().collect();
         for (fingerprint, entry) in &state.incidents {
             incidents.push(TrackedIncident {
@@ -729,6 +739,7 @@ fn boss_status(
         incidents,
         actions,
         snapshot,
+        leader,
     }
 }
 
@@ -757,6 +768,13 @@ pub struct BossBeat {
     /// The queue the boss judged at its last tick; `None` until the boss lane
     /// has run there once.
     pub snapshot: Option<WorkSnapshot>,
+    /// Who that rig's last tick elected for the boss lane (issue 151): the
+    /// self-claim of the acting boss, the leader's name on a follower,
+    /// absent on an agent-mail too old to elect. Candidacy ignores it — the
+    /// election needs only `enabled` and a live heartbeat, so old and new
+    /// binaries elect identically; it is how the fleet *verifies* one boss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
 }
 
 impl BossBeat {
@@ -767,8 +785,39 @@ impl BossBeat {
             heartbeat: status.heartbeat,
             ticks: status.ticks,
             snapshot: status.snapshot.clone(),
+            leader: status.leader.clone(),
         }
     }
+}
+
+/// Who runs the boss lane (issue 151): the highest-ranked rig whose watchdog
+/// is demonstrably alive, elected from the beats the probes bring home. A
+/// pure function of shared facts, so every rig converges on the same leader
+/// with no vote and no extra round-trips. Rank: the designated orchestrator
+/// first, then `runner` rigs, then the other job rigs, then rigs that take
+/// no jobs by name (they travel; the owner's laptop leads only when nothing
+/// else is alive). `None` when no rig is eligible — every boss is switched
+/// off or dead, and the lane is intentionally down.
+fn elect_leader<'a>(
+    beats: impl IntoIterator<Item = (&'a str, Option<&'a BossBeat>)>,
+    rigs: &crate::Rigs,
+) -> Option<String> {
+    let orchestrator = rigs.orchestrator.as_deref();
+    beats
+        .into_iter()
+        .filter_map(|(name, beat)| {
+            let beat = beat?;
+            (beat.enabled && matches!(beat.heartbeat, Heartbeat::Alive { .. })).then(|| {
+                (
+                    Some(name) != orchestrator,
+                    rigs.rigs.get(name).and_then(|rig| rig.role.as_deref()) != Some("runner"),
+                    rigs.rigs.get(name).is_some_and(|rig| !rig.accepts_jobs),
+                    name.to_string(),
+                )
+            })
+        })
+        .min()
+        .map(|(_, _, _, name)| name)
 }
 
 /// Called by Zed's auto_prompt whenever it handles a stopped thread that has
@@ -809,6 +858,10 @@ pub fn release_auto_prompt_owned(session_id: &str) -> std::io::Result<()> {
 #[derive(Debug, Default)]
 pub struct TickReport {
     pub ran: bool,
+    /// The rig this tick's election picked for the boss lane (issue 151);
+    /// `None` when no rig is eligible. `Some(this rig)` ran the lane,
+    /// `Some(other)` stood this tick down.
+    pub leader: Option<String>,
     pub events: usize,
     pub incidents: usize,
     pub woke: usize,
@@ -858,6 +911,50 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         .collect();
     let rigs = mailroom.rigs()?;
     let results = rig::status(mailroom, &[])?;
+
+    // One boss at a time (issue 151): every tick elects from the beats the
+    // probes just brought home, and only the elected rig acts — the others
+    // keep their heartbeat fresh and stand down, so the fleet converges on
+    // one boss whether every box is up or only one is. This rig is alive by
+    // construction (it is executing a tick), so its own candidacy rides on
+    // the boss switch alone and never on the cached probe's heartbeat: a
+    // fresh install has no tick history yet and must still be able to start.
+    let self_beat = config.boss.then(|| BossBeat {
+        enabled: true,
+        interval_minutes: config.interval_minutes,
+        heartbeat: Heartbeat::Alive { age_min: 0 },
+        ticks: 0,
+        snapshot: None,
+        leader: None,
+    });
+    let leader = elect_leader(
+        std::iter::once((rigs.self_rig.as_str(), self_beat.as_ref())).chain(
+            results.iter().filter_map(|(name, outcome, _)| {
+                let probe = outcome.as_ref().ok()?;
+                (name != &rigs.self_rig).then(|| (name.as_str(), probe.boss.as_ref()))
+            }),
+        ),
+        &rigs,
+    );
+    state.leader = leader.clone();
+    if leader.as_deref() != Some(rigs.self_rig.as_str()) {
+        // Stood down: the elected leader acts; this tick only keeps the
+        // heartbeat fresh so the others keep this rig in their election.
+        state.last_tick_ms = now;
+        state.ticks = state.ticks.saturating_add(1);
+        write_state(&state_path, &state)?;
+        eprintln!(
+            "[watch] stood down: the boss lane runs on {}",
+            leader
+                .as_deref()
+                .unwrap_or("no eligible rig (every boss is off or dead)")
+        );
+        return Ok(TickReport {
+            ran: true,
+            leader,
+            ..TickReport::default()
+        });
+    }
     let mut incidents = detect(&results, &rigs, &events, interval_ms);
     // Issue 086: drift is mostly stale clones, which a sync fixes with no
     // tokens; the incident only reaches an agent if it outlives DRIFT_TICKS,

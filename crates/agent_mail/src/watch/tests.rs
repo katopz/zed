@@ -1003,6 +1003,7 @@ fn a_state_file_from_before_the_boss_section_still_decodes() {
     assert_eq!(state.ticks, 0, "no counter was kept: starts at zero");
     assert!(state.actions.is_empty());
     assert!(state.snapshot.is_none());
+    assert_eq!(state.leader, None, "pre-election state elects nobody");
     assert_eq!(state.incidents["boss:queue:riir-ai"].min_ticks, 0);
     assert_eq!(state.incidents["drift"].min_ticks, 0);
     assert_eq!(state.incidents["boss:queue:riir-ai"].rounds, 4);
@@ -1087,6 +1088,7 @@ fn boss_status_reports_the_lane_switch_and_its_queue() {
     let mut state = WatchState {
         last_tick_ms: now.timestamp_millis() - 4 * MINUTE_MS,
         ticks: 512,
+        leader: Some("amo".into()),
         snapshot: Some(WorkSnapshot {
             open_work: BTreeMap::from([
                 ("riir-ai".to_string(), 3),
@@ -1115,6 +1117,7 @@ fn boss_status_reports_the_lane_switch_and_its_queue() {
         "on by default: the owner's watch.json has no boss key"
     );
     assert_eq!(status.ticks, 512);
+    assert_eq!(status.leader.as_deref(), Some("amo"), "the last election");
     assert_eq!(
         status.snapshot.as_ref().map(WorkSnapshot::open_work_total),
         Some(180)
@@ -1167,6 +1170,19 @@ fn boss_status_reports_the_lane_switch_and_its_queue() {
     let json = serde_json::to_value(&beat).unwrap();
     assert_eq!(json["heartbeat"]["alive"]["age_min"], 4);
     assert_eq!(json["snapshot"]["stale_mail_inboxes"], 2);
+    assert_eq!(json["leader"], "amo", "the beat carries who it elected");
+
+    // A rig that has not elected yet (pre-election state) omits the field
+    // entirely, so an old binary reading a new beat and the reverse agree.
+    let mut unelected = state;
+    unelected.leader = None;
+    let beat = BossBeat::from_status(&boss_status(
+        &WatchConfig::default(),
+        Some(&unelected),
+        now,
+    ));
+    let json = serde_json::to_value(&beat).unwrap();
+    assert!(json.get("leader").is_none(), "{}", json.to_string());
 }
 
 #[test]
@@ -1442,8 +1458,119 @@ fn beat(enabled: bool, heartbeat: Heartbeat) -> RigProbe {
         heartbeat,
         ticks: 3,
         snapshot: None,
+        leader: None,
     });
     probe
+}
+
+#[test]
+fn the_election_picks_the_designated_rig_then_runners_then_jobs_then_laptops() {
+    let beat = |enabled, heartbeat| BossBeat {
+        enabled,
+        interval_minutes: 10,
+        heartbeat,
+        ticks: 3,
+        snapshot: None,
+        leader: None,
+    };
+    let rigs: crate::Rigs = serde_json::from_str(
+        r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[],"role":"runner"},
+            "4090":{"ssh":[]},"m3":{"ssh":[],"accepts_jobs":false}}}"#,
+    )
+    .unwrap();
+    let (amo, bmo, r4090, m3) = (
+        beat(true, Heartbeat::Alive { age_min: 3 }),
+        beat(true, Heartbeat::Alive { age_min: 3 }),
+        beat(true, Heartbeat::Alive { age_min: 3 }),
+        beat(true, Heartbeat::Alive { age_min: 3 }),
+    );
+    assert_eq!(
+        elect_leader(
+            [
+                ("amo", Some(&amo)),
+                ("bmo", Some(&bmo)),
+                ("4090", Some(&r4090)),
+                ("m3", Some(&m3))
+            ],
+            &rigs
+        ),
+        Some("amo".to_string()),
+        "the designated orchestrator leads when its watchdog is alive"
+    );
+
+    let stale = beat(true, Heartbeat::Stale { age_min: 47 });
+    assert_eq!(
+        elect_leader(
+            [
+                ("amo", Some(&stale)),
+                ("bmo", Some(&bmo)),
+                ("4090", Some(&r4090)),
+                ("m3", Some(&m3))
+            ],
+            &rigs
+        ),
+        Some("bmo".to_string()),
+        "the runner rig is the first failover"
+    );
+
+    let off = beat(false, Heartbeat::Alive { age_min: 1 });
+    assert_eq!(
+        elect_leader(
+            [
+                ("amo", Some(&stale)),
+                ("bmo", Some(&off)),
+                ("4090", Some(&r4090)),
+                ("m3", Some(&m3))
+            ],
+            &rigs
+        ),
+        Some("4090".to_string()),
+        "a plain job rig outranks a no-jobs laptop"
+    );
+
+    assert_eq!(
+        elect_leader(
+            [
+                ("amo", Some(&stale)),
+                ("bmo", Some(&off)),
+                ("4090", Some(&off)),
+                ("m3", Some(&m3))
+            ],
+            &rigs
+        ),
+        Some("m3".to_string()),
+        "the travelling laptop leads only when nothing else is alive"
+    );
+
+    assert_eq!(
+        elect_leader([("amo", Some(&stale)), ("bmo", Some(&off))], &rigs),
+        None,
+        "every boss off or dead: the lane is intentionally down"
+    );
+
+    let fresh = beat(true, Heartbeat::NeverRan);
+    assert_eq!(
+        elect_leader([("amo", Some(&fresh))], &rigs),
+        None,
+        "a watchdog that never ticked cannot vouch for itself"
+    );
+}
+
+#[test]
+fn a_beat_from_a_pre_election_agent_mail_decodes_without_a_leader() {
+    let old: BossBeat = serde_json::from_str(
+        r#"{"enabled":true,"interval_minutes":10,"heartbeat":{"alive":{"age_min":2}},"ticks":3,"snapshot":null}"#,
+    )
+    .unwrap();
+    assert_eq!(old.leader, None, "the field is absent, not null");
+    let leading = BossBeat {
+        leader: Some("amo".into()),
+        ..old
+    };
+    let json = serde_json::to_value(&leading).unwrap();
+    assert_eq!(json["leader"], "amo");
+    let back: BossBeat = serde_json::from_value(json).unwrap();
+    assert_eq!(back, leading);
 }
 
 #[test]

@@ -737,16 +737,30 @@ fn run(args: Vec<String>) -> Result<i32> {
                 }
                 let report = agent_mail::watch::tick(&room, force)?;
                 if report.ran {
-                    println!(
-                        "{} tick: {} event(s), {} incident(s), {} sent to the orchestrator, {} escalated, {} moved, {} rig sync(s) queued",
-                        chrono::Local::now().format("%Y-%m-%d %H:%M"),
-                        report.events,
-                        report.incidents,
-                        report.woke,
-                        report.escalated,
-                        report.moved,
-                        report.synced
-                    );
+                    let self_rig = room.rigs().ok().map(|rigs| rigs.self_rig);
+                    match report.leader.as_deref() {
+                        // The lane elsewhere (issue 151): this watchdog only
+                        // kept its heartbeat fresh; say so where a human can
+                        // see why it is not acting.
+                        Some(leader) if self_rig.as_deref() != Some(leader) => println!(
+                            "{} stood down: the boss lane runs on {leader}",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M")
+                        ),
+                        None => println!(
+                            "{} stood down: no rig runs the boss lane (every boss is switched off or dead)",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M")
+                        ),
+                        _ => println!(
+                            "{} tick: {} event(s), {} incident(s), {} sent to the orchestrator, {} escalated, {} moved, {} rig sync(s) queued",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M"),
+                            report.events,
+                            report.incidents,
+                            report.woke,
+                            report.escalated,
+                            report.moved,
+                            report.synced
+                        ),
+                    }
                 }
                 Ok(0)
             }

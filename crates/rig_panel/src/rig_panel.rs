@@ -891,7 +891,7 @@ impl RigPanel {
     fn render_boss(&self, cx: &mut Context<Self>) -> AnyElement {
         let home = boss_home(self.rigs.as_ref(), &self.fleet);
         let (state, state_color) = boss_headline(&home, self.boss.as_ref());
-        let alerts = boss_alerts(&home, self.boss.as_ref(), self.rigs.as_ref(), &self.fleet);
+        let alerts = boss_alerts(&home, self.boss.as_ref(), &self.fleet);
         let open = self.boss_open;
         let mut section = v_flex()
             .w_full()
@@ -926,7 +926,12 @@ impl RigPanel {
                     .child(Label::new("Boss").size(LabelSize::Small))
                     .child(Label::new(state).size(LabelSize::XSmall).color(state_color))
                     .child(
-                        Label::new(boss_where(&home, self.boss.as_ref(), self.rigs.as_ref()))
+                        Label::new(boss_where(
+                            &home,
+                            self.boss.as_ref(),
+                            self.rigs.as_ref(),
+                            &self.fleet,
+                        ))
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
@@ -1569,12 +1574,18 @@ fn heartbeat_label(heartbeat: &Heartbeat) -> (String, Color) {
     }
 }
 
-/// `on amo · every 10 min · 512 ticks`: whose lane it is and how it is set up.
-fn boss_where(home: &BossHome, status: Option<&BossStatus>, rigs: Option<&Rigs>) -> String {
+/// `on amo · every 10 min · 512 ticks`, pluralized on both nouns; on a
+/// failover it names the rig actually acting (`· bmo acting`, issue 151).
+fn boss_where(
+    home: &BossHome,
+    status: Option<&BossStatus>,
+    rigs: Option<&Rigs>,
+    fleet: &Fleet,
+) -> String {
     let cadence = |rig: &str, interval_minutes: u64, ticks: u64| {
         format!("lane on {rig} · every {interval_minutes} min · {ticks} ticks")
     };
-    match home {
+    let mut where_is_it = match home {
         BossHome::Local => {
             let self_rig = rigs
                 .map(|rigs| rigs.self_rig.as_str())
@@ -1588,35 +1599,70 @@ fn boss_where(home: &BossHome, status: Option<&BossStatus>, rigs: Option<&Rigs>)
             Some(beat) => cadence(rig, beat.interval_minutes, beat.ticks),
             None => format!("lane on {rig}"),
         },
-    }
-}
-
-/// Other rigs that tick with the boss lane on: `boss` defaults to on, so any
-/// rig running `rig watch` runs the lane, and two of them double-fire.
-fn double_runners(rigs: Option<&Rigs>, fleet: &Fleet, home: &BossHome) -> Vec<String> {
-    let own = match home {
+    };
+    // Who acts now: the designated lane and the acting boss diverge on a
+    // failover, so the header names the stand-in. A split or an empty
+    // election stays unnamed — the alerts below carry those.
+    let (claims, _, _) = boss_runners(fleet);
+    let home_rig = match home {
         BossHome::Local => rigs.map(|rigs| rigs.self_rig.as_str()),
         BossHome::Remote { rig, .. } => Some(rig.as_str()),
     };
-    let mut runners: Vec<String> = fleet
-        .iter()
-        .filter(|(name, _)| Some(name.as_str()) != own)
-        .filter_map(|(name, outcome)| {
-            let boss = outcome.as_ref().ok()?.boss.as_ref()?;
-            (boss.enabled && matches!(boss.heartbeat, Heartbeat::Alive { .. }))
-                .then(|| name.clone())
-        })
-        .collect();
+    if let [acting] = claims.as_slice()
+        && Some(acting.as_str()) != home_rig
+    {
+        where_is_it.push_str(&format!(" · {acting} acting"));
+    }
+    where_is_it
+}
+
+/// The boss lane's runners as their own last ticks report them (issue 151):
+/// every enabled, alive beat names who that rig's election picked. One
+/// self-claim is the fleet converged on one boss; several are several bosses
+/// firing; none with runners alive is a promotion window or a fleet too old
+/// to verify. Returns `(self-claims, runners not reporting a leader, runners)`.
+fn boss_runners(fleet: &Fleet) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut claims = Vec::new();
+    let mut unreported = Vec::new();
+    let mut runners = Vec::new();
+    for (name, outcome) in fleet {
+        let Ok(probe) = outcome else {
+            continue;
+        };
+        let Some(beat) = &probe.boss else {
+            continue;
+        };
+        if !beat.enabled || !matches!(beat.heartbeat, Heartbeat::Alive { .. }) {
+            continue;
+        }
+        runners.push(name.clone());
+        match beat.leader.as_deref() {
+            Some(leader) if leader == name => claims.push(name.clone()),
+            Some(_) => {}
+            None => unreported.push(name.clone()),
+        }
+    }
+    claims.sort();
+    unreported.sort();
     runners.sort();
-    runners
+    (claims, unreported, runners)
+}
+
+/// `", a and b"` → `"a and b"`, a single name bare.
+fn join_names(mut names: Vec<String>) -> String {
+    let last = names.pop().unwrap_or_default();
+    match names.is_empty() {
+        true => last,
+        false => format!("{} and {last}", names.join(", ")),
+    }
 }
 
 /// Full-width rows under the header: everything that makes the boss unverified
-/// or misbehaving. Empty when exactly one lane ticks and it is fresh.
+/// or misbehaving. Empty when exactly one lane ticks, it is fresh, and the
+/// election (issue 151) agrees on one acting boss.
 fn boss_alerts(
     home: &BossHome,
     status: Option<&BossStatus>,
-    rigs: Option<&Rigs>,
     fleet: &Fleet,
 ) -> Vec<(String, Color)> {
     let mut alerts = Vec::new();
@@ -1658,10 +1704,48 @@ fn boss_alerts(
             )),
         },
     }
-    for rig in double_runners(rigs, fleet, home) {
+    let (claims, unreported, runners) = boss_runners(fleet);
+    let unreported_count = unreported.len();
+    let runner_count = runners.len();
+    if claims.len() > 1 {
         alerts.push((
-            format!("{rig} also runs the boss lane — two bosses double-fire the fleet"),
+            format!(
+                "{} bosses are firing the fleet — {} all claim the boss lane (a split election: \
+                 check the clocks and rigs.json on those rigs)",
+                claims.len(),
+                join_names(claims)
+            ),
+            Color::Error,
+        ));
+    } else if claims.len() == 1 && unreported_count > 0 {
+        alerts.push((
+            format!(
+                "{} also run{} the boss lane without reporting who leads — an agent-mail too old \
+                 to elect; update it there to verify a single boss",
+                join_names(unreported),
+                if unreported_count == 1 { "s" } else { "" },
+            ),
             Color::Warning,
+        ));
+    } else if claims.is_empty() && unreported_count == runner_count && runner_count > 1 {
+        // One legacy runner stays silent: a lone boss is the old good state.
+        alerts.push((
+            format!(
+                "no beat reports who leads the boss lane — {} all run it and their agent-mail is \
+                 too old to verify a single boss",
+                join_names(runners)
+            ),
+            Color::Warning,
+        ));
+    } else if claims.is_empty() && unreported_count != runner_count && runner_count > 0 {
+        alerts.push((
+            format!(
+                "nobody is acting on the boss lane — {} run{} it but none claims leadership yet (a \
+                 successor promotes within one tick of the old leader's beat going stale)",
+                join_names(runners),
+                if runner_count == 1 { "s" } else { "" },
+            ),
+            Color::Error,
         ));
     }
     alerts
@@ -2036,6 +2120,15 @@ mod tests {
             heartbeat,
             ticks: 512,
             snapshot: None,
+            leader: None,
+        }
+    }
+
+    /// A beat reporting who its rig's last election picked (issue 151).
+    fn leading_beat(leader: &str, heartbeat: Heartbeat) -> BossBeat {
+        BossBeat {
+            leader: Some(leader.into()),
+            ..beat(true, heartbeat)
         }
     }
 
@@ -2049,6 +2142,7 @@ mod tests {
             incidents: Vec::new(),
             actions: Vec::new(),
             snapshot: None,
+            leader: None,
         }
     }
 
@@ -2147,12 +2241,16 @@ mod tests {
     fn boss_where_names_the_lane_s_rig_and_cadence() {
         let here = rigs(ORCHESTRATOR_HERE);
         let status = status(Heartbeat::Alive { age_min: 3 });
+        let solo: Fleet = vec![beat_probe(
+            "amo",
+            Some(&leading_beat("amo", Heartbeat::Alive { age_min: 3 })),
+        )];
         assert_eq!(
-            boss_where(&BossHome::Local, Some(&status), Some(&here)),
+            boss_where(&BossHome::Local, Some(&status), Some(&here), &solo),
             "lane on amo · every 10 min · 512 ticks"
         );
         assert_eq!(
-            boss_where(&BossHome::Local, None, Some(&here)),
+            boss_where(&BossHome::Local, None, Some(&here), &solo),
             "lane on amo",
             "no state yet: whose lane it is is still known"
         );
@@ -2164,6 +2262,7 @@ mod tests {
                 },
                 None,
                 None,
+                &Vec::new(),
             ),
             "lane on amo · every 10 min · 512 ticks"
         );
@@ -2175,52 +2274,208 @@ mod tests {
                 },
                 None,
                 None,
+                &Vec::new(),
             ),
             "lane on amo"
         );
     }
 
     #[test]
-    fn a_second_ticking_boss_is_named_as_a_double_runner() {
+    fn boss_where_names_the_acting_rig_on_a_failover() {
         let here = rigs(ORCHESTRATOR_HERE);
+        let stale_status = status(Heartbeat::Stale { age_min: 47 });
         let fleet: Fleet = vec![
-            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 3 }))),
-            beat_probe("bmo", Some(&beat(true, Heartbeat::Alive { age_min: 8 }))),
+            beat_probe("amo", Some(&beat(true, Heartbeat::Stale { age_min: 47 }))),
+            beat_probe(
+                "bmo",
+                Some(&leading_beat("bmo", Heartbeat::Alive { age_min: 2 })),
+            ),
         ];
         assert_eq!(
-            double_runners(Some(&here), &fleet, &BossHome::Local),
-            vec!["bmo".to_string()],
-            "the home rig never reports itself"
-        );
-        let elsewhere = rigs(ORCHESTRATOR_ELSEWHERE);
-        assert_eq!(
-            double_runners(
-                Some(&elsewhere),
-                &fleet,
-                &BossHome::Remote {
-                    rig: "amo".into(),
-                    beat: None,
-                }
+            boss_where(
+                &BossHome::Local,
+                Some(&stale_status),
+                Some(&here),
+                &fleet
             ),
-            vec!["bmo".to_string()],
-            "viewed from bmo, bmo itself is the double runner (amo is designated)"
+            "lane on amo · every 10 min · 512 ticks · bmo acting",
+            "the designated lane is dead but the header says who took over"
         );
+        let converged: Fleet = vec![
+            beat_probe(
+                "amo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 3 })),
+            ),
+            beat_probe(
+                "bmo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 8 })),
+            ),
+        ];
+        assert_eq!(
+            boss_where(
+                &BossHome::Local,
+                Some(&status(Heartbeat::Alive { age_min: 3 })),
+                Some(&here),
+                &converged,
+            ),
+            "lane on amo · every 10 min · 512 ticks",
+            "the acting rig is the designated one: no suffix"
+        );
+    }
+
+    #[test]
+    fn the_boss_lane_is_verified_by_one_self_claim_and_loud_otherwise() {
+        let converged: Fleet = vec![
+            beat_probe(
+                "amo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 3 })),
+            ),
+            beat_probe(
+                "bmo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 8 })),
+            ),
+            beat_probe(
+                "m3",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 1 })),
+            ),
+        ];
+        assert!(
+            boss_alerts(
+                &BossHome::Local,
+                Some(&status(Heartbeat::Alive { age_min: 3 })),
+                &converged,
+            )
+            .is_empty(),
+            "one self-claim among fresh beats: the fleet has exactly one boss"
+        );
+
+        let split: Fleet = vec![
+            beat_probe(
+                "amo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 3 })),
+            ),
+            beat_probe(
+                "bmo",
+                Some(&leading_beat("bmo", Heartbeat::Alive { age_min: 8 })),
+            ),
+        ];
+        let alerts = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::Alive { age_min: 3 })),
+            &split,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].1, Color::Error);
+        assert!(
+            alerts[0].0.contains("2 bosses are firing the fleet"),
+            "{}",
+            alerts[0].0
+        );
+        assert!(alerts[0].0.contains("amo and bmo"), "{}", alerts[0].0);
+
+        // The migration window: the designated boss elected, a peer still
+        // runs an agent-mail too old to report a leader — loud until that
+        // peer updates, then silent.
+        let legacy: Fleet = vec![
+            beat_probe(
+                "amo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 3 })),
+            ),
+            beat_probe("bmo", Some(&beat(true, Heartbeat::Alive { age_min: 8 }))),
+        ];
+        let alerts = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::Alive { age_min: 3 })),
+            &legacy,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].1, Color::Warning);
+        assert!(
+            alerts[0].0.contains("bmo also runs the boss lane"),
+            "{}",
+            alerts[0].0
+        );
+
+        let nobody: Fleet = vec![
+            beat_probe("amo", Some(&beat(true, Heartbeat::Stale { age_min: 47 }))),
+            beat_probe(
+                "bmo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 2 })),
+            ),
+        ];
+        let alerts = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::Stale { age_min: 47 })),
+            &nobody,
+        );
+        assert_eq!(
+            alerts.len(),
+            2,
+            "the dead lane and the empty claim both speak"
+        );
+        assert_eq!(alerts[1].1, Color::Error);
+        assert!(
+            alerts[1].0.contains("nobody is acting on the boss lane"),
+            "{}",
+            alerts[1].0
+        );
+
         let quiet: Fleet = vec![
-            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 1 }))),
+            beat_probe(
+                "amo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 1 })),
+            ),
             beat_probe("bmo", Some(&beat(true, Heartbeat::Stale { age_min: 90 }))),
             beat_probe("m3", Some(&beat(false, Heartbeat::Alive { age_min: 1 }))),
             beat_probe("4090", None),
             ("dark".to_string(), Err("offline".into())),
         ];
         assert!(
-            double_runners(Some(&here), &quiet, &BossHome::Local).is_empty(),
+            boss_alerts(
+                &BossHome::Local,
+                Some(&status(Heartbeat::Alive { age_min: 1 })),
+                &quiet,
+            )
+            .is_empty(),
             "stale, switched-off, unreported and offline rigs are not running the lane"
+        );
+
+        // A fleet of legacy runners cannot be verified: loud until they update.
+        let all_legacy: Fleet = vec![
+            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 3 }))),
+            beat_probe("bmo", Some(&beat(true, Heartbeat::Alive { age_min: 8 }))),
+        ];
+        let alerts = boss_alerts(
+            &BossHome::Local,
+            Some(&status(Heartbeat::Alive { age_min: 3 })),
+            &all_legacy,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].1, Color::Warning);
+        assert!(
+            alerts[0].0.contains("too old to verify a single boss"),
+            "{}",
+            alerts[0].0
+        );
+
+        // A lone legacy runner is the old good state: silent.
+        let lone: Fleet = vec![beat_probe(
+            "amo",
+            Some(&beat(true, Heartbeat::Alive { age_min: 3 })),
+        )];
+        assert!(
+            boss_alerts(
+                &BossHome::Local,
+                Some(&status(Heartbeat::Alive { age_min: 3 })),
+                &lone,
+            )
+            .is_empty(),
+            "one boss that predates the election is still one boss"
         );
     }
 
     #[test]
     fn boss_alerts_are_loud_for_a_stopped_or_unverified_boss_and_silent_when_verified() {
-        let here = rigs(ORCHESTRATOR_HERE);
         let fleet: Fleet = vec![beat_probe(
             "amo",
             Some(&beat(true, Heartbeat::Alive { age_min: 3 })),
@@ -2229,7 +2484,6 @@ mod tests {
             boss_alerts(
                 &BossHome::Local,
                 Some(&status(Heartbeat::Alive { age_min: 3 })),
-                Some(&here),
                 &fleet,
             )
             .is_empty(),
@@ -2238,7 +2492,6 @@ mod tests {
         let stale = boss_alerts(
             &BossHome::Local,
             Some(&status(Heartbeat::Stale { age_min: 47 })),
-            Some(&here),
             &fleet,
         );
         assert_eq!(stale.len(), 1);
@@ -2252,7 +2505,6 @@ mod tests {
         let never = boss_alerts(
             &BossHome::Local,
             Some(&status(Heartbeat::NeverRan)),
-            Some(&here),
             &fleet,
         );
         assert_eq!(never.len(), 1);
@@ -2261,7 +2513,7 @@ mod tests {
         let mut off = status(Heartbeat::NeverRan);
         off.enabled = false;
         assert!(
-            boss_alerts(&BossHome::Local, Some(&off), Some(&here), &fleet).is_empty(),
+            boss_alerts(&BossHome::Local, Some(&off), &fleet).is_empty(),
             "a switched-off lane that never ran is the owner's choice, not a death"
         );
 
@@ -2271,7 +2523,6 @@ mod tests {
                 beat: None,
             },
             None,
-            Some(&rigs(ORCHESTRATOR_ELSEWHERE)),
             &Vec::new(),
         );
         assert_eq!(unverified.len(), 1);
@@ -2286,7 +2537,6 @@ mod tests {
                 beat: Some(beat(true, Heartbeat::Stale { age_min: 61 })),
             },
             None,
-            Some(&rigs(ORCHESTRATOR_ELSEWHERE)),
             &Vec::new(),
         );
         assert_eq!(remote_dead.len(), 1);
@@ -2296,22 +2546,25 @@ mod tests {
             remote_dead[0].0
         );
 
+        // Two fresh beats, one self-claim and one follower: verified, silent.
         let two: Fleet = vec![
-            beat_probe("amo", Some(&beat(true, Heartbeat::Alive { age_min: 3 }))),
-            beat_probe("bmo", Some(&beat(true, Heartbeat::Alive { age_min: 8 }))),
+            beat_probe(
+                "amo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 3 })),
+            ),
+            beat_probe(
+                "bmo",
+                Some(&leading_beat("amo", Heartbeat::Alive { age_min: 8 })),
+            ),
         ];
-        let doubled = boss_alerts(
-            &BossHome::Local,
-            Some(&status(Heartbeat::Alive { age_min: 3 })),
-            Some(&here),
-            &two,
-        );
-        assert_eq!(doubled.len(), 1);
-        assert_eq!(doubled[0].1, Color::Warning);
         assert!(
-            doubled[0].0.starts_with("bmo also runs the boss lane"),
-            "{}",
-            doubled[0].0
+            boss_alerts(
+                &BossHome::Local,
+                Some(&status(Heartbeat::Alive { age_min: 3 })),
+                &two,
+            )
+            .is_empty(),
+            "the election converged: one boss, nothing to shout about"
         );
     }
 
