@@ -47,8 +47,6 @@ pub const ANY_NAME: &str = "_any";
 /// Broadcast inbox: `all@rig` reaches every agent on the rig. Never claimed;
 /// each reader keeps its own cursor, so each agent sees each broadcast once.
 pub const ALL_NAME: &str = "_all";
-/// Longest forward chain `deliver` follows (old → continuation → ...).
-const MAX_FORWARD_HOPS: usize = 8;
 /// A reader with no cursor yet (a new session) still sees broadcasts this recent.
 const BROADCAST_LOOKBACK: chrono::Duration = chrono::Duration::minutes(10);
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -482,14 +480,20 @@ pub struct Resolution {
     /// Why the mail did not reach a specific agent, e.g.
     /// [`NO_WAKEABLE_CANDIDATE`].
     pub reason: Option<String>,
+    /// How many forwards the mail followed from the addressed name; 0 when it
+    /// followed none, or when an older receiver did not say. The end of a
+    /// chain is the last *linked* continuation, which is not proof that it is
+    /// the session the sender means (issue 155).
+    pub forward_hops: usize,
 }
 
 impl Resolution {
-    fn forwarded(inbox: String) -> Self {
+    fn forwarded(inbox: String, forward_hops: usize) -> Self {
         Self {
             inbox,
             provider: None,
             reason: None,
+            forward_hops,
         }
     }
 
@@ -514,6 +518,9 @@ impl Resolution {
         if let Some(reason) = &self.reason {
             lines.push(format!("resolved-reason {reason}"));
         }
+        if self.forward_hops > 0 {
+            lines.push(format!("resolved-hops {}", self.forward_hops));
+        }
         lines
     }
 }
@@ -532,6 +539,9 @@ fn resolution_from_lines(lines: &[String]) -> Option<Resolution> {
         reason: value("resolved-reason ")
             .filter(|reason| validate_name(reason).is_ok())
             .map(str::to_string),
+        forward_hops: value("resolved-hops ")
+            .and_then(|hops| hops.parse().ok())
+            .unwrap_or(0),
     })
 }
 
@@ -801,6 +811,7 @@ impl Mailroom {
                         inbox: inbox.clone(),
                         provider: Some(agent.provider),
                         reason: None,
+                        forward_hops: 0,
                     };
                     (inbox, Some(resolution))
                 }
@@ -814,20 +825,23 @@ impl Mailroom {
                         inbox: inbox.to_string(),
                         provider: None,
                         reason: Some(NO_WAKEABLE_CANDIDATE.to_string()),
+                        forward_hops: 0,
                     };
                     (inbox.to_string(), Some(resolution))
                 }
             },
             name => {
-                let inbox = self.forward_target(name);
+                let (inbox, forward_hops) = self.resolve_forward(name);
                 let resolved = match self.registration(&inbox) {
                     // Mail is never dropped: it waits for the next holder.
                     Some(registration) if !registration.is_live() => Some(Resolution {
                         inbox: inbox.clone(),
                         provider: None,
                         reason: Some(registered::REGISTERED_OWNER_NOT_LIVE.to_string()),
+                        forward_hops,
                     }),
-                    _ => (inbox != name).then(|| Resolution::forwarded(inbox.clone())),
+                    _ => (forward_hops > 0)
+                        .then(|| Resolution::forwarded(inbox.clone(), forward_hops)),
                 };
                 (inbox, resolved)
             }
@@ -1898,26 +1912,42 @@ impl Mailroom {
     /// The inbox mail addressed to `name` lands in: `name` itself, or the end
     /// of its forward chain. A thread continued into a new one (its context
     /// ran out) forwards its inbox, so mail and wakes reach the thread doing
-    /// the work instead of the full one. Bounded and cycle-safe: a corrupt
-    /// chain resolves to the last name before the loop.
+    /// the work instead of the full one.
     pub fn forward_target(&self, name: &str) -> String {
+        self.resolve_forward(name).0
+    }
+
+    /// [`Self::forward_target`] and the number of forwards followed to it. A
+    /// name a live session registered ends the walk: that session claims the
+    /// name's mail, so forwarding past it would bypass the explicit owner.
+    fn resolve_forward(&self, name: &str) -> (String, usize) {
+        let chain = self.forward_chain(name);
+        let hops = chain
+            .iter()
+            .position(|name| {
+                self.registration(name)
+                    .is_some_and(|registration| registration.is_live())
+            })
+            .unwrap_or(chain.len().saturating_sub(1));
+        let inbox = chain.into_iter().nth(hops);
+        (inbox.unwrap_or_else(|| name.to_string()), hops)
+    }
+
+    /// `name` and every forward after it. A lane gains a hop per context
+    /// overflow, so no length is too long to be real (27 seen, issue 155) and
+    /// a cap would strand mail mid-chain; only a repeated name ends the walk.
+    fn forward_chain(&self, name: &str) -> Vec<String> {
+        let mut chain = vec![name.to_string()];
         let mut current = name.to_string();
-        let mut seen = vec![current.clone()];
-        for _ in 0..MAX_FORWARD_HOPS {
-            let Some(next) = fs::read_to_string(self.forward_path(&current))
-                .ok()
-                .map(|text| text.trim().to_string())
-                .filter(|next| validate_name(next).is_ok())
-            else {
-                break;
-            };
-            if seen.contains(&next) {
-                break;
-            }
-            seen.push(next.clone());
+        while let Some(next) = fs::read_to_string(self.forward_path(&current))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|next| validate_name(next).is_ok() && !chain.contains(next))
+        {
+            chain.push(next.clone());
             current = next;
         }
-        current
+        chain
     }
 
     /// Forwards `from`'s inbox to `to`: later mail resolves through it, and
@@ -1930,7 +1960,7 @@ impl Mailroom {
         if from == to || [ANY_NAME, ALL_NAME].contains(&from) {
             bail!("cannot forward inbox {from:?} to {to:?}");
         }
-        if self.forward_target(to) == from {
+        if self.forward_chain(to).iter().any(|name| name == from) {
             bail!("forwarding {from:?} to {to:?} would make a cycle");
         }
         let dir = self.home.join("forward");
@@ -2894,7 +2924,7 @@ mod tests {
         let report = room.send(&after).unwrap();
         assert_eq!(
             report.resolved_to,
-            Some(Resolution::forwarded("zed-new".into()))
+            Some(Resolution::forwarded("zed-new".into(), 1))
         );
         assert_eq!(room.claim(&new).unwrap(), vec![pending, after]);
 
@@ -2908,6 +2938,66 @@ mod tests {
         assert_eq!(room.forward_target("zed-new"), "zed-newer");
         room.clear_forward("zed-new", "zed-newer").unwrap();
         assert_eq!(room.forward_target("zed-old"), "zed-new");
+    }
+
+    #[test]
+    fn long_forward_chain_reaches_its_end_and_reports_the_hops() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        for hop in 0..27 {
+            room.set_forward(&format!("zed-{hop}"), &format!("zed-{}", hop + 1))
+                .unwrap();
+        }
+        let to = Address::parse("zed-0").unwrap();
+        let mail = room.compose(&to, "me", "hello".into(), None).unwrap();
+        assert_eq!(
+            room.deliver(&mail).unwrap(),
+            Some(Resolution::forwarded("zed-27".into(), 27))
+        );
+        assert_eq!(room.claim(&["zed-27".to_string()]).unwrap(), vec![mail]);
+        assert!(room.set_forward("zed-27", "zed-0").is_err());
+
+        // A chain corrupted into a loop still resolves.
+        fs::write(room.forward_path("zed-27"), "zed-5\n").unwrap();
+        assert_eq!(room.forward_target("zed-0"), "zed-27");
+    }
+
+    #[test]
+    fn a_chain_can_be_repointed_at_a_session_it_never_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        room.set_forward("zed-a", "zed-b").unwrap();
+        room.set_forward("zed-b", "zed-c").unwrap();
+        let to = Address::parse("zed-a").unwrap();
+        let deliver = |body: &str| {
+            let mail = room.compose(&to, "me", body.into(), None).unwrap();
+            room.deliver(&mail).unwrap()
+        };
+
+        room.set_forward("zed-a", "zed-d").unwrap();
+        assert_eq!(
+            deliver("one"),
+            Some(Resolution::forwarded("zed-d".into(), 1))
+        );
+        assert_eq!(room.forward_target("zed-b"), "zed-c");
+
+        let mut holder = registered::Registration {
+            name: "zed-a".into(),
+            session_id: "sid-e".into(),
+            owner: "zed-e".into(),
+            pid: std::process::id(),
+        };
+        room.register(&holder).unwrap();
+        assert_eq!(deliver("two"), None);
+        assert!(room.has_mail(&["zed-a".to_string()]));
+
+        // The claim lapses with its session, and the chain applies again.
+        holder.pid = u32::MAX;
+        room.register(&holder).unwrap();
+        assert_eq!(
+            deliver("three"),
+            Some(Resolution::forwarded("zed-d".into(), 1))
+        );
     }
 
     #[test]
@@ -3933,7 +4023,12 @@ mod tests {
         let dead = send_wake("dead wake");
         move_to("dead", &dead.id);
         let ordinary = room
-            .compose(&Address::parse("sleeper").unwrap(), "me", "not a wake".into(), None)
+            .compose(
+                &Address::parse("sleeper").unwrap(),
+                "me",
+                "not a wake".into(),
+                None,
+            )
             .unwrap();
         room.send(&ordinary).unwrap();
         move_to("cur", &ordinary.id);
@@ -3955,12 +4050,7 @@ mod tests {
         let room = mailroom(dir.path(), "m3");
         let send_wake = |body: &str| {
             let mut envelope = room
-                .compose(
-                    &Address::parse("sleeper").unwrap(),
-                    "me",
-                    body.into(),
-                    None,
-                )
+                .compose(&Address::parse("sleeper").unwrap(), "me", body.into(), None)
                 .unwrap();
             envelope.deliver_at = Some("2026-12-21T16:30:00Z".into());
             room.send(&envelope).unwrap();
@@ -3989,7 +4079,12 @@ mod tests {
         let fresh = send_wake("fresh claimed wake");
         move_to_cur(&fresh);
         let ordinary = room
-            .compose(&Address::parse("sleeper").unwrap(), "me", "not a wake".into(), None)
+            .compose(
+                &Address::parse("sleeper").unwrap(),
+                "me",
+                "not a wake".into(),
+                None,
+            )
             .unwrap();
         room.send(&ordinary).unwrap();
         fs::rename(
@@ -4006,9 +4101,7 @@ mod tests {
                 .unwrap();
         };
         let stale_cur = row_of(&stale);
-        let stale_cur = inbox
-            .join("cur")
-            .join(stale_cur.file_name().unwrap());
+        let stale_cur = inbox.join("cur").join(stale_cur.file_name().unwrap());
         let ordinary_cur = inbox.join("cur").join(format!("{}.json", ordinary.id));
         backdate(&stale_cur, CLAIMED_WAKE_STALE * 2);
         backdate(&ordinary_cur, CLAIMED_WAKE_STALE * 2);
@@ -4019,7 +4112,10 @@ mod tests {
             requeued.parent() == Some(inbox.join("new").as_path()),
             "the stale claimed wake is back in new/, visible to every scan"
         );
-        assert!(row_of(&fresh).parent() == Some(inbox.join("cur").as_path()), "a fresh claim is not touched");
+        assert!(
+            row_of(&fresh).parent() == Some(inbox.join("cur").as_path()),
+            "a fresh claim is not touched"
+        );
         assert!(
             ordinary_cur.exists(),
             "ordinary claimed mail is never requeued"
@@ -4036,12 +4132,7 @@ mod tests {
         let room = mailroom(dir.path(), "m3");
         let send_wake = |body: &str| {
             let mut envelope = room
-                .compose(
-                    &Address::parse("sleeper").unwrap(),
-                    "me",
-                    body.into(),
-                    None,
-                )
+                .compose(&Address::parse("sleeper").unwrap(), "me", body.into(), None)
                 .unwrap();
             envelope.deliver_at = Some("2026-12-21T16:30:00Z".into());
             room.send(&envelope).unwrap();
@@ -4391,6 +4482,7 @@ mod tests {
             inbox: "claude-a".into(),
             provider: Some(census::Provider::Claude),
             reason: None,
+            forward_hops: 0,
         };
         let mut lines = resolution.wire_lines();
         lines.push("delivered 01".into());
@@ -4400,13 +4492,20 @@ mod tests {
             inbox: ANY_NAME.into(),
             provider: None,
             reason: Some(NO_WAKEABLE_CANDIDATE.into()),
+            forward_hops: 0,
         };
         assert_eq!(resolution_from_lines(&parked.wire_lines()), Some(parked));
+
+        let forwarded = Resolution::forwarded("zed-x".into(), 3);
+        assert_eq!(
+            resolution_from_lines(&forwarded.wire_lines()),
+            Some(forwarded)
+        );
 
         // A receiver that predates issue 146 prints only `resolved-to`.
         assert_eq!(
             resolution_from_lines(&["resolved-to zed-x".into()]),
-            Some(Resolution::forwarded("zed-x".into()))
+            Some(Resolution::forwarded("zed-x".into(), 0))
         );
         assert_eq!(resolution_from_lines(&["delivered 01".into()]), None);
     }

@@ -44,6 +44,8 @@ USAGE:
   agent-mail register [--release] <name>  give this Claude session a stable extra inbox
                                    (`zed@rig`); refused while a live session holds it,
                                    lapses when this session's process exits
+  agent-mail forward <from> <to>   repoint local inbox <from> (and its pending mail) at <to>,
+                                   for a lane whose live session its continuation links missed
   agent-mail rigs                  list rigs and time an SSH round trip to each
   agent-mail init <rig>            name this rig in ~/.agent-mail/rigs.json
   agent-mail claude-hook [--wait]  Claude Code hook (PostToolUse/UserPromptSubmit; --wait for async Stop)
@@ -300,6 +302,17 @@ fn run(args: Vec<String>) -> Result<i32> {
                     registration.owner, registration.pid
                 );
             }
+            Ok(0)
+        }
+        Some("forward") => {
+            let (Some(from), Some(to), None) = (args.next(), args.next(), args.next()) else {
+                bail!("usage: agent-mail forward <from> <to>");
+            };
+            let moved = room.set_forward(&from, &to)?;
+            println!(
+                "{from} now forwards to {} ({moved} pending row(s) moved)",
+                room.forward_target(&from)
+            );
             Ok(0)
         }
         Some("whoami") => {
@@ -1695,6 +1708,10 @@ fn deliver_composed(
                         .provider
                         .map(agent_mail::census::Provider::as_str)
                         .unwrap_or_default()
+                ),
+                (None, None) if resolution.forward_hops > 0 => format!(
+                    " (forwarded x{} to {}, the last linked continuation)",
+                    resolution.forward_hops, resolution.inbox
                 ),
                 (None, None) => format!(" (took it: {})", resolution.inbox),
             },

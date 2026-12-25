@@ -2602,6 +2602,11 @@ impl NativeThreadEnvironment {
                         .resolved_to
                         .as_ref()
                         .and_then(|resolution| resolution.reason.clone()),
+                    forward_hops: report
+                        .resolved_to
+                        .as_ref()
+                        .map(|resolution| resolution.forward_hops)
+                        .filter(|hops| *hops > 0),
                     resolved_to: report.resolved_to.map(|resolution| resolution.inbox),
                 },
             })

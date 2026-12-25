@@ -96,6 +96,11 @@ pub enum ThreadMessageDelivery {
         /// `_any` when no live agent could (issue 146).
         #[serde(skip_serializing_if = "Option::is_none")]
         resolved_to: Option<String>,
+        /// How many continuation forwards led from the addressed name to
+        /// `resolved_to`. The last linked continuation took the mail, which
+        /// may not be the session now doing the work (issue 155).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        forward_hops: Option<usize>,
         /// The provider of the agent that took `*@rig` mail.
         #[serde(skip_serializing_if = "Option::is_none")]
         resolved_provider: Option<String>,
