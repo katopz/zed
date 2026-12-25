@@ -1087,6 +1087,7 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
         .saturating_mul(60_000);
     let mut report = TickReport {
         ran: true,
+        leader,
         events: events.len(),
         incidents: incidents.len(),
         synced,
