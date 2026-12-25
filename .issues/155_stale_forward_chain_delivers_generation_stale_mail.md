@@ -1,6 +1,7 @@
 # Issue 155 — a stale forward chain delivers mail to a generations-old session while the lane's live session gets nothing
 
 **Status:** OPEN — reproduced live on m3 2026-12-25 (proposal-010 seal-tactics lane; sender zed-80a034ff@m3, delivery `01a2ac95`)
+**Claimed:** zed-82@amo epoch=1798231449 expires=2026-12-26T20:44:09Z
 
 ## Symptom
 
