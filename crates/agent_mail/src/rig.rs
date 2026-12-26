@@ -992,7 +992,9 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         via: None,
         boss: Some({
             let beat = crate::watch::BossBeat::from_status(&mailroom.boss_status());
-            if beat.enabled && matches!(beat.heartbeat, crate::watch::Heartbeat::Stale { .. }) {
+            // Not only a stale beat: right after a reboot the last tick still
+            // looks recent, and waiting for it to age leaves the rig dark.
+            if beat.enabled && beat.heartbeat != crate::watch::Heartbeat::NeverRan {
                 crate::watch::revive_headless_watchdog();
             }
             beat

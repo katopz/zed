@@ -11,11 +11,11 @@
 
 - **Memory guard** (`memory_kill_limit_gb`, macOS/Linux): the executor reads its job's process tree every 2 s and kills it past 75% of the rig's memory. `--mem` above that raises the limit, up to 90%. The job ends `failed` with a `# class: memory guard` line in its log and end mail. `--mem` was, and still is, the admission figure.
 - **Alarm**: a job-taking rig whose watchdog has ticked before and stopped raises `boss:heartbeat:<rig>`.
-- **Self-heal** (`revive_headless_watchdog`): a probe of a macOS rig with a stale heartbeat and no GUI session bootstraps the plist into `user/<uid>`. The plist needs `LimitLoadToSessionType` to include `Background`; `rig watch --install` now writes it.
+- **Self-heal** (`revive_headless_watchdog`): any probe of a macOS rig that has ticked before and has no GUI session checks the job is loaded (about 5 ms) and, if not, bootstraps the plist into `user/<uid>`. The plist needs `LimitLoadToSessionType` to include `Background`; `rig watch --install` now writes it.
 
 ## Limits
 
-- `Background` alone does NOT load the agent at boot: measured on bmo after the 04:26 reboot. The rig stays dark until its heartbeat goes stale and a peer probes it. Loading at boot needs a root LaunchDaemon or auto-login, and both need the owner's password.
+- `Background` alone does NOT load the agent at boot: measured on bmo after the 04:26 reboot. The rig stays dark until the first peer probe reaches it, which the acting boss sends every tick (about 10 minutes). Loading at boot needs a root LaunchDaemon or auto-login, and both need the owner's password.
 - The guard has no Windows arm: the process table there costs about 300 ms a read.
 - The guard was exercised end to end with a lowered limit (killed in 3 s, no leftover child, a normal job unaffected), not with a real 72 GB allocation.
 
