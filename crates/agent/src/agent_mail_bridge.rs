@@ -1011,36 +1011,6 @@ impl AgentMailState {
                             mail.len()
                         );
                     }
-                    // Issue 152: the delivery ack. These rows are headed into a
-                    // live thread's mailbox this tick; without the stamp they
-                    // re-queue at CLAIMED_WAKE_STALE (another turn for handled
-                    // work) and expire dead-lettered if a re-claim is missed.
-                    // Spawn and resume claims stay unstamped: a failed spawn or
-                    // resume drops its mail today and re-claims on the next
-                    // pass — the requeue is that path's recovery.
-                    if !claimed.is_empty() {
-                        let stamp_rows: Vec<(String, Vec<String>)> = claimed
-                            .iter()
-                            .filter_map(|(session_id, mail)| {
-                                let inbox = inbox_by_session.get(session_id)?;
-                                let ids: Vec<String> = mail
-                                    .iter()
-                                    .filter(|envelope| envelope.deliver_at.is_some())
-                                    .map(|envelope| envelope.id.clone())
-                                    .collect();
-                                (!ids.is_empty()).then(|| (inbox.clone(), ids))
-                            })
-                            .collect();
-                        if !stamp_rows.is_empty() {
-                            let mailroom = mailroom.clone();
-                            cx.background_spawn(async move {
-                                for (inbox, ids) in stamp_rows {
-                                    mailroom.mark_wake_delivered(&inbox, &ids);
-                                }
-                            })
-                            .detach();
-                        }
-                    }
                     let claimed_spawns = if spawn_targets.is_empty() {
                         Vec::new()
                     } else {
@@ -1147,7 +1117,7 @@ impl AgentMailState {
                                         "agent-mail: [spawn] thread {session_id} spawned for inbox {name}"
                                     );
                                     if let Some(delivery) =
-                                        agent.post_agent_mail(&session_id, mail, cx)
+                                        agent.post_agent_mail(&session_id, &name, mail, cx)
                                     {
                                         deliveries.push(delivery);
                                     }
@@ -1182,7 +1152,8 @@ impl AgentMailState {
                             })
                             .collect::<Vec<_>>();
                         deliveries.extend(claimed.into_iter().filter_map(|(session_id, mail)| {
-                            agent.post_agent_mail(&session_id, mail, cx)
+                            let inbox = inbox_by_session.get(&session_id)?;
+                            agent.post_agent_mail(&session_id, inbox, mail, cx)
                         }));
                         (deliveries, resume_tasks, opening)
                     }) else {
@@ -1201,7 +1172,7 @@ impl AgentMailState {
                                             .insert(target.session_id.clone(), name);
                                     }
                                     agent.pin_mail_thread(&target.session_id, acp_thread);
-                                    agent.post_agent_mail(&target.session_id, mail, cx)
+                                    agent.post_agent_mail(&target.session_id, &inbox, mail, cx)
                                 });
                                 match delivery {
                                     Ok(Some(delivery)) => deliveries.push(delivery),
@@ -1254,7 +1225,9 @@ impl AgentMailState {
                                 }
                             };
                             match session_id {
-                                Some(session_id) => agent.post_agent_mail(&session_id, mail, cx),
+                                Some(session_id) => {
+                                    agent.post_agent_mail(&session_id, &name, mail, cx)
+                                }
                                 None => {
                                     log::error!(
                                         "agent-mail: no host for inbox {name}; dropping {} \
@@ -2159,9 +2132,15 @@ impl NativeAgent {
     /// `fyi` never wakes anyone: it parks and is read at the next natural
     /// turn end, so a broadcast costs busy threads a queued slice and idle
     /// threads nothing.
+    ///
+    /// Also writes the delivery ack for scheduled wakes (issue 152), for every
+    /// claim path: an unacked wake is re-queued a day later and costs the
+    /// thread another turn. Mail that never gets here (failed spawn or resume,
+    /// closed thread) stays unacked, so that re-queue is its recovery.
     fn post_agent_mail(
         &mut self,
         session_id: &acp_v2::SessionId,
+        inbox: &str,
         mail: Vec<Envelope>,
         cx: &mut Context<Self>,
     ) -> Option<thread_mailbox::MailboxDelivery> {
@@ -2171,6 +2150,21 @@ impl NativeAgent {
                 mail.len()
             );
             return None;
+        }
+        let delivered_wakes = mail
+            .iter()
+            .filter(|envelope| envelope.deliver_at.is_some())
+            .map(|envelope| envelope.id.clone())
+            .collect::<Vec<_>>();
+        if !delivered_wakes.is_empty()
+            && let Some(state) = self.agent_mail.as_ref()
+        {
+            let mailroom = state.mailroom.clone();
+            let inbox = inbox.to_string();
+            cx.background_spawn(async move {
+                mailroom.mark_wake_delivered(&inbox, &delivered_wakes);
+            })
+            .detach();
         }
         let fyi_only = mail.iter().all(|envelope| envelope.mode == MailMode::Fyi);
         // Mail claimed for this thread means its wait is over (the reply or

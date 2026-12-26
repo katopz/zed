@@ -2789,7 +2789,7 @@ async fn test_due_wake_resumes_a_saved_thread_with_zero_live_sessions_after_the_
         )
         .await
         .expect("the departed thread is saved");
-    schedule_mail(
+    let wake = schedule_mail(
         &sender,
         &departed_id,
         "check the long job",
@@ -2837,6 +2837,18 @@ async fn test_due_wake_resumes_a_saved_thread_with_zero_live_sessions_after_the_
     assert!(
         !spool_holds_rows(&home, &mail_name),
         "the spool no longer holds the wake"
+    );
+    let delivered = home
+        .path()
+        .join("inbox")
+        .join(&mail_name)
+        .join("cur")
+        .join(format!("{}.json", wake.id));
+    let delivered: ::agent_mail::Envelope =
+        serde_json::from_slice(&std::fs::read(delivered).unwrap()).unwrap();
+    assert_eq!(
+        delivered.deliver_at, None,
+        "a wake delivered by a resume is acked, or it re-queues a day later"
     );
 }
 
