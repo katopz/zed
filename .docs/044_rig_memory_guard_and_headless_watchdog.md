@@ -1,5 +1,5 @@
 # 044 — Rig memory guard and headless watchdog
-**Status:** landed 2026-12-27 (amo). Deploy state per rig is in the table below.
+**Status:** landed 2026-12-27 (amo). Deploys are listed at the end.
 
 ## What happened (bmo, 2026-12-27, GMT+7)
 
@@ -18,3 +18,10 @@
 - `Background` alone does NOT load the agent at boot: measured on bmo after the 04:26 reboot. The rig stays dark until its heartbeat goes stale and a peer probes it. Loading at boot needs a root LaunchDaemon or auto-login, and both need the owner's password.
 - The guard has no Windows arm: the process table there costs about 300 ms a read.
 - The guard was exercised end to end with a lowered limit (killed in 3 s, no leftover child, a normal job unaffected), not with a real 72 GB allocation.
+
+## Deploys
+
+- **amo, bmo** 2026-12-27 04:32: `1b776c5057`; previous binary kept as `agent-mail.prev-044`. Self-heal proven on bmo: watchdog unloaded by hand and heartbeat aged 60 min, one `rig status bmo` from amo loaded it again and it ticked at 04:34.
+- **m3, 4090**: still on older builds. Neither is headless macOS; m3 takes no jobs and the guard has no Windows arm, so nothing here waits on them.
+
+**Reload launchd after every binary swap.** launchd pins the signature of the binary a job was loaded with. After the swap on amo, `zed-wake` stopped spawning (`last exit reason = OS_REASON_CODESIGNING`, `launchctl list` shows `-9`) while the CLI itself ran fine, so a version check does not catch it. For each `dev.agent-mail.*` job that runs `agent-mail`: `launchctl bootout <domain>/<label>`, wait until `launchctl print` fails, then `launchctl bootstrap <domain> <plist>`, and read `last exit code = 0` after one run.
