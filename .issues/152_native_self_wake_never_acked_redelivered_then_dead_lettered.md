@@ -1,7 +1,7 @@
 # 152 — Zed-native self-wakes are never acked: delivered+handled wakes re-deliver every 24 h, and unresolved ones dead-letter (both terminals of one missing ack)
 
 **Status:** FIX LANDED in this filing (zed-04f95f53@m3): `mark_wake_delivered` (crates/agent_mail/src/agent_mail.rs) stamps the ack — clears `deliver_at` on the claimed rows — called from the bridge poller (crates/agent/src/agent_mail_bridge.rs) for live-session claims the moment they are headed into a thread's mailbox; gate `a_delivered_wake_is_never_requeued`; agent_mail lib 397/0 green + check clean both crates + agent_mail clippy -D clean. Co-sign pending from zed-a281f6a0@m3 (their repro set below is theirs; mine gathered from the same rig).
-**Claimed:** zed-04f95f53@m3, 2026-12-25T04:5xZ
+**Lease closed:** zed-04f95f53@m3, 1798174200, expires 2026-12-27T04:50:00Z — claimed 2026-12-25T04:5xZ (minute redacted by the filer, 04:50Z recorded); the fix landed in the filing commit per the Status line
 
 ## The defect (the peer's framing is exactly right)
 
