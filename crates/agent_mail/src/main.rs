@@ -1,4 +1,4 @@
-use agent_mail::{Address, Mailroom, decode_payload, render};
+use agent_mail::{Address, Mailroom, decode_payload, render, render_listing};
 use anyhow::{Context as _, Result, bail};
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -297,7 +297,8 @@ fn run(args: Vec<String>) -> Result<i32> {
             }
             match mail.is_empty() {
                 true => println!("no mail"),
-                false => print!("{}", render(&mail, self_name.as_deref())),
+                false if command == "recv" => print!("{}", render(&mail, self_name.as_deref())),
+                false => print!("{}", render_listing(&mail, self_name.as_deref())),
             }
             Ok(0)
         }

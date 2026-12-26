@@ -64,6 +64,10 @@ const CLAIMED_WAKE_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a rewake may take to show up in the transcript before its row
 /// counts as dropped and goes back to `new/`.
 const DELIVERY_CONFIRM_GRACE: Duration = Duration::from_secs(60);
+
+/// How long after its claim a wake is still checked for its delivery ack. A
+/// delivered wake runs a turn, so its next hook normally comes within minutes.
+const WAKE_ACK_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// Delivered mail sits near the end of the transcript; long sessions make
 /// the whole file tens of megabytes.
 const TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
@@ -1420,6 +1424,43 @@ impl Mailroom {
         }
     }
 
+    /// Issue 152 on the Claude path: acks each recently claimed wake that the
+    /// session's transcript shows, whichever hook claimed it. A row in `cur/`
+    /// is not proof by itself, so a wake never shown stays unacked and
+    /// [`Self::requeue_stale_claimed_wakes`] still recovers it.
+    fn ack_shown_wakes(&self, names: &[String], transcript: Option<&Path>) {
+        let Some(transcript) = transcript else {
+            return;
+        };
+        let mut transcript_tail: Option<String> = None;
+        for name in names {
+            for path in list_dir(&self.inbox(name).join("cur")) {
+                let recent = path
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|claimed| {
+                        SystemTime::now()
+                            .duration_since(claimed)
+                            .is_ok_and(|age| age < WAKE_ACK_WINDOW)
+                    });
+                if !recent {
+                    continue;
+                }
+                let Ok(envelope) = read_envelope(&path) else {
+                    continue;
+                };
+                if envelope.deliver_at.is_none() {
+                    continue;
+                }
+                let tail = transcript_tail
+                    .get_or_insert_with(|| read_tail(transcript, TRANSCRIPT_TAIL_BYTES));
+                if transcript_shows(tail, &envelope.id) {
+                    self.mark_wake_delivered(name, &[envelope.id]);
+                }
+            }
+        }
+    }
+
     /// Issue 150: returns every `delivering/` row whose waiter CLI has
     /// exited to `new/`, rig-wide. A session that never runs another hook
     /// cannot settle its own rows, and a row stuck in `delivering/` is
@@ -2195,6 +2236,7 @@ impl Mailroom {
             session.as_ref().map(|session| session.pid),
             input.transcript_path.as_deref(),
         );
+        self.ack_shown_wakes(&names, input.transcript_path.as_deref());
         let self_name = session.as_ref().map(|session| session.name.as_str());
         let reader = self_name
             .map(str::to_string)
@@ -2372,6 +2414,18 @@ impl Mailroom {
 
 /// How mail is shown to the receiving model.
 pub fn render(mail: &[Envelope], self_name: Option<&str>) -> String {
+    render_as(mail, self_name, "id")
+}
+
+/// [`render`] for a command that lists mail without delivering it. The mail
+/// id sits under another attribute: a thread that lists its own armed wake
+/// puts this text in its transcript, where [`transcript_shows`] would take
+/// `id="…"` as proof that the wake was delivered.
+pub fn render_listing(mail: &[Envelope], self_name: Option<&str>) -> String {
+    render_as(mail, self_name, "mail")
+}
+
+fn render_as(mail: &[Envelope], self_name: Option<&str>, id_attribute: &str) -> String {
     // An all-fyi batch must not prompt a reply: replying is what turned one
     // blast into N turn-and-reply rounds across a fleet.
     let reply_expected = !mail.iter().all(|envelope| envelope.mode == MailMode::Fyi);
@@ -2413,7 +2467,7 @@ pub fn render(mail: &[Envelope], self_name: Option<&str>) -> String {
             mode => format!(" mode=\"{}\"", mode.as_str()),
         };
         text.push_str(&format!(
-            "<agent_mail from=\"{}\" to=\"{}\" id=\"{}\" sent_at=\"{}\"{reply_to}{scheduled}{mode}>\n{}\n</agent_mail>\n",
+            "<agent_mail from=\"{}\" to=\"{}\" {id_attribute}=\"{}\" sent_at=\"{}\"{reply_to}{scheduled}{mode}>\n{}\n</agent_mail>\n",
             envelope.from, envelope.to, envelope.id, envelope.sent_at, envelope.body
         ));
     }
@@ -3973,6 +4027,52 @@ mod tests {
         assert_eq!(room.recover_orphaned_deliveries(), 1);
         assert!(orphan_path.exists());
         assert!(!orphan_spooled.exists());
+    }
+
+    /// Issue 152, the Claude path: a delivered wake stayed `deliver_at`-bearing
+    /// in `cur/` and was delivered again a day later. Only a wake the
+    /// transcript shows is acked, and listing an armed wake is not showing it.
+    #[test]
+    fn a_wake_the_transcript_shows_is_acked_and_a_listed_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let mut wake = room
+            .compose(
+                &Address::parse("sid-ack@m3").unwrap(),
+                "me",
+                "self-wake".into(),
+                None,
+            )
+            .unwrap();
+        wake.deliver_at = Some("2026-12-21T16:30:00Z".into());
+        room.send(&wake).unwrap();
+        let context = HookContext {
+            claude_home: None,
+            skip_wait: true,
+        };
+        let transcript = dir.path().join("transcript.jsonl");
+        let hook = format!(
+            r#"{{"session_id":"sid-ack","hook_event_name":"PostToolUse","transcript_path":"{}"}}"#,
+            transcript.display()
+        );
+        let record = |text: &str| {
+            fs::write(&transcript, serde_json::json!({ "text": text }).to_string()).unwrap();
+        };
+        let row = room
+            .inbox("sid-ack")
+            .join("cur")
+            .join(format!("{}.json", wake.id));
+        let acked = || read_envelope(&row).unwrap().deliver_at.is_none();
+
+        record(&render_listing(std::slice::from_ref(&wake), None));
+        let shown = room.claude_hook_in(&hook, false, &context).unwrap();
+        assert!(shown.stdout.unwrap().contains("self-wake"));
+        room.claude_hook_in(&hook, false, &context).unwrap();
+        assert!(!acked(), "a listing is not a delivery");
+
+        record(&render(std::slice::from_ref(&wake), None));
+        room.claude_hook_in(&hook, false, &context).unwrap();
+        assert!(acked(), "the transcript shows the delivered wake");
     }
 
     /// Issue 1284: `scheduled` is the delivery-ack view — armed rows render
