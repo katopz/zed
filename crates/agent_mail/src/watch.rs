@@ -447,7 +447,12 @@ impl Mailroom {
 
     /// SessionStart hook: one event per new thread, carrying the previous
     /// thread's last paragraph from the same folder (the handoff summary).
+    /// A compacted or resumed session continues itself, so it sends nothing:
+    /// the newest other paragraph in its folder is a neighbour's work.
     pub(crate) fn send_handoff_event(&self, session: &str, cwd: &str, source: Option<String>) {
+        if matches!(source.as_deref(), Some("compact" | "resume")) {
+            return;
+        }
         let Ok(rigs) = self.rigs() else {
             return;
         };

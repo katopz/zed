@@ -695,6 +695,37 @@ fn handoff_carries_the_previous_threads_last_paragraph() {
 }
 
 #[test]
+fn only_a_new_thread_sends_a_handoff_event() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("rigs.json"),
+        r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]}}}"#,
+    )
+    .unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    let transcript = dir.path().join("neighbour.jsonl");
+    fs::write(
+        &transcript,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Suggested next actions: the holder lands 551, then I check all three commits on develop."}]}}"#,
+    )
+    .unwrap();
+    room.save_last_paragraph("neighbour", "/w/zed", &transcript);
+    let events = || {
+        fs::read_dir(dir.path().join("inbox").join(WATCH_INBOX).join("new"))
+            .map_or(0, |entries| entries.count())
+    };
+
+    for source in ["compact", "resume"] {
+        room.send_handoff_event("mine", "/w/zed", Some(source.into()));
+        assert_eq!(events(), 0, "{source} continues the same thread");
+    }
+    room.send_handoff_event("mine", "/w/zed", Some("startup".into()));
+    assert_eq!(events(), 1);
+    room.send_handoff_event("mine", "/w/zed", None);
+    assert_eq!(events(), 2);
+}
+
+#[test]
 fn backlog_uses_the_newest_lease_even_when_renewals_are_reordered() {
     let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T04:30:00Z")
         .unwrap()
