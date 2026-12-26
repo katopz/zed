@@ -1670,28 +1670,28 @@ pub fn detect(
             });
         }
     }
-    // The boss's own death (issue 091): the designated orchestrator's
-    // watchdog stopped ticking, seen from a rig that still ticks — a dead
-    // loop cannot report itself. Only the designated rig counts: `boss` is on
-    // by default in every rig's config, so a rig that never ran the watchdog
-    // is not evidence of a death.
-    if let Some(orchestrator) = rigs.orchestrator.as_deref()
-        && orchestrator != rigs.self_rig
-        && let Some(probe) = online
-            .iter()
-            .find(|(name, _)| name.as_str() == orchestrator)
-            .map(|(_, probe)| *probe)
-        && let Some(beat) = &probe.boss
-        && beat.enabled
-        && !matches!(beat.heartbeat, crate::watch::Heartbeat::Alive { .. })
-    {
+    // A watchdog's own death (issue 091), seen from a rig that still ticks: a
+    // dead loop cannot report itself. The designated orchestrator must tick;
+    // `boss` is on by default in every rig's config, so any other rig counts
+    // only once it has ticked before, and never one that travels and sleeps.
+    for (name, probe) in &online {
+        let designated = rigs.orchestrator.as_deref() == Some(name.as_str());
+        let Some(beat) = &probe.boss else { continue };
+        let dead = match beat.heartbeat {
+            Heartbeat::Alive { .. } => false,
+            Heartbeat::NeverRan => designated,
+            Heartbeat::Stale { .. } => designated || accepts_jobs(name),
+        };
+        if !dead || !beat.enabled || **name == rigs.self_rig {
+            continue;
+        }
         incidents.push(Incident {
-            fingerprint: format!("boss:heartbeat:{orchestrator}"),
+            fingerprint: format!("boss:heartbeat:{name}"),
             detail: format!(
-                "the boss watchdog on {orchestrator} is not ticking ({beat}): its re-fires, \
+                "the boss watchdog on {name} is not ticking ({beat}): its re-fires, \
                  escalations and moves have stopped — check `launchctl list | grep \
                  dev.agent-mail.watch` on that rig and re-bootstrap its plist (`rig watch \
-                 --install` rewrites it)",
+                 --install` rewrites it and prints the load command)",
                 beat = beat.heartbeat
             ),
             min_ticks: 2,
@@ -2562,6 +2562,8 @@ fn deliver_starved(
 /// environment (a `cargo: command not found` swap failure taught this).
 /// `AbandonProcessGroup`: the tick exits right after starting the
 /// orchestrator, and launchd would otherwise kill it with the job.
+/// `Background` beside the default `Aqua`: a headless rig rebooted with nobody
+/// logged in has no `gui/` domain, and an Aqua-only agent cannot load there.
 pub fn install_launchd(mailroom: &Mailroom) -> Result<PathBuf> {
     if let Err(error) = crate::jobs::require_standalone() {
         anyhow::bail!(
@@ -2586,6 +2588,8 @@ pub fn install_launchd(mailroom: &Mailroom) -> Result<PathBuf> {
   <key>WatchPaths</key><array><string>{}</string></array>
   <key>ThrottleInterval</key><integer>10</integer>
   <key>AbandonProcessGroup</key><true/>
+  <key>LimitLoadToSessionType</key>
+  <array><string>Aqua</string><string>Background</string></array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>{home}</string>

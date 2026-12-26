@@ -1691,6 +1691,33 @@ fn a_peer_ticks_for_a_dead_orchestrator_watchdog_and_never_for_its_own() {
 }
 
 #[test]
+fn a_runner_whose_watchdog_stopped_is_reported_but_a_laptop_is_not() {
+    let rigs: crate::Rigs = serde_json::from_str(
+        r#"{"self":"amo","orchestrator":"amo","rigs":{"amo":{"ssh":[]},"bmo":{"ssh":[]},"m3":{"ssh":[],"accepts_jobs":false}}}"#,
+    )
+    .unwrap();
+    let reported = |rig: &str, enabled: bool, heartbeat: Heartbeat| {
+        detect(
+            &[(
+                rig.to_string(),
+                Ok(beat(enabled, heartbeat)),
+                Duration::ZERO,
+            )],
+            &rigs,
+            &[],
+            10 * 60_000,
+        )
+        .iter()
+        .any(|incident| incident.fingerprint == format!("boss:heartbeat:{rig}"))
+    };
+    assert!(reported("bmo", true, Heartbeat::Stale { age_min: 75 }));
+    assert!(!reported("bmo", true, Heartbeat::Alive { age_min: 4 }));
+    assert!(!reported("bmo", true, Heartbeat::NeverRan));
+    assert!(!reported("bmo", false, Heartbeat::Stale { age_min: 75 }));
+    assert!(!reported("m3", true, Heartbeat::Stale { age_min: 75 }));
+}
+
+#[test]
 fn a_probe_from_an_older_agent_mail_still_decodes_without_a_boss_beat() {
     let old = serde_json::from_str::<RigProbe>(
         r#"{"rig":"bmo","os":"macos","at":"","cores":8,"quiet":true}"#,

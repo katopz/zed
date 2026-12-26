@@ -747,9 +747,10 @@ fn run(args: Vec<String>) -> Result<i32> {
                         "--install" => {
                             let path = agent_mail::watch::install_launchd(&room)?;
                             println!(
-                                "wrote {}\nload it with: launchctl bootstrap gui/$(id -u) {}",
+                                "wrote {}\nload it with: launchctl bootstrap gui/$(id -u) {path}\n\
+                                 (nobody logged in at the screen: launchctl bootstrap user/$(id -u) {path})",
                                 path.display(),
-                                path.display()
+                                path = path.display()
                             );
                             return Ok(0);
                         }
