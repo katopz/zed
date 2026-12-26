@@ -38,8 +38,11 @@ USAGE:
                        The receipt names the `*@rig` agent that actually took the mail.
   agent-mail recv [--as NAME]...   claim and print your mail (also the rig-wide `*` box)
   agent-mail peek [--as NAME]...   print pending mail without claiming it
-  agent-mail scheduled [--as NAME]... [--cancel ID]  print your scheduled (not yet due)
-                                      mail; --cancel removes one (full id or its last 8+ chars)
+  agent-mail scheduled [--as NAME]... [--cancel ID | --dead-letter ID]
+                                   print your scheduled (not yet due) mail; --cancel removes
+                                   one (full id or its last 8+ chars); --dead-letter retires
+                                   a claimed-unconfirmed wake you already handled, so it is
+                                   not redelivered (kept in the inbox's dead/)
   agent-mail whoami                your address (Claude session name, or $AGENT_MAIL_NAME)
   agent-mail register [--release] <name>  give this Claude session a stable extra inbox
                                    (`zed@rig`); refused while a live session holds it,
@@ -191,11 +194,15 @@ fn run(args: Vec<String>) -> Result<i32> {
             let mut names = vec![agent_mail::ANY_NAME.to_string()];
             let mut explicit = Vec::new();
             let mut cancel = None;
+            let mut dead_letter = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--as" => explicit.push(args.next().context("--as needs a name")?),
                     "--cancel" if command == "scheduled" => {
                         cancel = Some(args.next().context("--cancel needs a mail id")?)
+                    }
+                    "--dead-letter" if command == "scheduled" => {
+                        dead_letter = Some(args.next().context("--dead-letter needs a mail id")?)
                     }
                     other => bail!("unexpected argument {other:?}\n\n{USAGE}"),
                 }
@@ -223,7 +230,10 @@ fn run(args: Vec<String>) -> Result<i32> {
                     .find(|name| name.as_str() != agent_mail::ANY_NAME)
                     .cloned()
             });
-            if let Some(id) = cancel {
+            if cancel.is_some() && dead_letter.is_some() {
+                bail!("--cancel and --dead-letter are separate acts; give one");
+            }
+            if let Some(id) = cancel.as_ref().or(dead_letter.as_ref()) {
                 // The shared `_any` inbox is nobody's own; its wakes are not
                 // one agent's to cancel.
                 let own = names
@@ -231,13 +241,20 @@ fn run(args: Vec<String>) -> Result<i32> {
                     .filter(|name| name.as_str() != agent_mail::ANY_NAME)
                     .cloned()
                     .collect::<Vec<_>>();
-                let cancelled = room.cancel_scheduled(&own, &id)?;
-                if cancelled.is_empty() {
-                    bail!("no scheduled mail matching {id:?} in {}", own.join(", "));
+                let (rows, state, verb) = match cancel.is_some() {
+                    true => (room.cancel_scheduled(&own, id)?, "scheduled", "cancelled"),
+                    false => (
+                        room.dead_letter_claimed(&own, id)?,
+                        "claimed-unconfirmed",
+                        "dead-lettered",
+                    ),
+                };
+                if rows.is_empty() {
+                    bail!("no {state} mail matching {id:?} in {}", own.join(", "));
                 }
-                for envelope in cancelled {
+                for envelope in rows {
                     println!(
-                        "cancelled {} (due {})",
+                        "{verb} {} (due {})",
                         envelope.id,
                         envelope.deliver_at.as_deref().unwrap_or("?")
                     );

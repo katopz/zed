@@ -1321,10 +1321,18 @@ fn command_on_path(program: &str) -> bool {
     executable_in(&path, program, std::env::consts::EXE_SUFFIX)
 }
 
-/// `exe_suffix` is the platform's executable extension: on Windows the file
-/// is `nvidia-smi.exe`, and a bare-name lookup reads every rig as incapable.
-fn executable_in(search_path: &std::ffi::OsStr, program: &str, exe_suffix: &str) -> bool {
-    let file_name = format!("{program}{exe_suffix}");
+/// Whether spawning the bare name `program` would find a file, matching what
+/// `Command::new` does: it appends the platform's `exe_suffix` when absent, so
+/// on Windows `nvidia-smi` means `nvidia-smi.exe`.
+pub(crate) fn executable_in(
+    search_path: &std::ffi::OsStr,
+    program: &str,
+    exe_suffix: &str,
+) -> bool {
+    let file_name = match program.ends_with(exe_suffix) {
+        true => program.to_string(),
+        false => format!("{program}{exe_suffix}"),
+    };
     std::env::split_paths(search_path).any(|dir| dir.join(&file_name).is_file())
 }
 
@@ -2009,6 +2017,7 @@ mod tests {
             std::env::join_paths([dir.path().join("absent"), dir.path().to_path_buf()]).unwrap();
 
         assert!(executable_in(&search_path, "windows-tool", ".exe"));
+        assert!(executable_in(&search_path, "windows-tool.exe", ".exe"));
         assert!(!executable_in(&search_path, "windows-tool", ""));
         assert!(executable_in(&search_path, "unix-tool", ""));
     }

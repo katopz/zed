@@ -19,13 +19,49 @@ impl Mailroom {
     /// (the short ids the CLI prints), from `names` only, so an agent can
     /// cancel its own wakes but nobody else's. Returns the removed rows.
     pub fn cancel_scheduled(&self, names: &[String], id: &str) -> Result<Vec<Envelope>> {
+        let mut cancelled = Vec::new();
+        for (_, path, envelope) in self.rows_matching(names, "later", id)? {
+            fs::remove_file(&path).with_context(|| format!("cancel {}", path.display()))?;
+            cancelled.push(envelope);
+        }
+        Ok(cancelled)
+    }
+
+    /// Settles claimed wakes the recipient has already handled: moves the
+    /// matching `cur/` rows to `dead/`, so the stale-claim requeue stops
+    /// redelivering them (katgpt-rs issue 1289). `delivering/` rows are left
+    /// alone — a waiter holds those and settles them itself.
+    pub fn dead_letter_claimed(&self, names: &[String], id: &str) -> Result<Vec<Envelope>> {
+        let mut settled = Vec::new();
+        for (name, path, envelope) in self.rows_matching(names, "cur", id)? {
+            if envelope.deliver_at.is_none() {
+                continue;
+            }
+            let dead = self.inbox(&name).join("dead");
+            fs::create_dir_all(&dead).with_context(|| format!("creating {}", dead.display()))?;
+            let target = dead.join(format!("{}.json", envelope.id));
+            fs::rename(&path, &target)
+                .with_context(|| format!("dead-lettering {}", path.display()))?;
+            settled.push(envelope);
+        }
+        Ok(settled)
+    }
+
+    /// Rows of each inbox's `state` directory whose mail id is `id` or ends
+    /// with it, as (inbox name, file, envelope).
+    fn rows_matching(
+        &self,
+        names: &[String],
+        state: &str,
+        id: &str,
+    ) -> Result<Vec<(String, PathBuf, Envelope)>> {
         let id = id.trim();
         if id.len() < 8 {
             bail!("give at least 8 characters of the scheduled mail id, got {id:?}");
         }
-        let mut cancelled = Vec::new();
+        let mut rows = Vec::new();
         for name in names {
-            let Ok(entries) = fs::read_dir(self.inbox(name).join("later")) else {
+            let Ok(entries) = fs::read_dir(self.inbox(name).join(state)) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -36,13 +72,12 @@ impl Mailroom {
                 else {
                     continue;
                 };
-                if envelope.id == id || envelope.id.ends_with(id) {
-                    fs::remove_file(&path).with_context(|| format!("cancel {}", path.display()))?;
-                    cancelled.push(envelope);
+                if envelope.id.ends_with(id) {
+                    rows.push((name.clone(), path, envelope));
                 }
             }
         }
-        Ok(cancelled)
+        Ok(rows)
     }
 
     /// Claims `inbox`'s unread mail and renders it, together with the
@@ -214,5 +249,32 @@ mod tests {
             "another inbox's wake is out of reach"
         );
         assert_eq!(mailroom.scheduled(&["zed-you".to_string()]).len(), 1);
+    }
+
+    #[test]
+    fn dead_lettering_settles_a_claimed_wake_and_nothing_else() {
+        let (_home, mailroom) = room();
+        let me = ["zed-me".to_string()];
+        let handled = send(&mailroom, "zed-me", "handled", Some("2020-01-01T00:00:00Z"));
+        let plain = send(&mailroom, "zed-me", "plain mail", None);
+        mailroom.claim(&me).unwrap();
+        let armed = send(&mailroom, "zed-me", "armed", Some("2999-01-01T00:00:00Z"));
+
+        for untouched in [&plain, &armed] {
+            assert!(
+                mailroom
+                    .dead_letter_claimed(&me, &untouched.id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(mailroom.dead_letter_claimed(&me, "short").is_err());
+        let settled = mailroom.dead_letter_claimed(&me, &handled.id).unwrap();
+        assert_eq!(settled.len(), 1);
+
+        let states = mailroom.scheduled_states(&me);
+        assert!(states.claimed.is_empty());
+        assert_eq!(states.dead[0].id, handled.id);
+        assert_eq!(states.armed[0].id, armed.id);
     }
 }

@@ -64,6 +64,18 @@ struct Attempt {
     outcome: String,
 }
 
+impl Attempt {
+    /// A wake still pending this long after its one attempt was never claimed
+    /// by the resumed session: the job died, or never started. Measured from
+    /// the attempt, not the due time, so a relaunch of an already-old wake
+    /// gets the full window to run.
+    fn is_spent(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        parse_stamp(&self.at).is_some_and(|at| {
+            chrono::Duration::from_std(WAKE_EXPIRE).is_ok_and(|expire| now - at >= expire)
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RelaunchState {
     /// Keyed by mail id: one launch attempt per wake, ever.
@@ -204,12 +216,9 @@ fn claude_bin_resolves(claude_bin: &str, path_var: Option<&std::ffi::OsStr>) -> 
     if claude_bin.contains('/') || claude_bin.contains('\\') {
         return std::path::Path::new(claude_bin).is_file();
     }
-    let Some(path_var) = path_var else {
-        return false;
-    };
-    std::env::split_paths(path_var)
-        .map(|dir| dir.join(claude_bin))
-        .any(|candidate| candidate.is_file())
+    path_var.is_some_and(|path_var| {
+        crate::rig::executable_in(path_var, claude_bin, std::env::consts::EXE_SUFFIX)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,9 +438,17 @@ pub fn pass(
             let Some(due) = due_self_wake(&envelope, &inbox, now) else {
                 continue;
             };
-            if state.attempts.contains_key(&envelope.id) {
-                continue;
-            }
+            // Zed issue 154: an attempt row blocks a second launch, never the
+            // T-c ceiling — skipping outright kept a failed launch's wake
+            // pending until the row was pruned, which then relaunched it.
+            let spent_attempt = match state.attempts.get(&envelope.id) {
+                Some(attempt) if !attempt.is_spent(now) => continue,
+                Some(attempt) => Some(format!(
+                    "unclaimed after its relaunch ({})",
+                    attempt.outcome
+                )),
+                None => None,
+            };
             let past_expire =
                 chrono::Duration::from_std(WAKE_EXPIRE).is_ok_and(|expire| now - due >= expire);
             // Issue 098 T-b: a `zed-`-named inbox is the mail bridge's to
@@ -453,21 +470,20 @@ pub fn pass(
                 }
                 continue;
             }
+            // A live owner of the inbox claims the wake itself, whether or not
+            // a record names the inbox: a fresh liveness entry (a live Zed
+            // session — possibly the successor of the recorded dead one, zed
+            // issue 154) or a live waiter lock (an external Claude session is
+            // mid-wait, issue 098 T-b).
+            let live_here = mailroom
+                .live_agents()
+                .iter()
+                .any(|agent| agent.name == inbox);
+            if live_here || context.probe.live_waiter(&inbox, now) {
+                report.skipped_live.push(envelope.id.clone());
+                continue;
+            }
             let Some(record) = context.store.find_by_inbox(&inbox) else {
-                // Issue 098 T-b: "no record" no longer reads as unjudgeable.
-                // Sweep the live evidence first — a fresh liveness entry (a
-                // live Zed session owns the inbox) or a live waiter lock (an
-                // external Claude session is mid-wait and will claim the
-                // wake itself) both mean ALIVE; the wake stays for its owner.
-                let live_here = mailroom
-                    .live_agents()
-                    .iter()
-                    .any(|agent| agent.name == inbox);
-                let live_waiter = !live_here && context.probe.live_waiter(&inbox, now);
-                if live_here || live_waiter {
-                    report.skipped_live.push(envelope.id.clone());
-                    continue;
-                }
                 // The T-c ceiling: unmapped this long = dead-letter once.
                 if past_expire {
                     expire(
@@ -493,6 +509,10 @@ pub fn pass(
             };
             if context.probe.live_claimer(&record, now).is_some() {
                 report.skipped_live.push(envelope.id.clone());
+                continue;
+            }
+            if let Some(why) = spent_attempt {
+                expire(&mut report, &mut state, &envelope, &inbox, &why);
                 continue;
             }
             if !is_relaunchable(&record) {
@@ -1162,9 +1182,61 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_whose_relaunch_never_claimed_it_expires_a_day_later() {
+        // Zed issue 154: the attempt row hid the ceiling, so the wake of a
+        // doomed launch stayed pending until the row was pruned at 14 days
+        // and was then launched again.
+        let fixture = Fixture::new();
+        fixture.record_session("sid-dead", "mbx-doomed", DEAD_PID, Some("cli"));
+        // Already past the ceiling when first seen (the rig was off).
+        let wake = fixture.wake("mbx-doomed", 25 * 60, MailMode::Queued);
+        let launcher = CapturingLauncher::new(false);
+        let now = chrono::Utc::now();
+        let report = pass(&fixture.room, &fixture.context(&launcher), now).unwrap();
+        assert_eq!(report.launched.len(), 1, "{report:?}");
+
+        let soon = now + chrono::Duration::hours(1);
+        let report = pass(&fixture.room, &fixture.context(&launcher), soon).unwrap();
+        assert!(
+            report.expired.is_empty(),
+            "the job may still run: {report:?}"
+        );
+
+        let next_day = now + chrono::Duration::hours(25);
+        let report = pass(&fixture.room, &fixture.context(&launcher), next_day).unwrap();
+        assert_eq!(report.expired, vec![wake.id], "{report:?}");
+        assert!(report.incidents[0].detail.contains("queued"), "{report:?}");
+
+        let pruned = now + chrono::Duration::days(40);
+        pass(&fixture.room, &fixture.context(&launcher), pruned).unwrap();
+        assert_eq!(launcher.specs.borrow().len(), 1, "launched once, ever");
+    }
+
+    #[test]
+    fn a_live_successor_on_the_inbox_stops_the_relaunch_of_its_dead_predecessor() {
+        let fixture = Fixture::new();
+        fixture.record_session("sid-dead", "mbx-heir", DEAD_PID, Some("cli"));
+        let wake = fixture.wake("mbx-heir", 10, MailMode::Queued);
+        fixture
+            .room
+            .write_live_entry("mbx-heir", "idle", "native", crate::census::Provider::Glm);
+        let launcher = CapturingLauncher::new(false);
+        let report = pass(
+            &fixture.room,
+            &fixture.context(&launcher),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert!(launcher.specs.borrow().is_empty(), "{report:?}");
+        assert_eq!(report.skipped_live, vec![wake.id]);
+    }
+
+    #[test]
     fn the_bin_resolver_checks_the_recorded_path_then_path_lookup() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("claude");
+        let real = dir
+            .path()
+            .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
         fs::write(&real, "bin").unwrap();
         assert!(
             claude_bin_resolves(&real.display().to_string(), None),
