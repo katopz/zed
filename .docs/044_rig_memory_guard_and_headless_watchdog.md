@@ -22,6 +22,7 @@
 ## Deploys
 
 - **amo, bmo** 2026-12-27 04:32: `1b776c5057`; previous binary kept as `agent-mail.prev-044`. Self-heal proven on bmo: watchdog unloaded by hand and heartbeat aged 60 min, one `rig status bmo` from amo loaded it again and it ticked at 04:34.
-- **m3, 4090**: still on older builds. Neither is headless macOS; m3 takes no jobs and the guard has no Windows arm, so nothing here waits on them.
+- **amo, bmo, m3** 2026-12-27 ~05:00: `c0944f7f8f` (adds the Claude wake ack, issue 152); previous binary kept as `agent-mail.prev-152`. m3's launchd domain is `gui/502`: use `gui/$(id -u)`, never a literal 501, which unloads the job and cannot load it back.
+- **4090**: still on an older build. The memory guard has no Windows arm.
 
 **Reload launchd after every binary swap.** launchd pins the signature of the binary a job was loaded with. After the swap on amo, `zed-wake` stopped spawning (`last exit reason = OS_REASON_CODESIGNING`, `launchctl list` shows `-9`) while the CLI itself ran fine, so a version check does not catch it. For each `dev.agent-mail.*` job that runs `agent-mail`: `launchctl bootout <domain>/<label>`, wait until `launchctl print` fails, then `launchctl bootstrap <domain> <plist>`, and read `last exit code = 0` after one run.
