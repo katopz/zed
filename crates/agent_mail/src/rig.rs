@@ -1318,9 +1318,14 @@ pub fn gpu_capable() -> bool {
 
 fn command_on_path(program: &str) -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .any(|candidate| candidate.is_file())
+    executable_in(&path, program, std::env::consts::EXE_SUFFIX)
+}
+
+/// `exe_suffix` is the platform's executable extension: on Windows the file
+/// is `nvidia-smi.exe`, and a bare-name lookup reads every rig as incapable.
+fn executable_in(search_path: &std::ffi::OsStr, program: &str, exe_suffix: &str) -> bool {
+    let file_name = format!("{program}{exe_suffix}");
+    std::env::split_paths(search_path).any(|dir| dir.join(&file_name).is_file())
 }
 
 #[derive(Deserialize)]
@@ -1994,6 +1999,19 @@ fn boss_line(boss: &crate::watch::BossBeat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_lookup_appends_the_platform_executable_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("windows-tool.exe"), b"").unwrap();
+        std::fs::write(dir.path().join("unix-tool"), b"").unwrap();
+        let search_path =
+            std::env::join_paths([dir.path().join("absent"), dir.path().to_path_buf()]).unwrap();
+
+        assert!(executable_in(&search_path, "windows-tool", ".exe"));
+        assert!(!executable_in(&search_path, "windows-tool", ""));
+        assert!(executable_in(&search_path, "unix-tool", ""));
+    }
 
     #[test]
     fn a_pile_of_git_processes_outside_the_job_trees_is_not_quiet() {
