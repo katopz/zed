@@ -178,6 +178,19 @@ fn holder_alive(lines: &[String], id: &str) -> bool {
 }
 /// Memory a shared job must leave free for everything else on the rig.
 const MEM_HEADROOM_GB: f64 = 2.0;
+
+/// A runaway allocation fills a 96 GB rig in well under a minute, so this
+/// polls far faster than the poison probe.
+const MEMORY_PROBE_EVERY: Duration = Duration::from_secs(2);
+
+/// Resident memory past which a job's own process tree is killed. `--mem` only
+/// gates admission; a job that grew to 79% of bmo starved watchdogd and
+/// kernel-panicked the rig twice on 2026-12-27, killing its neighbours too.
+/// Free memory cannot be the trigger: macOS still counted 18 GB as inactive.
+/// Declaring more raises the limit, never past what the OS needs to live.
+fn memory_kill_limit_gb(declared_gb: f64, total_gb: f64) -> f64 {
+    declared_gb.max(total_gb * 0.75).min(total_gb * 0.9)
+}
 /// Pause after an exclusive job before the next one starts, so a benchmark
 /// does not measure the previous one's heat.
 const EXCLUSIVE_COOLDOWN: Duration = Duration::from_secs(60);
@@ -2709,6 +2722,12 @@ impl Mailroom {
         let timeout = record.spec.timeout_secs.map(Duration::from_secs);
         let cancel_path = running_dir.join(format!("{id}.cancel"));
         let mut last_probe = Instant::now();
+        // Unix only: the Windows process table costs ~300 ms a read.
+        let memory_limit_gb = cfg!(unix)
+            .then(rig::memory_total_gb)
+            .flatten()
+            .map(|total_gb| memory_kill_limit_gb(record.spec.needs.mem_gb, total_gb));
+        let mut last_memory_probe = Instant::now();
         // Issue 139 T8: job-tree CPU samples for the mis-classification
         // hint, taken on the poison cadence while the hint is unset.
         let samples_cpu = record.spec.lane == Lane::Exclusive || record.spec.gpu_serial;
@@ -2766,6 +2785,28 @@ impl Mailroom {
                 kill_tree(child.id());
                 child.wait().ok();
                 break ("timeout", None);
+            }
+            if let Some(limit_gb) = memory_limit_gb
+                && last_memory_probe.elapsed() >= MEMORY_PROBE_EVERY
+            {
+                last_memory_probe = Instant::now();
+                if let Some(rss_gb) = rig::tree_rss_gb(child.id())
+                    && rss_gb > limit_gb
+                {
+                    // No grace: at this size five seconds of SIGTERM can be
+                    // the difference between a dead job and a dead rig.
+                    shell::kill_tree_after(child.id(), Duration::ZERO);
+                    child.wait().ok();
+                    writeln!(
+                        log_write,
+                        "# class: memory guard - the job held {rss_gb:.0} GB resident, over this \
+                         rig's {limit_gb:.0} GB per-job limit, and was killed before it could \
+                         take the rig down. Bound its memory; resubmitting unchanged will be \
+                         killed again."
+                    )
+                    .ok();
+                    break ("failed", None);
+                }
             }
             if samples_cpu
                 && record.misclassification_hint.is_none()

@@ -519,6 +519,15 @@ pub(super) fn delete_windows_task(id: &str, log_path: &Path) {
 // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn kill_tree(pid: u32) {
+    kill_tree_after(pid, Duration::from_secs(5));
+}
+
+/// [`kill_tree`] with `grace` between SIGTERM and SIGKILL.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn kill_tree_after(pid: u32, grace: Duration) {
+    #[cfg(not(unix))]
+    let _ = grace;
     #[cfg(unix)]
     {
         // The job runs in its own process group (pgid = its pid).
@@ -527,7 +536,7 @@ pub(super) fn kill_tree(pid: u32) {
             unsafe {
                 libc::kill(-group, libc::SIGTERM);
             }
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(grace);
             // SAFETY: as above; a group already gone just returns ESRCH.
             unsafe {
                 libc::kill(-group, libc::SIGKILL);

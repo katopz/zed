@@ -789,6 +789,24 @@ pub fn tree_cpu_pct(roots: &[u32], payload_markers: &[String]) -> Option<f64> {
     )
 }
 
+/// Resident memory of the process tree rooted at `root`, `None` when the
+/// process table is blind.
+pub fn tree_rss_gb(root: u32) -> Option<f64> {
+    let table = process_table();
+    if table.blind.is_some() {
+        return None;
+    }
+    let tree = job_tree(&table.rows, &[root], &[]);
+    Some(
+        table
+            .rows
+            .iter()
+            .filter(|row| tree.contains(&row.pid))
+            .map(|row| row.rss_bytes as f64 / GIB)
+            .sum(),
+    )
+}
+
 pub fn contention(exclude_trees: &[u32], payload_markers: &[String]) -> Contention {
     let processes = process_table();
     let mut roots = exclude_trees.to_vec();
@@ -972,7 +990,13 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         starvation,
         tenants: jobs.tenants,
         via: None,
-        boss: Some(crate::watch::BossBeat::from_status(&mailroom.boss_status())),
+        boss: Some({
+            let beat = crate::watch::BossBeat::from_status(&mailroom.boss_status());
+            if beat.enabled && matches!(beat.heartbeat, crate::watch::Heartbeat::Stale { .. }) {
+                crate::watch::revive_headless_watchdog();
+            }
+            beat
+        }),
     }
 }
 
@@ -1112,7 +1136,7 @@ pub(crate) fn load_average() -> Option<f64> {
         .ok()
 }
 
-fn memory_total_gb() -> Option<f64> {
+pub(crate) fn memory_total_gb() -> Option<f64> {
     if cfg!(target_os = "macos") {
         let bytes: f64 = run("sysctl", &["-n", "hw.memsize"])?.trim().parse().ok()?;
         return Some(bytes / GIB);

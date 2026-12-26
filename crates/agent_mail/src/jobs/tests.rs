@@ -4889,3 +4889,18 @@ fn drain_reason_says_the_queue_flows_while_foreign_contention_blocks_the_isolate
     let reason = super::drain_reason(&queue, 1, false).unwrap();
     assert!(reason.contains("foreign contenders"), "{reason}");
 }
+
+#[test]
+fn the_memory_guard_stops_the_job_that_panicked_bmo_and_honours_a_declared_need() {
+    assert!(76.1 > memory_kill_limit_gb(0.0, 96.0));
+    assert_eq!(memory_kill_limit_gb(24.0, 96.0), 72.0);
+    assert_eq!(memory_kill_limit_gb(80.0, 96.0), 80.0);
+    assert!(memory_kill_limit_gb(500.0, 96.0) < 96.0 - MEM_HEADROOM_GB);
+}
+
+#[cfg(unix)]
+#[test]
+fn tree_rss_counts_the_tree_it_is_asked_about() {
+    let own = rig::tree_rss_gb(std::process::id()).unwrap();
+    assert!(own > 0.0 && own < rig::memory_total_gb().unwrap(), "{own}");
+}

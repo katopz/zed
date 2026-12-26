@@ -2613,6 +2613,58 @@ pub fn install_launchd(mailroom: &Mailroom) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Loads this rig's stopped watchdog when nobody is logged in at the screen.
+/// launchd loads LaunchAgents at GUI login only, so a headless rig that
+/// reboots stays dark until something bootstraps the plist; a peer's probe is
+/// the one agent-mail process still sure to run here. A rig with a GUI session
+/// is left alone: there an unloaded watchdog was unloaded by hand.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+pub fn revive_headless_watchdog() {
+    if !cfg!(target_os = "macos") || crate::jobs::require_standalone().is_err() {
+        return;
+    }
+    let Some(plist) = std::env::var_os("HOME")
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library/LaunchAgents")
+                .join(format!("{LAUNCHD_LABEL}.plist"))
+        })
+        .filter(|plist| plist.exists())
+    else {
+        return;
+    };
+    let launchctl = |args: &[&str]| {
+        crate::command("launchctl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    #[cfg(unix)]
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
+    if launchctl(&["print", &format!("gui/{uid}")])
+        || launchctl(&["print", &format!("user/{uid}/{LAUNCHD_LABEL}")])
+    {
+        return;
+    }
+    match launchctl(&[
+        "bootstrap",
+        &format!("user/{uid}"),
+        &plist.to_string_lossy(),
+    ]) {
+        true => eprintln!("[watch] headless rig: watchdog was not loaded, bootstrapped it"),
+        false => eprintln!(
+            "[watch] headless rig: watchdog is not loaded and `launchctl bootstrap` refused {}",
+            plist.display()
+        ),
+    }
+}
+
 pub const LAUNCHD_LABEL: &str = "dev.agent-mail.watch";
 /// Set in the orchestrator's environment; agent-mail hooks ignore sessions carrying it.
 pub const ORCHESTRATOR_ENV: &str = "AGENT_MAIL_ORCHESTRATOR";
