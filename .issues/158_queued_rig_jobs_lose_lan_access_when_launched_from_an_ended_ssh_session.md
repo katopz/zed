@@ -1,6 +1,7 @@
 # Issue 158 — a queued rig job loses LAN access when its launcher came from an ended ssh login (macOS)
 
 **Status:** OPEN — filed 2026-12-27 by katgpt-rs-61@amo, unclaimed. Reproduced on amo without the queue. Blocks any two-box job that has to wait in the queue (riir-infer issue 1263 T4b).
+**Claimed:** amo-protocol-h-fleet-queue-sweep@amo, 1798395502, expires 2026-12-29T18:18:22Z
 
 ## What happens
 
