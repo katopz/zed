@@ -1104,10 +1104,7 @@ impl Mailroom {
     /// `01a29885`), and dead-lettered (`dead/`). Every row carries its
     /// `deliver_at`; ordinary claimed mail is not a wake and is not listed.
     /// Corrupt rows are skipped per row, never as a batch (issue 094 row A).
-    pub fn scheduled_states(
-        &self,
-        names: &[String],
-    ) -> ScheduledStates {
+    pub fn scheduled_states(&self, names: &[String]) -> ScheduledStates {
         let mut armed = Vec::new();
         let mut claimed = Vec::new();
         let mut dead = Vec::new();
@@ -1134,7 +1131,11 @@ impl Mailroom {
         sort(&mut armed);
         sort(&mut claimed);
         sort(&mut dead);
-        ScheduledStates { armed, claimed, dead }
+        ScheduledStates {
+            armed,
+            claimed,
+            dead,
+        }
     }
 
     /// Inbox names with any row still parked in `later/` (scheduled, not yet
@@ -1563,14 +1564,29 @@ impl Mailroom {
                         requeued += 1;
                     }
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(error) => eprintln!(
-                        "agent-mail: requeueing {} failed: {error}",
-                        path.display()
-                    ),
+                    Err(error) => {
+                        eprintln!("agent-mail: requeueing {} failed: {error}", path.display())
+                    }
                 }
             }
         }
         requeued
+    }
+
+    /// Issue 152: `recv` hands its mail to the reader itself, and a Codex or
+    /// plain-terminal reader has no hook to ack a scheduled wake later. Call
+    /// this only once the mail is written out: an unprinted wake must stay
+    /// unacked so the stale pass delivers it again.
+    pub fn ack_read_wakes(&self, names: &[String], mail: &[Envelope]) -> usize {
+        let wakes = mail
+            .iter()
+            .filter(|envelope| envelope.deliver_at.is_some())
+            .map(|envelope| envelope.id.clone())
+            .collect::<Vec<_>>();
+        names
+            .iter()
+            .map(|name| self.mark_wake_delivered(name, &wakes))
+            .sum()
     }
 
     /// Issue 152: write the delivery ack on claimed scheduled wakes. The
@@ -1612,7 +1628,9 @@ impl Mailroom {
             let serialized = match serde_json::to_vec(&envelope) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    eprintln!("agent-mail: stamping delivered wake {id} in {inbox} failed: {error}");
+                    eprintln!(
+                        "agent-mail: stamping delivered wake {id} in {inbox} failed: {error}"
+                    );
                     continue;
                 }
             };
@@ -4219,6 +4237,45 @@ mod tests {
         assert!(
             ordinary_cur.exists(),
             "ordinary claimed mail is never requeued"
+        );
+    }
+
+    #[test]
+    fn a_wake_read_with_recv_is_not_delivered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let names = ["reader".to_string()];
+        let send_wake = |body: &str| {
+            let mut envelope = room
+                .compose(&Address::parse("reader").unwrap(), "me", body.into(), None)
+                .unwrap();
+            envelope.deliver_at = Some("2026-12-21T16:30:00Z".into());
+            room.send(&envelope).unwrap();
+            envelope.id
+        };
+        let read = send_wake("printed by recv");
+        let mail = room.claim(&names).unwrap();
+        assert_eq!(room.ack_read_wakes(&names, &mail), 1);
+        let unprinted = send_wake("claimed but never printed");
+        room.claim(&names).unwrap();
+
+        let cur = dir.path().join("inbox/reader/cur");
+        for id in [&read, &unprinted] {
+            fs::File::options()
+                .write(true)
+                .open(cur.join(format!("{id}.json")))
+                .unwrap()
+                .set_modified(SystemTime::now() - CLAIMED_WAKE_STALE * 2)
+                .unwrap();
+        }
+        room.recover_orphaned_deliveries();
+        let redelivered = room.claim(&names).unwrap();
+        assert_eq!(
+            redelivered
+                .iter()
+                .map(|envelope| envelope.id.as_str())
+                .collect::<Vec<_>>(),
+            [unprinted.as_str()]
         );
     }
 

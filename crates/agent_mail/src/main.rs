@@ -1,6 +1,6 @@
 use agent_mail::{Address, Mailroom, decode_payload, render, render_listing};
 use anyhow::{Context as _, Result, bail};
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
@@ -297,7 +297,12 @@ fn run(args: Vec<String>) -> Result<i32> {
             }
             match mail.is_empty() {
                 true => println!("no mail"),
-                false if command == "recv" => print!("{}", render(&mail, self_name.as_deref())),
+                false if command == "recv" => {
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(render(&mail, self_name.as_deref()).as_bytes())?;
+                    stdout.flush()?;
+                    room.ack_read_wakes(&names, &mail);
+                }
                 false => print!("{}", render_listing(&mail, self_name.as_deref())),
             }
             Ok(0)
