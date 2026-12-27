@@ -4991,6 +4991,102 @@ async fn test_search_matches_thread_mail_address(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_search_matches_codex_and_claude_mail_addresses(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let codex_session = "019b5d6e-7a10-7c33-9d1e-15e7e4157b80";
+    let threads = [
+        (codex_session, "Codex Lane", agent_servers::CODEX_ID),
+        (
+            "claude-known",
+            "Claude Lane",
+            agent_servers::CLAUDE_AGENT_ID,
+        ),
+        (
+            "claude-unregistered",
+            "Nameless Lane",
+            agent_servers::CLAUDE_AGENT_ID,
+        ),
+    ];
+    let saved_metadata = |session: &str, cx: &App| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entries()
+            .find(|entry| {
+                entry
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|id| id.0.as_ref() == session)
+            })
+            .cloned()
+            .unwrap()
+    };
+    for (session, title, agent_id) in threads {
+        save_thread_metadata(
+            acp::SessionId::new(Arc::from(session)),
+            Some(title.into()),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+            None,
+            None,
+            &project,
+            cx,
+        );
+        cx.update(|_, cx| {
+            let mut metadata = saved_metadata(session, cx);
+            metadata.agent_id = AgentId::new(agent_id);
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+        });
+    }
+    sidebar.update(cx, |sidebar, cx| {
+        let names = HashMap::from([("claude-known".to_string(), "katgpt-rs-e1".to_string())]);
+        sidebar.set_claude_mail_names(names, cx);
+    });
+    cx.run_until_parked();
+
+    for (query, title) in [
+        ("codex-15e7e4157b80", "Codex Lane"),
+        ("15e7e415", "Codex Lane"),
+        ("katgpt-rs-e1", "Claude Lane"),
+    ] {
+        type_in_search(&sidebar, query, cx);
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec![
+                "v [my-project]".to_string(),
+                format!("  {title}  <== selected"),
+            ],
+            "{query}"
+        );
+    }
+    for query in ["codex-", "katgpt-rs", "zed-claudeun"] {
+        type_in_search(&sidebar, query, cx);
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            Vec::<String>::new(),
+            "{query} names no particular thread"
+        );
+    }
+
+    sidebar.read_with(cx, |sidebar, cx| {
+        let inbox = |session: &str| {
+            sidebar
+                .badge_mail_address(&saved_metadata(session, cx), [None, None], cx)
+                .map(|address| address.split('@').next().unwrap_or_default().to_string())
+        };
+        assert_eq!(inbox(codex_session).as_deref(), Some("codex-15e7e4157b80"));
+        assert_eq!(inbox("claude-known").as_deref(), Some("katgpt-rs-e1"));
+        assert_eq!(
+            inbox("claude-unregistered"),
+            None,
+            "an unregistered session gets no guessed name"
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_escape_from_search_focuses_first_thread(cx: &mut TestAppContext) {
     // Scenario: A user searches, finds what they need, then presses Escape
     // in the search field to hand keyboard control back to the thread list.
@@ -18482,6 +18578,12 @@ fn test_mail_address_matches_query_needs_the_distinguishing_part() {
         "short names need only themselves"
     );
     assert!(!mail_address_matches_query("task-probe@amo", "amo"));
+    assert!(mail_address_matches_query("katgpt-rs-e1@m3", "rs-e1"));
+    assert!(!mail_address_matches_query("katgpt-rs-e1@m3", "katgpt-rs"));
+    assert!(!mail_address_matches_query(
+        "codex-15e7e4157b80@m3",
+        "codex-"
+    ));
 }
 
 #[test]

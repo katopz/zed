@@ -9,6 +9,7 @@
 use crate::{Mailroom, validate_name};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -293,6 +294,33 @@ impl SessionStore {
             .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
     }
 
+    /// The inbox name to show for each recorded session, by session id: its
+    /// newest name that no other session has used since. Claude Code reuses
+    /// its short names, so without that check a dead session would be shown
+    /// under the address of the live one that took its name.
+    pub fn current_names(&self) -> HashMap<String, String> {
+        let mut records = self.all();
+        records.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
+        let owners: HashMap<&str, &str> = records
+            .iter()
+            .flat_map(|record| {
+                record
+                    .names
+                    .iter()
+                    .map(|name| (name.as_str(), record.session_id.as_str()))
+            })
+            .collect();
+        records
+            .iter()
+            .filter_map(|record| {
+                let name = record.names.iter().rev().find(|name| {
+                    owners.get(name.as_str()).copied() == Some(record.session_id.as_str())
+                })?;
+                Some((record.session_id.clone(), name.clone()))
+            })
+            .collect()
+    }
+
     /// Removes records (and stray staging files) older than `retention`.
     /// A record's age is its `updated_at`; an unreadable file ages by mtime.
     pub fn prune(&self, now: chrono::DateTime<chrono::Utc>, retention: Duration) -> usize {
@@ -488,6 +516,43 @@ impl SessionLiveness<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_names_never_show_a_name_another_session_took_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let start = chrono::Utc::now();
+        let mut minute = 0;
+        let mut sight = |session_id: &str, names: &[&str]| {
+            minute += 1;
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            store
+                .record(
+                    &SessionSighting {
+                        session_id,
+                        names: &names,
+                        cwd: "/repo",
+                        entrypoint: Some("sdk-ts"),
+                        pid: None,
+                        event: SessionEvent::Start,
+                    },
+                    start + chrono::Duration::minutes(minute),
+                )
+                .unwrap();
+        };
+        sight("resumed", &["zed-01"]);
+        sight("resumed", &["zed-02"]);
+        sight("fell-back", &["zed-03", "zed-04"]);
+        sight("dead", &["zed-05"]);
+        sight("live", &["zed-04", "zed-05"]);
+
+        let names = store.current_names();
+
+        assert_eq!(names.get("resumed").unwrap(), "zed-02", "the newest name");
+        assert_eq!(names.get("fell-back").unwrap(), "zed-03");
+        assert_eq!(names.get("dead"), None, "its only name is taken");
+        assert_eq!(names.get("live").unwrap(), "zed-05");
+    }
 
     #[test]
     fn codex_inbox_keeps_the_random_tail_of_the_thread_id() {

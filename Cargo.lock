@@ -17218,6 +17218,8 @@ dependencies = [
  "action_log",
  "agent",
  "agent-client-protocol",
+ "agent_mail",
+ "agent_servers",
  "agent_settings",
  "agent_ui",
  "anyhow",

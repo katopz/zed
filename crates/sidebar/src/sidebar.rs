@@ -58,6 +58,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
     AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
@@ -294,8 +295,9 @@ fn split_leading_icon_char(
 /// Whether `query` names a thread's agent-mail address (`zed-38fc5058@amo`,
 /// or an `[M]` thread's `task-probe@amo`), case-insensitively. The match must
 /// cover at least four characters of the address's distinguishing part (the
-/// id, or the whole name for short names) — the shared `zed-` prefix and
-/// `@rig` suffix alone would make a query like `amo` match every thread.
+/// id, or the whole name for short names) — the shared `zed-` or `codex-`
+/// prefix, the repo part of a Claude name (`katgpt-rs-e1`) and the `@rig`
+/// suffix alone would make a query like `amo` match every thread.
 fn mail_address_matches_query(address: &str, query: &str) -> bool {
     const MIN_DISTINGUISHING_CHARS: usize = 4;
     let address = address.to_lowercase();
@@ -304,10 +306,15 @@ fn mail_address_matches_query(address: &str, query: &str) -> bool {
         return false;
     }
     let distinguishing_end = address.find('@').unwrap_or(address.len());
-    let distinguishing_start = if address.starts_with("zed-") {
-        "zed-".len()
-    } else {
-        0
+    let name = address.get(..distinguishing_end).unwrap_or(&address);
+    let is_claude_suffix =
+        |suffix: &str| suffix.len() == 2 && suffix.chars().all(|char| char.is_ascii_hexdigit());
+    let distinguishing_start = match name.rsplit_once('-') {
+        Some((repo, suffix)) if is_claude_suffix(suffix) => repo.len() + 1,
+        _ => ["zed-", "codex-"]
+            .into_iter()
+            .find(|prefix| name.starts_with(prefix))
+            .map_or(0, str::len),
     };
     let required = MIN_DISTINGUISHING_CHARS.min(distinguishing_end - distinguishing_start);
     address.match_indices(&query).any(|(start, matched)| {
@@ -351,6 +358,16 @@ fn cached_self_rig() -> Option<SharedString> {
     SELF_RIG
         .get_or_init(|| agent::self_rig().map(Into::into))
         .clone()
+}
+
+const CLAUDE_MAIL_NAMES_REFRESH: Duration = Duration::from_secs(30);
+
+fn load_claude_mail_names() -> HashMap<String, String> {
+    agent_mail::Mailroom::from_env()
+        .map(|mailroom| {
+            agent_mail::session_record::SessionStore::for_mailroom(&mailroom).current_names()
+        })
+        .unwrap_or_default()
 }
 
 /// Picks a single glyph to render as the icon from a detected title prefix.
@@ -940,6 +957,9 @@ pub struct Sidebar {
     /// updated within [`WEEKLY_FILTER_DAYS`]; the header filter icon toggles
     /// it so the full history can be listed on demand.
     weekly_filter_enabled: bool,
+    /// Agent-mail inbox name per Claude session id. Claude Code picks these
+    /// names itself, so they are read from the session records its hooks write.
+    claude_mail_names: HashMap<String, String>,
 }
 
 impl Sidebar {
@@ -1047,6 +1067,28 @@ impl Sidebar {
         })
         .detach();
 
+        // Tests set the names themselves and must not read the real mailroom.
+        if !cfg!(test) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let names = cx
+                        .background_executor()
+                        .spawn(async { load_claude_mail_names() })
+                        .await;
+                    if this
+                        .update(cx, |this, cx| this.set_claude_mail_names(names, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(CLAUDE_MAIL_NAMES_REFRESH)
+                        .await;
+                }
+            })
+            .detach();
+        }
+
         let deferred_multi_workspace = multi_workspace.downgrade();
         cx.defer_in(window, move |this, window, cx| {
             if let Some(multi_workspace) = deferred_multi_workspace.upgrade() {
@@ -1096,6 +1138,7 @@ impl Sidebar {
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
             weekly_filter_enabled: true,
+            claude_mail_names: HashMap::new(),
         }
     }
 
@@ -2161,30 +2204,9 @@ impl Sidebar {
                     // peers and job mail name it by, and it is not in the title.
                     // Substring, not fuzzy: every address shares `zed-…@rig`, so
                     // a fuzzy subsequence like `amo` would match every thread.
-                    let address_matched = thread.metadata.agent_id.as_ref()
-                        == ZED_AGENT_ID.as_ref()
-                        && thread
-                            .metadata
-                            .session_id
-                            .as_ref()
-                            .is_some_and(|session_id| {
-                                Self::badge_thread_mail_address(
-                                    session_id,
-                                    [active_workspace.as_ref(), None],
-                                    cx,
-                                )
-                                .map_or_else(
-                                    // Without a rig config there is no `@rig`, but the
-                                    // inbox name is still what mail and logs show.
-                                    || {
-                                        mail_address_matches_query(
-                                            &agent::native_thread_mail_name(session_id),
-                                            &query,
-                                        )
-                                    },
-                                    |address| mail_address_matches_query(&address, &query),
-                                )
-                            });
+                    let address_matched = self
+                        .badge_mail_address(&thread.metadata, [active_workspace.as_ref(), None], cx)
+                        .is_some_and(|address| mail_address_matches_query(&address, &query));
                     if workspace_matched
                         || !thread.highlight_positions.is_empty()
                         || worktree_matched
@@ -4197,24 +4219,45 @@ impl Sidebar {
         )
     }
 
-    /// Id-badge path: runs on every row render, so the fallback derives
-    /// `zed-<id>@<rig>` from the process-cached rig name instead of
-    /// re-reading `rigs.json` per frame.
-    fn badge_thread_mail_address(
-        session_id: &acp::SessionId,
+    /// Id-badge and search path: runs on every row render, so it must not
+    /// touch the disk. Without a rig config there is no `@rig`, but the inbox
+    /// name is still what mail and logs show.
+    fn badge_mail_address(
+        &self,
+        metadata: &ThreadMetadata,
         workspaces: [Option<&Entity<Workspace>>; 2],
         cx: &App,
     ) -> Option<String> {
-        Self::thread_mail_address_with_fallback(
-            session_id,
-            workspaces,
-            || {
-                cached_self_rig().map(|self_rig| {
-                    format!("{}@{self_rig}", agent::native_thread_mail_name(session_id))
-                })
-            },
-            cx,
-        )
+        let session_id = metadata.session_id.as_ref()?;
+        let address = |name: String| match cached_self_rig() {
+            Some(self_rig) => format!("{name}@{self_rig}"),
+            None => name,
+        };
+        match metadata.agent_id.as_ref() {
+            id if id == ZED_AGENT_ID.as_ref() => Self::thread_mail_address_with_fallback(
+                session_id,
+                workspaces,
+                || Some(address(agent::native_thread_mail_name(session_id))),
+                cx,
+            ),
+            agent_servers::CODEX_ID => {
+                agent_mail::session_record::codex_thread_inbox(&session_id.0).map(address)
+            }
+            agent_servers::CLAUDE_AGENT_ID => self
+                .claude_mail_names
+                .get(session_id.0.as_ref())
+                .cloned()
+                .map(address),
+            _ => None,
+        }
+    }
+
+    fn set_claude_mail_names(&mut self, names: HashMap<String, String>, cx: &mut Context<Self>) {
+        if self.claude_mail_names != names {
+            self.claude_mail_names = names;
+            self.schedule_update_entries(false, cx);
+            cx.notify();
+        }
     }
 
     fn open_closed_native_thread_as_markdown(
@@ -6975,20 +7018,11 @@ impl Sidebar {
         } else {
             let thread_id_string = thread.metadata.thread_id.to_key_string();
             let short_id: SharedString = short_thread_id(&thread_id_string).to_string().into();
-            let agent_id = thread
-                .metadata
-                .session_id
-                .as_ref()
-                .and_then(|session_id| {
-                    is_zed_thread.then(|| {
-                        Self::badge_thread_mail_address(
-                            session_id,
-                            [open_workspace.as_ref(), active_workspace.as_ref()],
-                            cx,
-                        )
-                    })
-                })
-                .flatten();
+            let agent_id = self.badge_mail_address(
+                &thread.metadata,
+                [open_workspace.as_ref(), active_workspace.as_ref()],
+                cx,
+            );
             Some(
                 h_flex()
                     .gap_0p5()
@@ -7306,6 +7340,10 @@ impl Sidebar {
         let sidebar = cx.weak_entity();
 
         let can_open_as_markdown = thread.is_live || is_zed_thread;
+        let external_mail_address = match is_zed_thread {
+            true => None,
+            false => self.badge_mail_address(&thread.metadata, [None, None], cx),
+        };
         let folder_paths = thread.metadata.folder_paths().clone();
 
         right_click_menu(context_menu_id)
@@ -7326,15 +7364,14 @@ impl Sidebar {
                         .read(cx)
                         .entry(thread_id)
                         .is_some_and(|metadata| metadata.continued_from_session_id.is_some());
-                    let mail_address = is_zed_thread
-                        .then(|| {
-                            Self::native_thread_mail_address(
-                                &session_id,
-                                [open_workspace.as_ref(), active_workspace.as_ref()],
-                                cx,
-                            )
-                        })
-                        .flatten();
+                    let mail_address = match is_zed_thread {
+                        true => Self::native_thread_mail_address(
+                            &session_id,
+                            [open_workspace.as_ref(), active_workspace.as_ref()],
+                            cx,
+                        ),
+                        false => external_mail_address.clone(),
+                    };
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
                         menu = menu.entry(
                             if is_pinned {
