@@ -20,6 +20,7 @@ fn probe(rig: &str) -> RigProbe {
         quiet: true,
         not_quiet_because: Vec::new(),
         outbox: Vec::new(),
+        unclaimable_mail: 0,
         repos: Vec::new(),
         watch_last_tick: None,
         owner_mail: 0,
@@ -981,6 +982,123 @@ fn tick_is_free_until_the_interval_elapses() {
     );
 }
 
+#[test]
+fn a_stood_down_tick_still_delivers_parked_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let mut rigs = room.rigs().unwrap();
+    rigs.rigs.insert(
+        "m3".into(),
+        crate::Rig {
+            ssh: vec![crate::SshRoute::Direct("nobody@127.0.0.1".into())],
+            bin: Some("/nonexistent/agent-mail".into()),
+            ..crate::Rig::default()
+        },
+    );
+    fs::write(
+        dir.path().join("rigs.json"),
+        serde_json::to_string(&rigs).unwrap(),
+    )
+    .unwrap();
+    // The lane is off here and the only other rig is unreachable: no leader.
+    fs::write(dir.path().join("watch.json"), r#"{"boss":false}"#).unwrap();
+    let to = Address::parse("zed-bb@m3").unwrap();
+    let envelope = room.compose(&to, "jobs", "done".into(), None).unwrap();
+    assert!(room.send(&envelope).unwrap().queued.is_some());
+    let parked_dir = dir.path().join("outbox/m3");
+    let parked = crate::outbox_files(&parked_dir).remove(0).2;
+    fs::rename(
+        &parked,
+        parked_dir.join(format!("1_0_{}.json", envelope.id)),
+    )
+    .unwrap();
+
+    let report = tick(&room, true).unwrap();
+
+    assert!(report.ran);
+    assert_eq!(report.leader, None);
+    let (_, attempts, _) = crate::outbox_files(&parked_dir).remove(0);
+    assert_eq!(attempts, 1, "the tick tried to deliver it");
+    let state: WatchState =
+        serde_json::from_slice(&fs::read(dir.path().join("watch/state.json")).unwrap()).unwrap();
+    assert_eq!(state.ticks, 1, "the heartbeat is still recorded");
+}
+
+#[test]
+fn mail_no_agent_can_claim_is_an_incident_answered_from_another_rig() {
+    let agentless = |results: &[(String, Result<RigProbe>, Duration)]| {
+        detect(results, &rigs(), &[], 600_000)
+            .into_iter()
+            .filter(|incident| incident.fingerprint.starts_with("agentless:"))
+            .collect::<Vec<_>>()
+    };
+    let online = |probe: RigProbe| (probe.rig.clone(), Ok(probe), Duration::ZERO);
+    let staffed = || RigProbe {
+        agents: vec![Agent {
+            name: "katgpt-rs-1".into(),
+            status: "busy".into(),
+            cwd: String::new(),
+            idle_minutes: None,
+            last_paragraph: None,
+            last_commit_age_secs: None,
+            wake_scheduled: false,
+            auto_prompt: false,
+        }],
+        ..probe("amo")
+    };
+
+    assert!(
+        agentless(&[online(staffed()), online(probe("bmo"))]).is_empty(),
+        "a rig with no agents and nothing waiting is a normal runner"
+    );
+
+    let owing = |rig: &str| RigProbe {
+        unclaimable_mail: 45,
+        ..probe(rig)
+    };
+    let incidents = agentless(&[online(staffed()), online(owing("bmo")), online(owing("m3"))]);
+    assert_eq!(incidents.len(), 1, "m3 takes no jobs");
+    let incident = &incidents[0];
+    assert_eq!(incident.fingerprint, "agentless:bmo");
+    assert_eq!(incident.min_ticks, 3);
+    assert!(incident.detail.contains("ask one agent on amo to"));
+
+    let mut entry = IncidentState::default();
+    let gates: Vec<RoundGate> = (0..3)
+        .map(|_| gate_round(&mut entry, incident, 1_000_000_000, 0))
+        .collect();
+    assert_eq!(gates, [RoundGate::Wait, RoundGate::Wait, RoundGate::Wake]);
+}
+
+#[test]
+fn the_probe_counts_dispatches_only_while_no_agent_is_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let room = Mailroom::new(dir.path().to_path_buf());
+    room.init("bmo").unwrap();
+    let inbox = dir.path().join("inbox/_any/new");
+    fs::create_dir_all(&inbox).unwrap();
+    let to = Address::parse("zed-bb@bmo").unwrap();
+    let envelope = room.compose(&to, "jobs", "work".into(), None).unwrap();
+    fs::write(
+        inbox.join(format!("{}.json", envelope.id)),
+        serde_json::to_vec(&envelope).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(crate::rig::unclaimable_mail(&room, &[]), 1);
+    let agent = Agent {
+        name: "katgpt-rs-1".into(),
+        status: "idle".into(),
+        cwd: String::new(),
+        idle_minutes: None,
+        last_paragraph: None,
+        last_commit_age_secs: None,
+        wake_scheduled: false,
+        auto_prompt: false,
+    };
+    assert_eq!(crate::rig::unclaimable_mail(&room, &[agent]), 0);
+}
+
 // ── Issue 091: the boss section's data ───────────────────────────
 
 const MINUTE_MS: i64 = 60_000;
@@ -1207,11 +1325,7 @@ fn boss_status_reports_the_lane_switch_and_its_queue() {
     // entirely, so an old binary reading a new beat and the reverse agree.
     let mut unelected = state;
     unelected.leader = None;
-    let beat = BossBeat::from_status(&boss_status(
-        &WatchConfig::default(),
-        Some(&unelected),
-        now,
-    ));
+    let beat = BossBeat::from_status(&boss_status(&WatchConfig::default(), Some(&unelected), now));
     let json = serde_json::to_value(&beat).unwrap();
     assert!(json.get("leader").is_none(), "{}", json.to_string());
 }

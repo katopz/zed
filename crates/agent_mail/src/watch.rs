@@ -909,6 +909,10 @@ pub fn tick(mailroom: &Mailroom, force: bool) -> Result<TickReport> {
             return Ok(TickReport::default());
         }
     };
+    // Before the election: the other flushers live inside agent sessions, so on
+    // a rig without one this tick is the only thing that delivers parked mail.
+    // `rig probe` must not do it, as one dead route outlasts its SSH timeout.
+    mailroom.flush_outbox();
     let events: Vec<HandoffEvent> = mailroom
         .claim(&watch_names)?
         .into_iter()
@@ -1723,6 +1727,31 @@ pub fn detect(
             incidents.push(Incident {
                 fingerprint: format!("outbox:{name}->{target}"),
                 detail: format!("{count} message(s) on {name} waiting for unreachable {target}"),
+                min_ticks: 3,
+                reset_key: None,
+            });
+        }
+        // A job rig may well run without agents; what must not pass silently
+        // is mail there that only an agent could take.
+        if accepts_jobs(name) && probe.unclaimable_mail > 0 {
+            let staffed: Vec<&str> = online
+                .iter()
+                .filter(|(_, probe)| !probe.agents.is_empty())
+                .map(|(name, _)| name.as_str())
+                .collect();
+            incidents.push(Incident {
+                fingerprint: format!("agentless:{name}"),
+                detail: format!(
+                    "rig {name} has no live agent and {count} `*@{name}` message(s) nobody there \
+                     will read. Do not mail {name}, that parks too: ask one agent on {staffed} to \
+                     run `agent-mail recv --as agentless-triage` on {name} and re-send what still \
+                     matters to a live agent",
+                    count = probe.unclaimable_mail,
+                    staffed = match staffed.is_empty() {
+                        true => "another rig".to_string(),
+                        false => staffed.join(" or "),
+                    },
+                ),
                 min_ticks: 3,
                 reset_key: None,
             });

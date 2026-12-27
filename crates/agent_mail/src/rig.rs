@@ -61,6 +61,10 @@ pub struct RigProbe {
     pub not_quiet_because: Vec<String>,
     #[serde(default)]
     pub outbox: Vec<(String, usize)>,
+    /// `*@rig` messages waiting here while no agent is live to claim one; 0
+    /// whenever an agent is, since its poller takes them.
+    #[serde(default)]
+    pub unclaimable_mail: usize,
     /// HEAD of each tracked repo (`riir-*`, `seal-*`, `katgpt-rs`), for drift.
     #[serde(default)]
     pub repos: Vec<RepoHead>,
@@ -955,6 +959,7 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
                 crate::jobs::drain_reason(&jobs.queued, jobs.running.len(), contention.quiet())
             });
     let not_quiet_because = quiet_reasons(contention.not_quiet_because, jobs.running.len());
+    let agents = claude_agents(mailroom);
     RigProbe {
         rig,
         os: std::env::consts::OS.into(),
@@ -967,7 +972,8 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         power: contention.power,
         cpu_speed_limit: contention.cpu_speed_limit,
         gpus: gpus(),
-        agents: claude_agents(mailroom),
+        unclaimable_mail: unclaimable_mail(mailroom, &agents),
+        agents,
         repos: repo_heads(),
         owner_mail: mailroom.peek(&[OWNER_INBOX.to_string()]).len(),
         watch_last_tick: mailroom
@@ -1372,6 +1378,15 @@ struct SessionFile {
     cwd: Option<String>,
     #[serde(rename = "statusUpdatedAt")]
     status_updated_at: Option<i64>,
+}
+
+/// `agents` lists Claude sessions only, so the live registry decides for the
+/// other providers.
+pub(crate) fn unclaimable_mail(mailroom: &Mailroom, agents: &[Agent]) -> usize {
+    match agents.is_empty() && mailroom.live_agents().is_empty() {
+        true => mailroom.peek(&[crate::ANY_NAME.to_string()]).len(),
+        false => 0,
+    }
 }
 
 fn claude_agents(mailroom: &Mailroom) -> Vec<Agent> {
