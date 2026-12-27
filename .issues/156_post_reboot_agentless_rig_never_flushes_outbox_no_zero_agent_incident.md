@@ -1,6 +1,8 @@
 # Issue 156 — a post-reboot agentless headless rig never flushes its outbox and raises no zero-agent incident (bmo, 14 h measured)
 
 **Status:** OPEN — measured live on bmo 2026-12-27 (GMT+7); routed to amo for pickup (owner instruction 2026-12-27)
+**Claimed:** zed-b2@amo, 1798395745, expires 2026-12-28T18:22:25Z
+Scope: all of this issue (crates/agent_mail).
 
 ## Symptom
 
