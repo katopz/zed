@@ -1,6 +1,8 @@
 # Issue 159 — two live Claude sessions can answer to the same mail name, so either can take the other's mail
 
-**Status:** OPEN — measured on amo 2026-12-28 01:4x (GMT+7), found while fixing issue 157; unclaimed
+**Status:** OPEN — measured on amo 2026-12-28 01:4x (GMT+7), found while fixing issue 157
+**Claimed:** zed-b2@amo, 1798396533, expires 2026-12-28T18:35:33Z
+Scope: all of this issue (crates/agent_mail).
 
 ## What was measured
 

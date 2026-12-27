@@ -1,6 +1,6 @@
 # Issue 157 — codex and claude thread rows show only a bare thread-id hash: the mailable agent name is never displayed nor searchable for non-native lanes
 
-**Status:** OPEN — measured on m3 2026-12-27 (GMT+7); routed to amo for pickup (owner instruction 2026-12-27)
+**Status:** FIXED in source `e1814326eb` 2026-12-28; not in an installed Zed yet, so open for one look at real rows after the next bundle
 **Claimed:** zed-b2@amo, 1798396108, expires 2026-12-28T18:28:28Z
 Scope: all of this issue (crates/sidebar, crates/agent_ui).
 
@@ -32,10 +32,11 @@ The data to fix this already exists per lane:
 
 ## Fix direction
 
-- [ ] Badge for all lanes (`sidebar.rs:6974-6984`): drop the `is_zed_thread.then(...)` gate; resolve per `agent_id` — native → the existing path; codex → `session_record::codex_thread_inbox(session_id)` (+ `@rig` via the cached `cached_self_rig()` the file already uses); claude → `SessionStore::load(session_id)` first `names` entry (render-path I/O law: the store read is disk I/O — cache per thread like `cached_self_rig`, refresh on the existing liveness cadence; an unregistered claude thread renders no badge, never a guessed name).
-- [ ] Search (`sidebar.rs:2166-2191`): widen the address-match arm to the same three-lane resolver. Keep the documented substring-not-fuzzy rule (the comment at `sidebar.rs:2163-2165` — every address shares a prefix, fuzzy would match everything); matching on the bare inbox name (no `@rig`) should also hit, so `codex-15e7e4157b80` finds the thread.
-- [ ] Claude registration half: bind Zed-hosted claude threads into the shared session records (a `bind_hosted_session` twin beside `codex_mail.rs:157`, wired from the claude ACP thread view the same way), so store lookups actually find them.
-- [ ] Tests: (a) codex — badge/search resolve `codex_thread_inbox(session_id)` from metadata alone, no live connection needed (the pure-function contract); (b) claude — a recorded session surfaces its `names[0]`, an unregistered one renders no badge and matches nothing (no guessed name); (c) native behavior unchanged (existing tests keep passing); (d) search matches the bare inbox name substring and does not fuzzy-collide across the shared prefix.
+- [x] Badge for all lanes (also "Copy Agent ID" in the row menu) — claude shows its newest name that no later session has used, not `names[0]`: 58 of 215 recorded names have had more than one session. Original: (`sidebar.rs:6974-6984`): drop the `is_zed_thread.then(...)` gate; resolve per `agent_id` — native → the existing path; codex → `session_record::codex_thread_inbox(session_id)` (+ `@rig` via the cached `cached_self_rig()` the file already uses); claude → `SessionStore::load(session_id)` first `names` entry (render-path I/O law: the store read is disk I/O — cache per thread like `cached_self_rig`, refresh on the existing liveness cadence; an unregistered claude thread renders no badge, never a guessed name).
+- [x] Search — same resolver; the shared parts (`codex-`, `katgpt-rs-`, `@rig`) alone match nothing. Original: (`sidebar.rs:2166-2191`): widen the address-match arm to the same three-lane resolver. Keep the documented substring-not-fuzzy rule (the comment at `sidebar.rs:2163-2165` — every address shares a prefix, fuzzy would match everything); matching on the bare inbox name (no `@rig`) should also hit, so `codex-15e7e4157b80` finds the thread.
+- [x] Claude registration half — **NOT NEEDED:** Zed-hosted claude threads already record themselves through their hooks (95 of the 97 claude rows since 2026-12-14 have a record; the other two have no session id). Original: bind Zed-hosted claude threads into the shared session records (a `bind_hosted_session` twin beside `codex_mail.rs:157`, wired from the claude ACP thread view the same way), so store lookups actually find them.
+- [x] Tests — sidebar 195 passed, agent_mail 426 passed. Original: (a) codex — badge/search resolve `codex_thread_inbox(session_id)` from metadata alone, no live connection needed (the pure-function contract); (b) claude — a recorded session surfaces its `names[0]`, an unregistered one renders no badge and matches nothing (no guessed name); (c) native behavior unchanged (existing tests keep passing); (d) search matches the bare inbox name substring and does not fuzzy-collide across the shared prefix.
+- [ ] After the next Zed bundle: read one codex row and one claude row on screen, then remove this file. Threads silent for 14 days have no record, so no badge.
 
 ## Evidence
 
