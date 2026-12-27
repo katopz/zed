@@ -451,6 +451,7 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
     });
     amo.agents.push(Agent {
         name: "katgpt-rs-30".into(),
+        title: None,
         status: "idle".into(),
         cwd: "/Users/katopz/git/katgpt-rs".into(),
         idle_minutes: Some(25.0),
@@ -461,6 +462,7 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
     });
     amo.agents.push(Agent {
         name: "chained".into(),
+        title: None,
         status: "idle".into(),
         cwd: String::new(),
         idle_minutes: Some(25.0),
@@ -471,6 +473,7 @@ fn detects_duplicates_drift_stalls_and_no_job_rigs() {
     });
     amo.agents.push(Agent {
         name: "asks".into(),
+        title: None,
         status: "idle".into(),
         cwd: String::new(),
         idle_minutes: Some(25.0),
@@ -526,6 +529,7 @@ fn a_fresh_commit_refuses_the_stalled_nudge_sprint471() {
     let mut amo = probe("amo");
     amo.agents.push(Agent {
         name: "just-landed".into(),
+        title: None,
         status: "idle".into(),
         cwd: "/Users/katopz/git/katgpt-rs".into(),
         idle_minutes: Some(25.0),
@@ -536,6 +540,7 @@ fn a_fresh_commit_refuses_the_stalled_nudge_sprint471() {
     });
     amo.agents.push(Agent {
         name: "landed-while-ago".into(),
+        title: None,
         status: "idle".into(),
         cwd: "/Users/katopz/git/katgpt-rs".into(),
         idle_minutes: Some(25.0),
@@ -546,6 +551,7 @@ fn a_fresh_commit_refuses_the_stalled_nudge_sprint471() {
     });
     amo.agents.push(Agent {
         name: "no-repo".into(),
+        title: None,
         status: "idle".into(),
         cwd: String::new(),
         idle_minutes: Some(25.0),
@@ -1037,6 +1043,7 @@ fn mail_no_agent_can_claim_is_an_incident_answered_from_another_rig() {
     let staffed = || RigProbe {
         agents: vec![Agent {
             name: "katgpt-rs-1".into(),
+            title: None,
             status: "busy".into(),
             cwd: String::new(),
             idle_minutes: None,
@@ -1088,6 +1095,7 @@ fn the_probe_counts_dispatches_only_while_no_agent_is_live() {
     assert_eq!(crate::rig::unclaimable_mail(&room, &[]), 1);
     let agent = Agent {
         name: "katgpt-rs-1".into(),
+        title: None,
         status: "idle".into(),
         cwd: String::new(),
         idle_minutes: None,

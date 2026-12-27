@@ -118,7 +118,11 @@ pub struct Gpu {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
+    /// The inbox it answers as, so `<name>@<rig>` always reaches it.
     pub name: String,
+    /// Its thread title, once Claude Code has given it one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub status: String,
     pub cwd: String,
     #[serde(default)]
@@ -138,6 +142,15 @@ pub struct Agent {
     /// Zed's auto_prompt manages this thread's continuation (plan 050).
     #[serde(default)]
     pub auto_prompt: bool,
+}
+
+impl Agent {
+    pub fn label(&self) -> String {
+        match &self.title {
+            Some(title) => format!("{} · {title}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1407,13 +1420,20 @@ fn claude_agents(mailroom: &Mailroom) -> Vec<Agent> {
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| {
-            serde_json::from_slice::<SessionFile>(&fs::read(entry.path()).ok()?).ok()
+            let path = entry.path();
+            let session = serde_json::from_slice::<SessionFile>(&fs::read(&path).ok()?).ok()?;
+            Some((path, session))
         })
-        .filter(|session| process_alive(session.pid))
-        .map(|session| {
-            let name = session
-                .name
-                .unwrap_or_else(|| format!("pid {}", session.pid));
+        .filter(|(_, session)| process_alive(session.pid))
+        .map(|(path, session)| {
+            let title = session.name;
+            let name = match mailroom.read_claude_session(&path) {
+                Ok(session) => session.name,
+                Err(_) => title
+                    .clone()
+                    .unwrap_or_else(|| format!("pid {}", session.pid)),
+            };
+            let title = title.filter(|title| crate::validate_name(title).is_err());
             let cwd = session.cwd.unwrap_or_default();
             let last_paragraph = session.session_id.as_deref().and_then(|id| {
                 crate::watch::last_paragraph(&crate::watch::transcript_path(&home, &cwd, id))
@@ -1431,6 +1451,7 @@ fn claude_agents(mailroom: &Mailroom) -> Vec<Agent> {
                 status: session.status.unwrap_or_else(|| "?".into()),
                 last_paragraph,
                 name,
+                title,
                 cwd,
             }
         })
@@ -1974,7 +1995,9 @@ pub fn render(results: &[(String, Result<RigProbe>, Duration)], rigs: &crate::Ri
         for agent in &probe.agents {
             out.push_str(&format!(
                 "      agent  {} [{}] {}\n",
-                agent.name, agent.status, agent.cwd
+                agent.label(),
+                agent.status,
+                agent.cwd
             ));
         }
         for (target, count) in &probe.outbox {

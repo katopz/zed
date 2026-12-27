@@ -491,13 +491,13 @@ impl RigPanel {
             let waiting_for_wake = agent.wake_scheduled;
             section = section.child(
                 Row::new(
-                    SharedString::from(format!("agent-{}-{}", name, agent.name)),
+                    SharedString::from(format!("agent-{}-{}", name, agent.label())),
                     if waiting_for_wake {
                         IconName::CountdownTimer
                     } else {
                         IconName::Person
                     },
-                    agent.name.clone(),
+                    agent.label(),
                 )
                 .icon_color(if waiting_for_wake {
                     Color::Accent
@@ -932,8 +932,8 @@ impl RigPanel {
                             self.rigs.as_ref(),
                             &self.fleet,
                         ))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
                     )
                     .child(div().flex_1())
                     // Folded, the worst alert still shows as an icon.
@@ -2292,12 +2292,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            boss_where(
-                &BossHome::Local,
-                Some(&stale_status),
-                Some(&here),
-                &fleet
-            ),
+            boss_where(&BossHome::Local, Some(&stale_status), Some(&here), &fleet),
             "lane on amo · every 10 min · 512 ticks · bmo acting",
             "the designated lane is dead but the header says who took over"
         );
@@ -2502,11 +2497,7 @@ mod tests {
             stale[0].0
         );
         assert!(stale[0].0.contains("47 min ago"), "{}", stale[0].0);
-        let never = boss_alerts(
-            &BossHome::Local,
-            Some(&status(Heartbeat::NeverRan)),
-            &fleet,
-        );
+        let never = boss_alerts(&BossHome::Local, Some(&status(Heartbeat::NeverRan)), &fleet);
         assert_eq!(never.len(), 1);
         assert!(never[0].0.contains("never ticked"), "{}", never[0].0);
 

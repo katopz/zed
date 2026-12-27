@@ -2127,13 +2127,20 @@ impl Mailroom {
     /// `*@rig` entry and `whoami` (issue 146).
     fn read_claude_session(&self, path: &Path) -> Result<ClaudeSession> {
         let file: ClaudeSessionFile = serde_json::from_slice(&fs::read(path)?)?;
-        let name = match file.name.as_deref().map(validate_name) {
-            Some(Ok(name)) => name.to_string(),
-            _ => self
-                .session_aliases(&file.session_id, None)
-                .pop()
-                .context("session has no valid name and no recorded alias")?,
-        };
+        let mut name = self
+            .recorded_claude_name(&file)
+            .context("session has no valid name and no recorded alias")?;
+        // A titled session gives up its generated name as far as Claude Code
+        // knows, so a new session can be handed a name whose mail a live one
+        // still reads (issue 159). The one that recorded it first keeps it.
+        if !self.session_aliases(&file.session_id, None).contains(&name)
+            && let Some(sessions_dir) = path.parent()
+            && self
+                .live_claude_names(sessions_dir, &file.session_id)
+                .contains(&name)
+        {
+            name = own_claude_name(&name, &file.session_id);
+        }
         Ok(ClaudeSession {
             name,
             session_id: file.session_id,
@@ -2141,6 +2148,25 @@ impl Mailroom {
             path: path.to_path_buf(),
             entrypoint: file.entrypoint,
         })
+    }
+
+    /// The name a session answers as going by its own files alone: the one
+    /// Claude Code gave it, or the last recorded one once the `name` field
+    /// holds a thread title.
+    fn recorded_claude_name(&self, file: &ClaudeSessionFile) -> Option<String> {
+        let mut aliases = self.session_aliases(&file.session_id, None);
+        let Some(name) = file
+            .name
+            .as_deref()
+            .filter(|name| validate_name(name).is_ok())
+        else {
+            return aliases.pop();
+        };
+        let own_name = own_claude_name(name, &file.session_id);
+        match aliases.contains(&own_name) {
+            true => Some(own_name),
+            false => Some(name.to_string()),
+        }
     }
 
     /// Current mail names of every other live Claude Code session.
@@ -2157,8 +2183,10 @@ impl Mailroom {
             })
             .filter_map(|path| {
                 let file: ClaudeSessionFile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-                let name = file.name.filter(|name| validate_name(name).is_ok())?;
-                (file.session_id != own_session_id && process_alive(file.pid)).then_some(name)
+                match file.session_id != own_session_id && process_alive(file.pid) {
+                    true => self.recorded_claude_name(&file),
+                    false => None,
+                }
             })
             .collect()
     }
@@ -2724,6 +2752,20 @@ struct ClaudeSession {
     pid: u32,
     path: PathBuf,
     entrypoint: Option<String>,
+}
+
+/// `name` made unique to one session, for when another live one holds it.
+fn own_claude_name(name: &str, session_id: &str) -> String {
+    let tail: String = session_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(4)
+        .collect();
+    let own_name = format!("{name}-{tail}");
+    match validate_name(&own_name) {
+        Ok(_) => own_name,
+        Err(_) => name.to_string(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -4414,6 +4456,69 @@ mod tests {
             HookOutcome::default()
         );
         assert!(room.has_mail(&["repo-7a".to_string()]));
+    }
+
+    /// Issue 159: once a session is titled, Claude Code hands its generated
+    /// name to a new session while the first one still reads its mail.
+    #[test]
+    fn a_name_a_titled_live_session_still_holds_is_not_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(&dir.path().join("mail"), "m3");
+        let claude_home = dir.path().join("claude");
+        let sessions = claude_home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let session_file = |file: &str, pid: u32, session_id: &str, name: &str| {
+            let path = sessions.join(file);
+            fs::write(
+                &path,
+                serde_json::json!({"pid": pid, "sessionId": session_id, "name": name}).to_string(),
+            )
+            .unwrap();
+            path
+        };
+        let hook = |session_id: &str| {
+            let context = HookContext {
+                claude_home: Some(claude_home.clone()),
+                skip_wait: true,
+            };
+            let input = serde_json::json!({
+                "session_id": session_id, "hook_event_name": "UserPromptSubmit",
+            });
+            room.claude_hook_in(&input.to_string(), false, &context)
+                .unwrap()
+        };
+        let name_of = |path: &Path| room.read_claude_session(path).unwrap().name;
+        let pid = std::process::id();
+
+        let first = session_file("first.json", pid, "aaaa-1", "repo-e2");
+        hook("aaaa-1");
+        session_file("first.json", pid, "aaaa-1", "Seal side coordination");
+        assert_eq!(name_of(&first), "repo-e2");
+
+        let second = session_file("second.json", pid, "bbbb-2", "repo-e2");
+        hook("bbbb-2");
+        assert_eq!(name_of(&second), "repo-e2-bbbb");
+        let envelope = room
+            .compose(
+                &Address::parse("repo-e2@m3").unwrap(),
+                "peer@m3",
+                "for the first".into(),
+                None,
+            )
+            .unwrap();
+        room.send(&envelope).unwrap();
+        assert_eq!(hook("bbbb-2"), HookOutcome::default());
+        assert!(hook("aaaa-1").stdout.unwrap().contains("for the first"));
+
+        // The name it settled on outlives both its own title and the holder.
+        session_file("first.json", u32::MAX, "aaaa-1", "Seal side coordination");
+        assert_eq!(name_of(&second), "repo-e2-bbbb");
+        session_file("second.json", pid, "bbbb-2", "Batch mining");
+        assert_eq!(name_of(&second), "repo-e2-bbbb");
+
+        // A dead holder does not keep a name from anyone.
+        let third = session_file("third.json", pid, "cccc-3", "repo-e2");
+        assert_eq!(name_of(&third), "repo-e2");
     }
 
     #[test]

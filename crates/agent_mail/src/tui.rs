@@ -552,7 +552,7 @@ fn rig_lines(probe: &RigProbe, width: usize) -> Vec<Line<'static>> {
     }
     for agent in &probe.agents {
         lines.push(Line::from(clip(
-            &format!("agent {} [{}] {}", agent.name, agent.status, agent.cwd),
+            &format!("agent {} [{}] {}", agent.label(), agent.status, agent.cwd),
             width,
         )));
     }
