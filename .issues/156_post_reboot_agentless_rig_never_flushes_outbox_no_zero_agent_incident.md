@@ -1,6 +1,6 @@
 # Issue 156 — a post-reboot agentless headless rig never flushes its outbox and raises no zero-agent incident (bmo, 14 h measured)
 
-**Status:** OPEN — measured live on bmo 2026-12-27 (GMT+7); routed to amo for pickup (owner instruction 2026-12-27)
+**Status:** FIXED `7cf7ef9d63`, installed on amo and bmo 2026-12-28 01:3x (GMT+7); open only for the live check that `agentless:bmo` fires after three ticks
 **Claimed:** zed-b2@amo, 1798395745, expires 2026-12-28T18:22:25Z
 Scope: all of this issue (crates/agent_mail).
 
@@ -40,10 +40,11 @@ The probe carries `agents` (0 on bmo since 04:26 — the 15:03 digest recorded `
 
 ## Fix direction
 
-- [ ] RC1: flush the outbox in `cached_probe` (`main.rs:398`) — the boss probes every rig every ~10 min, which gives every rig a 10-min flush floor regardless of boss election and regardless of sessions. Also/alternatively flush on the stood-down watch tick (after `rig::status()` at `watch.rs:916` the tick already holds the mailroom; flush before the early return — a rig that wakes up delivers what it owes). Either alone closes the class; both is belt-and-braces and cheap.
-- [ ] RC1-ops: deliver the two stuck messages — `agent-mail rig flush` on bmo delivers immediately today (TCP green). Do this when picking the issue up so the i1243 EXECUTOR-DIED and i1263 job-done notifications finally reach their lanes.
-- [ ] RC2: a zero-agent incident — fingerprint `agents:{rig}`, fires when a probe reports `agents: 0` on a rig with `accepts_jobs: true`, `min_ticks ≥ 3` (~30 min at the 10-min tick); remedy routed to a rig that HAS live agents (or the owner lane), **never** to `*@<the agentless rig>` (that parks forever).
-- [ ] Tests: (a) queue a message to an unreachable peer, run the watch tick on a zero-session non-leader rig AND run `cached_probe`, assert `flush_outbox` ran (or its delivery attempted); (b) a probe fixture with `agents: 0` across `min_ticks` raises the incident with a deliverable remedy target; (c) the stood-down tick still records its heartbeat and the leader-tick behavior is unchanged.
+- [x] RC1 — **DONE in the watch tick only**, before the election. Not in the probe: a dead route takes up to 20 s, the probe's own SSH timeout, so the rig would read as offline. A dead watchdog is already revived by the probe. Original: flush the outbox in `cached_probe` (`main.rs:398`) — the boss probes every rig every ~10 min, which gives every rig a 10-min flush floor regardless of boss election and regardless of sessions. Also/alternatively flush on the stood-down watch tick (after `rig::status()` at `watch.rs:916` the tick already holds the mailroom; flush before the early return — a rig that wakes up delivers what it owes). Either alone closes the class; both is belt-and-braces and cheap.
+- [x] RC1-ops — bmo's outbox was already empty when read on 2026-12-28 01:1x; who flushed it is not known. Original: deliver the two stuck messages — `agent-mail rig flush` on bmo delivers immediately today (TCP green). Do this when picking the issue up so the i1243 EXECUTOR-DIED and i1263 job-done notifications finally reach their lanes.
+- [x] RC2 — **DONE, narrower than asked:** `agentless:{rig}` fires only when `*@rig` mail is waiting there with no live agent. bmo is meant to run without agents, so zero agents alone would alarm forever. The detail names a staffed rig and says not to mail the agentless one. Original: a zero-agent incident — fingerprint `agents:{rig}`, fires when a probe reports `agents: 0` on a rig with `accepts_jobs: true`, `min_ticks ≥ 3` (~30 min at the 10-min tick); remedy routed to a rig that HAS live agents (or the owner lane), **never** to `*@<the agentless rig>` (that parks forever).
+- [x] Tests — three added, `agent_mail` 425 passed; the tick test fails without the flush. Test (b) covers the rule from probe data, not a live fleet. Original: (a) queue a message to an unreachable peer, run the watch tick on a zero-session non-leader rig AND run `cached_probe`, assert `flush_outbox` ran (or its delivery attempted); (b) a probe fixture with `agents: 0` across `min_ticks` raises the incident with a deliverable remedy target; (c) the stood-down tick still records its heartbeat and the leader-tick behavior is unchanged.
+- [ ] Live check: the first probe after the install read 45 unclaimable messages on bmo; confirm the incident reaches a live agent, then remove this file.
 
 Relaunching agent capacity on bmo (a remote/editor session or whatever relaunch mechanism the owner prefers) is an ops act, not this repo's code fix — but until RC2 exists, a rig can sit agentless and silent forever and the fleet only notices by absence.
 

@@ -1,6 +1,8 @@
 # Issue 157 — codex and claude thread rows show only a bare thread-id hash: the mailable agent name is never displayed nor searchable for non-native lanes
 
 **Status:** OPEN — measured on m3 2026-12-27 (GMT+7); routed to amo for pickup (owner instruction 2026-12-27)
+**Claimed:** zed-b2@amo, 1798396108, expires 2026-12-28T18:28:28Z
+Scope: all of this issue (crates/sidebar, crates/agent_ui).
 
 ## Symptom
 

@@ -5,7 +5,7 @@
 
 - 03:16 and 04:26: kernel panic, `watchdog timeout: no checkins from watchdogd`. In both reports the largest process was `i1243_trace_harvest`, 85.9 GB and 76.1 GB resident on a 96 GB rig. The first panic also killed jobs `21f0bbee` and `f15dca20`.
 - macOS reported `memoryPressure: false` both times and still held about 18 GB of inactive pages, which `memory_free_gb` counts as free. Free memory is not a usable trigger.
-- After each reboot nobody was logged in, so the LaunchAgent watchdog never loaded: no ticks and no outbox flush for 65 minutes, and no incident, because the heartbeat alarm covered the designated orchestrator only.
+- After each reboot nobody was logged in, so the LaunchAgent watchdog never loaded: no ticks for 65 minutes and no outbox flush for 14 hours, and no incident, because the heartbeat alarm covered the designated orchestrator only.
 
 ## What changed
 
@@ -25,6 +25,7 @@
 - **amo, bmo, m3** 2026-12-27 ~05:00: `c0944f7f8f` (adds the Claude wake ack, issue 152); previous binary kept as `agent-mail.prev-152`. m3's launchd domain is `gui/502`: use `gui/$(id -u)`, never a literal 501, which unloads the job and cannot load it back.
 - **4090**: still on an older build. The memory guard has no Windows arm.
 - **amo, bmo, m3** 2026-12-27 14:3x–14:4x: `582dd2fbd2` (adds the recv ack, issue 152); previous binaries kept as `agent-mail.prev-152recv`. amo gui/501 (fleet-web untouched — runs its own binary; watch + zed-wake kickstarted), m3 gui/502 (fleet-web-publish, watch, zed-wake), bmo user/501 (watch). The 4090 is still older.
+- **amo, bmo** 2026-12-28 01:3x: `7cf7ef9d63` (issue 156: every watch tick delivers parked outbox mail, and `agentless:<rig>` reports `*@rig` mail on a job rig with no live agent); previous binary kept as `agent-mail.prev-i156`. m3 and the 4090 are still older, so the 4090 cannot report such mail yet.
 
 **Reload launchd after every binary swap.** launchd pins the signature of the binary a job was loaded with. After the swap on amo, `zed-wake` stopped spawning (`last exit reason = OS_REASON_CODESIGNING`, `launchctl list` shows `-9`) while the CLI itself ran fine, so a version check does not catch it. For each `dev.agent-mail.*` job that runs `agent-mail`: `launchctl bootout <domain>/<label>`, wait until `launchctl print` fails, then `launchctl bootstrap <domain> <plist>`, and read `last exit code = 0` after one run.
 
