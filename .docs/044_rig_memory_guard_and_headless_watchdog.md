@@ -27,6 +27,7 @@
 - **amo, bmo, m3** 2026-12-27 14:3x–14:4x: `582dd2fbd2` (adds the recv ack, issue 152); previous binaries kept as `agent-mail.prev-152recv`. amo gui/501 (fleet-web untouched — runs its own binary; watch + zed-wake kickstarted), m3 gui/502 (fleet-web-publish, watch, zed-wake), bmo user/501 (watch). The 4090 is still older.
 - **amo, bmo** 2026-12-28 01:2x: `7cf7ef9d63` (issue 156: every watch tick delivers parked outbox mail, and `agentless:<rig>` reports `*@rig` mail on a job rig with no live agent); previous binary kept as `agent-mail.prev-i156`. The 4090 is still older, so it cannot report such mail yet.
 - **amo, bmo, m3** 2026-12-28 01:3x: `e6a9eb1d51` (issue 159: titled Claude sessions keep their own mail name, and status and alerts use it); previous binary kept as `agent-mail.prev-i159`. On m3 `/opt/homebrew/bin/agent-mail` is a symlink to the same file.
+- **amo, bmo, m3** 2026-12-28 02:0x: `fdf5eeb6c4` (the boss wakes only a quiet rig with a live agent; probes carry `live_agent`); previous binary kept as `agent-mail.prev-i156b`.
 
 **Reload launchd after every binary swap.** launchd pins the signature of the binary a job was loaded with. After the swap on amo, `zed-wake` stopped spawning (`last exit reason = OS_REASON_CODESIGNING`, `launchctl list` shows `-9`) while the CLI itself ran fine, so a version check does not catch it. For each `dev.agent-mail.*` job that runs `agent-mail`: `launchctl bootout <domain>/<label>`, wait until `launchctl print` fails, then `launchctl bootstrap <domain> <plist>`, and read `last exit code = 0` after one run.
 
