@@ -1,6 +1,6 @@
 # Issue 159 — two live Claude sessions can answer to the same mail name, so either can take the other's mail
 
-**Status:** FIXED `e6a9eb1d51`, installed on amo, bmo and m3 2026-12-28 01:5x (GMT+7); open for one live check that a `stalled:` alert reaches its agent — found while fixing issue 157
+**Status:** FIXED `e6a9eb1d51`, installed on amo, bmo and m3 2026-12-28 01:3x (GMT+7); open for one live check that a `stalled:` alert reaches its agent — found while fixing issue 157
 **Claimed:** zed-b2@amo, 1798396533, expires 2026-12-28T18:35:33Z
 Scope: all of this issue (crates/agent_mail).
 
