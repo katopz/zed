@@ -625,6 +625,24 @@ pub fn stale_mail(
     found
 }
 
+/// Where the boss can act today: a QUIET rig that accepts jobs (m3 takes none)
+/// and has a live agent. Without the last condition an agentless rig that is
+/// always quiet wins every time and its `*@rig` wakes are never claimed.
+/// Lowest name wins, so the choice is deterministic.
+pub(crate) fn wake_target<'a>(
+    probes: impl Iterator<Item = (&'a str, &'a RigProbe)>,
+    rigs: &crate::Rigs,
+) -> Option<String> {
+    probes
+        .filter(|(name, probe)| {
+            probe.quiet
+                && probe.live_agent.unwrap_or(!probe.agents.is_empty())
+                && rigs.rigs.get(*name).is_none_or(|rig| rig.accepts_jobs)
+        })
+        .map(|(name, _)| name.to_string())
+        .min()
+}
+
 /// The boss rules (plan 056). Pure over the fleet snapshot, the open-work
 /// scan, the thread-end markers and the stale-mail scan, so every rule is
 /// unit-testable without a fleet.
@@ -638,15 +656,7 @@ pub fn detect<'a>(
     local_live_agents: bool,
 ) -> Vec<Incident> {
     let mut incidents = Vec::new();
-    // Where the boss can act today: a QUIET rig that accepts jobs (m3 takes
-    // none). Lowest name wins, so the choice is deterministic.
-    let quiet_target = online
-        .iter()
-        .filter(|(name, probe)| {
-            probe.quiet && rigs.rigs.get(*name).is_none_or(|rig| rig.accepts_jobs)
-        })
-        .map(|(name, _)| (*name).to_string())
-        .min();
+    let quiet_target = wake_target(online.iter().copied(), rigs);
 
     let mut by_repo: BTreeMap<&str, Vec<&OpenWork>> = BTreeMap::new();
     for work in open_work {
@@ -1397,8 +1407,10 @@ mod tests {
     #[test]
     fn queue_incident_needs_actionable_work_and_quiet_target() {
         let rigs = rigs();
-        let amo = probe(r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true}"#);
-        let bmo = probe(r#"{"rig":"bmo","os":"macos","at":"","cores":8,"quiet":true}"#);
+        let amo =
+            probe(r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true}"#);
+        let bmo =
+            probe(r#"{"rig":"bmo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true}"#);
         let work = vec![
             open_work("katgpt-rs", "a.md"),
             open_work("katgpt-rs", "b.md"),
@@ -1422,7 +1434,7 @@ mod tests {
         // `open_item`, so a lane working OTHER files must not mute the
         // unclaimed/expired siblings (the riir-ai zombie-claim incident).
         let busy_repo = probe(
-            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,
+            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true,
                 "agents":[{"name":"katgpt-rs-1","status":"generating","cwd":"/Users/k/git/katgpt-rs/crates/x"}]}"#,
         );
         let online = vec![("amo", &busy_repo), ("bmo", &bmo)];
@@ -1433,7 +1445,7 @@ mod tests {
         );
 
         let fresh_idle = probe(
-            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,
+            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true,
                 "agents":[{"name":"katgpt-rs-1","status":"idle","cwd":"/Users/k/git/katgpt-rs","idle_minutes":5}]}"#,
         );
         let online = vec![("amo", &fresh_idle), ("bmo", &bmo)];
@@ -1444,7 +1456,7 @@ mod tests {
         );
 
         let parked = probe(
-            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,
+            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true,
                 "agents":[{"name":"katgpt-rs-1","status":"idle","cwd":"/Users/k/git/katgpt-rs","idle_minutes":4320}]}"#,
         );
         let online = vec![("amo", &parked), ("bmo", &bmo)];
@@ -1461,8 +1473,21 @@ mod tests {
             "a busy contender in the repo does not silence the rule"
         );
 
+        // An agentless rig cannot claim the wake, however quiet it is; a probe
+        // from before the field is judged by its Claude sessions.
+        let agentless = probe(
+            r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":false}"#,
+        );
+        let online = vec![("amo", &agentless), ("bmo", &bmo)];
+        let incidents = detect(&online, &rigs, &work, &[], &[], now, false);
+        assert!(incidents[0].detail.contains("on bmo"), "{incidents:?}");
+        let old_binary = probe(r#"{"rig":"bmo","os":"macos","at":"","cores":8,"quiet":true}"#);
+        let online = vec![("amo", &agentless), ("bmo", &old_binary)];
+        assert!(detect(&online, &rigs, &work, &[], &[], now, false).is_empty());
+
         // No quiet rig that accepts jobs: nothing to fire into.
-        let m3_only = probe(r#"{"rig":"m3","os":"macos","at":"","cores":8,"quiet":true}"#);
+        let m3_only =
+            probe(r#"{"rig":"m3","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true}"#);
         let online = vec![("m3", &m3_only)];
         assert!(detect(&online, &rigs, &work, &[], &[], now, false).is_empty());
     }
@@ -1470,7 +1495,8 @@ mod tests {
     #[test]
     fn false_stop_incident_requires_terminal_marker_freshness_and_open_work() {
         let rigs = rigs();
-        let amo = probe(r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true}"#);
+        let amo =
+            probe(r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true}"#);
         let online = vec![("amo", &amo)];
         let work = vec![open_work("katgpt-rs", "a.md")];
         let now = chrono::Utc::now();

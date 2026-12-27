@@ -21,6 +21,7 @@ fn probe(rig: &str) -> RigProbe {
         not_quiet_because: Vec::new(),
         outbox: Vec::new(),
         unclaimable_mail: 0,
+        live_agent: Some(true),
         repos: Vec::new(),
         watch_last_tick: None,
         owner_mail: 0,
@@ -191,7 +192,7 @@ fn deliver_boss_groups_incidents_into_one_mail_per_target() {
     let rigs =
         serde_json::from_str::<crate::Rigs>(r#"{"self":"amo","rigs":{"amo":{"ssh":[]}}}"#).unwrap();
     let amo = serde_json::from_str::<RigProbe>(
-        r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true}"#,
+        r#"{"rig":"amo","os":"macos","at":"","cores":8,"quiet":true,"live_agent":true}"#,
     )
     .unwrap();
     let results = vec![("amo".to_string(), Ok(amo), Duration::ZERO)];

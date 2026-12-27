@@ -2469,7 +2469,7 @@ fn defer_refires_over_cap(mailroom: &Mailroom, wakes: Vec<Incident>) -> Vec<Inci
 }
 
 /// Boss incidents skip the LLM orchestrator: their fix is deterministic —
-/// wake the first free agent on a quiet rig with the bounded housekeeping
+/// wake the first free agent on a quiet, staffed rig with the bounded housekeeping
 /// contract (plan 056). Stale-mail incidents always target this rig (the mail
 /// is local); queue and false-stop incidents take the quietest usable rig.
 /// Grouped per target: one combined mail per rig per tick, so the resolved
@@ -2482,19 +2482,12 @@ fn deliver_boss(
     results: &[(String, Result<RigProbe>, Duration)],
     incidents: &[Incident],
 ) -> Vec<String> {
-    let quiet_target = results
-        .iter()
-        .filter_map(|(name, outcome, _)| {
-            outcome
-                .as_ref()
-                .ok()
-                .map(|probe| (name, probe))
-                .filter(|(name, probe)| {
-                    probe.quiet && rigs.rigs.get(*name).is_none_or(|rig| rig.accepts_jobs)
-                })
-        })
-        .map(|(name, _)| name.clone())
-        .min();
+    let quiet_target = crate::boss::wake_target(
+        results.iter().filter_map(|(name, outcome, _)| {
+            outcome.as_ref().ok().map(|probe| (name.as_str(), probe))
+        }),
+        rigs,
+    );
     // One mail per target rig per tick: `*@rig` resolves to one free agent,
     // so several boss incidents must land in a single bounded run, not one
     // wake per repo.

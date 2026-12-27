@@ -65,6 +65,10 @@ pub struct RigProbe {
     /// whenever an agent is, since its poller takes them.
     #[serde(default)]
     pub unclaimable_mail: usize,
+    /// Whether any provider's agent is live here to claim `*@rig` mail;
+    /// `None` from a binary that predates the field.
+    #[serde(default)]
+    pub live_agent: Option<bool>,
     /// HEAD of each tracked repo (`riir-*`, `seal-*`, `katgpt-rs`), for drift.
     #[serde(default)]
     pub repos: Vec<RepoHead>,
@@ -986,6 +990,7 @@ pub fn probe(mailroom: &Mailroom) -> RigProbe {
         cpu_speed_limit: contention.cpu_speed_limit,
         gpus: gpus(),
         unclaimable_mail: unclaimable_mail(mailroom, &agents),
+        live_agent: Some(has_live_agent(mailroom, &agents)),
         agents,
         repos: repo_heads(),
         owner_mail: mailroom.peek(&[OWNER_INBOX.to_string()]).len(),
@@ -1395,10 +1400,14 @@ struct SessionFile {
 
 /// `agents` lists Claude sessions only, so the live registry decides for the
 /// other providers.
+pub(crate) fn has_live_agent(mailroom: &Mailroom, agents: &[Agent]) -> bool {
+    !agents.is_empty() || !mailroom.live_agents().is_empty()
+}
+
 pub(crate) fn unclaimable_mail(mailroom: &Mailroom, agents: &[Agent]) -> usize {
-    match agents.is_empty() && mailroom.live_agents().is_empty() {
-        true => mailroom.peek(&[crate::ANY_NAME.to_string()]).len(),
-        false => 0,
+    match has_live_agent(mailroom, agents) {
+        true => 0,
+        false => mailroom.peek(&[crate::ANY_NAME.to_string()]).len(),
     }
 }
 
