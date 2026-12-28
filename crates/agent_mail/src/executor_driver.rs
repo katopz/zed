@@ -125,13 +125,42 @@ pub fn ensure_installed(binary: &Path, home: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Starts (or replaces) one driver instance in the launchd context.
+/// Whether this process IS the driver: launchd exports the label to the
+/// service it starts, and macOS resets the variable to `0` in that service's
+/// children (measured 2026-12-28), so an executor still hands off. The driver
+/// already has the launchd context and spawns executors itself. Handing the spawn
+/// back would `kickstart -k` the driver from inside the driver: it kills
+/// itself before any job starts, on every pass (amo's queue started nothing
+/// from 20:50 on 2026-12-28 until this check landed).
+pub fn in_driver_context(service_name: Option<&str>) -> bool {
+    service_name == Some(LAUNCHD_LABEL)
+}
+
+/// What to do when a driver instance is already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IfRunning {
+    /// Leave it: its next pass admits the job. Replacing it here would restart
+    /// its 20 s wait, so frequent scheduler passes could starve the queue.
+    Keep,
+    /// Kill and restart it: the caller found the kicker dead or hung.
+    Replace,
+}
+
+fn kickstart_args(service: &str, if_running: IfRunning) -> Vec<&str> {
+    match if_running {
+        IfRunning::Keep => vec!["kickstart", service],
+        IfRunning::Replace => vec!["kickstart", "-k", service],
+    }
+}
+
+/// Starts one driver instance in the launchd context.
 // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
 #[allow(clippy::disallowed_methods)]
-pub fn kickstart() -> Result<()> {
+pub fn kickstart(if_running: IfRunning) -> Result<()> {
     let uid = uid();
+    let service = format!("gui/{uid}/{LAUNCHD_LABEL}");
     crate::command("launchctl")
-        .args(["kickstart", "-k", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+        .args(kickstart_args(&service, if_running))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -218,6 +247,27 @@ mod tests {
         // driver; the plist must abandon the process group so an already-
         // admitted executor (own pgid, set by the payload spawn) survives it.
         assert!(body.contains("AbandonProcessGroup"));
+    }
+
+    #[test]
+    fn only_the_driver_itself_spawns_directly() {
+        assert!(in_driver_context(Some(LAUNCHD_LABEL)));
+        // A plain shell, another agent-mail service and an executor hand off.
+        assert!(!in_driver_context(None));
+        assert!(!in_driver_context(Some("dev.agent-mail.watch")));
+        assert!(!in_driver_context(Some("0")));
+    }
+
+    #[test]
+    fn a_job_handoff_never_kills_a_running_driver() {
+        assert_eq!(
+            kickstart_args("gui/501/x", IfRunning::Keep),
+            ["kickstart", "gui/501/x"]
+        );
+        assert_eq!(
+            kickstart_args("gui/501/x", IfRunning::Replace),
+            ["kickstart", "-k", "gui/501/x"]
+        );
     }
 
     #[test]

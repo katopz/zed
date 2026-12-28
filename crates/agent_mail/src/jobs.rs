@@ -2377,7 +2377,7 @@ impl Mailroom {
             // within one driver pass.)
             fs::rename(&starting, &queued).ok();
             if error.is::<ExecutorViaDriver>() {
-                executor_driver::kickstart()?;
+                executor_driver::kickstart(executor_driver::IfRunning::Keep)?;
                 return Ok(());
             }
             return Err(error);
@@ -2449,9 +2449,15 @@ impl Mailroom {
         // it for STARTING_GRACE); a failed kickstart rolls back and surfaces
         // the error exactly like a failed spawn did. Windows keeps the
         // schtasks arm above; Linux keeps the direct spawn (the
-        // responsible-process loss is a macOS privacy behavior).
+        // responsible-process loss is a macOS privacy behavior). The driver
+        // itself spawns directly: it is already in that context, and a
+        // hand-off from there restarts the driver forever.
         #[cfg(target_os = "macos")]
-        if args.first().is_some_and(|arg| *arg == "rig") {
+        if args.first().is_some_and(|arg| *arg == "rig")
+            && !executor_driver::in_driver_context(
+                std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+            )
+        {
             drop(log);
             let home = std::env::var("HOME").context("HOME unset")?;
             executor_driver::ensure_installed(&binary, &home)?;
@@ -2462,7 +2468,7 @@ impl Mailroom {
                 }
                 .into());
             }
-            return executor_driver::kickstart();
+            return executor_driver::kickstart(executor_driver::IfRunning::Replace);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = &log;
