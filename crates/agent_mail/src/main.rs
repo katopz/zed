@@ -185,6 +185,24 @@ fn main() {
     }
 }
 
+/// The inboxes `--cancel`/`--dead-letter` may touch: every named inbox
+/// minus the implicit `_any`, plus `_any` when the operator named it
+/// explicitly (directly or as the `*@<rig>` park spelling). The shared
+/// park is nobody's own, so a bare cancel never reaches it — but the
+/// parked broadcast litter has no other CLI exit (katgpt-rs issue 1284
+/// row 7), which is why an explicit `_any` opts in.
+fn maintenance_inboxes(names: &[String], explicit_any: bool) -> Vec<String> {
+    let mut own: Vec<String> = names
+        .iter()
+        .filter(|name| name.as_str() != agent_mail::ANY_NAME)
+        .cloned()
+        .collect();
+    if explicit_any && !own.iter().any(|name| name.as_str() == agent_mail::ANY_NAME) {
+        own.push(agent_mail::ANY_NAME.to_string());
+    }
+    own
+}
+
 fn run(args: Vec<String>) -> Result<i32> {
     let room = Mailroom::from_env()?;
     let mut args = args.into_iter();
@@ -221,9 +239,24 @@ fn run(args: Vec<String>) -> Result<i32> {
                     }
                 }
             }
+            let mut explicit_any = false;
             for name in explicit {
-                names.push(agent_mail::validate_name(&name)?.to_string());
+                // Issue 1284 row 7: a `*@<rig>` spelling names the shared
+                // `_any` park (that is where unclaimable broadcast mail
+                // lives), and naming `_any` explicitly is what lets the
+                // maintenance verbs below reach it.
+                let resolved = agent_mail::resolve_reader_name(&name)?;
+                if resolved == agent_mail::ANY_NAME {
+                    explicit_any = true;
+                }
+                names.push(resolved.to_string());
             }
+            // `_any` is in the default set and can be named again explicitly
+            // (directly or as `*@<rig>`); `--as <own name>` duplicates the
+            // self name. Every read below walks the list per inbox, so a
+            // repeated name would print or claim its rows twice.
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|name| seen.insert(name.clone()));
             let reader = self_name.clone().or_else(|| {
                 names
                     .iter()
@@ -234,13 +267,11 @@ fn run(args: Vec<String>) -> Result<i32> {
                 bail!("--cancel and --dead-letter are separate acts; give one");
             }
             if let Some(id) = cancel.as_ref().or(dead_letter.as_ref()) {
-                // The shared `_any` inbox is nobody's own; its wakes are not
-                // one agent's to cancel.
-                let own = names
-                    .iter()
-                    .filter(|name| name.as_str() != agent_mail::ANY_NAME)
-                    .cloned()
-                    .collect::<Vec<_>>();
+                // The shared `_any` inbox is nobody's own, so a bare cancel
+                // never reaches it — but an EXPLICITLY named `_any` (direct
+                // or as the `*@<rig>` park spelling) is the one CLI exit the
+                // parked broadcast litter has (katgpt-rs issue 1284 row 7).
+                let own = maintenance_inboxes(&names, explicit_any);
                 let (rows, state, verb) = match cancel.is_some() {
                     true => (room.cancel_scheduled(&own, id)?, "scheduled", "cancelled"),
                     false => (
@@ -1890,6 +1921,35 @@ mod tests {
             !dir_has_inbox(&room, "--as"),
             "no folder named after a flag"
         );
+    }
+
+    #[test]
+    fn maintenance_inboxes_reach_the_any_park_only_when_named() {
+        // katgpt-rs issue 1284 row 7: a bare cancel keeps the guard (the
+        // park is nobody's own); naming `_any` — directly or as the
+        // `*@<rig>` spelling that parks there — is the one CLI exit the
+        // broadcast litter has.
+        let names = vec![
+            agent_mail::ANY_NAME.to_string(),
+            "zed-me".to_string(),
+            "zed-alias".to_string(),
+        ];
+        assert_eq!(
+            maintenance_inboxes(&names, false),
+            vec!["zed-me".to_string(), "zed-alias".to_string()]
+        );
+        assert_eq!(
+            maintenance_inboxes(&names, true),
+            vec![
+                "zed-me".to_string(),
+                "zed-alias".to_string(),
+                agent_mail::ANY_NAME.to_string()
+            ]
+        );
+        // `--as _any` alone: the default `_any` is filtered, the explicit
+        // one is added back — a single entry, not a duplicate.
+        let only_any = vec![agent_mail::ANY_NAME.to_string()];
+        assert_eq!(maintenance_inboxes(&only_any, true), only_any);
     }
 
     #[test]

@@ -330,6 +330,22 @@ impl AsRef<OsStr> for SshRoute {
     }
 }
 
+/// What a `--as NAME` spelling on the read/maintenance commands
+/// (`recv`/`peek`/`scheduled`) names. A `*@<rig>` recipient parks in the
+/// shared `_any` inbox when no wakeable candidate takes it, so that
+/// spelling names the park, not a per-agent inbox — the broadcast litter
+/// that piles up there had no CLI path out (katgpt-rs issue 1284 row 7).
+/// Everything else validates as a plain inbox name.
+pub fn resolve_reader_name(name: &str) -> Result<&str> {
+    if let Some(rig) = name.strip_prefix("*@") {
+        if rig.is_empty() {
+            bail!("invalid name {name:?}: the rig part after '*@' is empty");
+        }
+        return Ok(ANY_NAME);
+    }
+    validate_name(name)
+}
+
 /// Names become directory names, so this is the path-traversal guard.
 pub fn validate_name(name: &str) -> Result<&str> {
     let well_formed = !name.is_empty()
@@ -2887,6 +2903,20 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_reader_name_maps_broadcast_spellings_to_the_any_park() {
+        assert_eq!(resolve_reader_name("*@amo").unwrap(), ANY_NAME);
+        assert_eq!(resolve_reader_name("*@m3").unwrap(), ANY_NAME);
+        assert_eq!(resolve_reader_name(ANY_NAME).unwrap(), ANY_NAME);
+        assert_eq!(resolve_reader_name("zed-x").unwrap(), "zed-x");
+        assert!(resolve_reader_name("*@").is_err(), "empty rig part refused");
+        assert!(resolve_reader_name("--as").is_err(), "flag-shaped refused");
+        assert!(
+            resolve_reader_name("../escape").is_err(),
+            "the path-traversal guard still binds every non-broadcast spelling"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

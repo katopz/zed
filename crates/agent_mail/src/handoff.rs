@@ -252,6 +252,53 @@ mod tests {
         assert_eq!(mailroom.scheduled(&["zed-you".to_string()]).len(), 1);
     }
 
+    /// katgpt-rs issue 1284 row 7: the shared `_any` inbox is the park home
+    /// of unclaimable `*@rig` mail, and that litter had no CLI path out —
+    /// the CLI guard strips implicit `_any`, so naming it explicitly must
+    /// be what makes these verbs reach it. The mechanism accepts any inbox
+    /// it is handed; the reach decision lives in the CLI (main.rs).
+    #[test]
+    fn cancel_scheduled_reaches_an_explicitly_named_any_inbox() {
+        let (_home, mailroom) = room();
+        // A broadcast parked in `_any/later/` (no wakeable candidate took
+        // it): the litter row 7 archived by hand before this path existed.
+        let litter = send(&mailroom, "_any", "fleet fyi", Some("2999-01-01T00:00:00Z"));
+        let any = [crate::ANY_NAME.to_string()];
+        assert_eq!(mailroom.scheduled(&any)[0].id, litter.id);
+        let suffix = &litter.id[litter.id.len() - 8..];
+        let cancelled = mailroom.cancel_scheduled(&any, suffix).unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].id, litter.id);
+        assert!(
+            mailroom.scheduled(&any).is_empty(),
+            "the litter row is gone"
+        );
+    }
+
+    #[test]
+    fn dead_letter_claimed_reaches_an_explicitly_named_any_inbox() {
+        let (_home, mailroom) = room();
+        // A parked fyi that some reader claimed (it is now a deliver_at-
+        // bearing `cur/` row in `_any`) can retire to `_any/dead/`.
+        let parked = send(&mailroom, "_any", "fleet fyi", Some("2020-01-01T00:00:00Z"));
+        mailroom.claim(&[crate::ANY_NAME.to_string()]).unwrap();
+        let any = [crate::ANY_NAME.to_string()];
+        let settled = mailroom.dead_letter_claimed(&any, &parked.id).unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].id, parked.id);
+        assert!(
+            mailroom
+                .home()
+                .join("inbox")
+                .join(crate::ANY_NAME)
+                .join("dead")
+                .join(format!("{}.json", parked.id))
+                .exists(),
+            "the parked row retires into the `_any` dead pile"
+        );
+        assert!(mailroom.scheduled_states(&any).claimed.is_empty());
+    }
+
     #[test]
     fn dead_lettering_settles_a_claimed_wake_and_nothing_else() {
         let (_home, mailroom) = room();
