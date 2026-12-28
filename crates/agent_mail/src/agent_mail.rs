@@ -1343,6 +1343,10 @@ impl Mailroom {
     /// already in `cur/` was lost silently. [`Self::settle_deliveries`]
     /// moves a row to `cur/` once the session's transcript shows it, and
     /// back to `new/` when it never landed.
+    ///
+    /// Issue 1284: the non-wait hook claims through here too when the
+    /// session and transcript are known — the same per-claim settle replaces
+    /// the plain claim's unverifiable `cur/` move.
     pub(crate) fn claim_for_delivery(&self, names: &[String], pid: u32) -> Vec<Envelope> {
         self.claim_into(names, |inbox, file_name| {
             let delivering = inbox.join(DELIVERING_DIR);
@@ -1401,14 +1405,18 @@ impl Mailroom {
     }
 
     /// Issue 150: settles this session's `delivering/` rows at its next
-    /// hook. A row whose waiter CLI has exited goes back to `new/`. A row
-    /// claimed for the current CLI goes to `cur/` once the transcript holds
-    /// its rendered `id="…"` attribute (the thread's own `sent <id>` output
-    /// never matches), and back to `new/` when it is still absent after
-    /// [`DELIVERY_CONFIRM_GRACE`]; this hook then delivers it again. Rows
-    /// held by another live CLI (a 2-hex name collision) are left alone.
-    /// Without a transcript there is nothing to check, so a row past the
-    /// grace is taken as delivered rather than replayed on every hook.
+    /// hook — the waiter's rows, and since issue 1284 the non-wait hook's
+    /// routed claims as well. A row whose waiter CLI has exited goes back to
+    /// `new/`. A row claimed for the current CLI goes to `cur/` once the
+    /// transcript holds its rendered `id="…"` attribute (the thread's own
+    /// `sent <id>` output never matches), and back to `new/` when it is
+    /// still absent after [`DELIVERY_CONFIRM_GRACE`]; this hook then
+    /// delivers it again. Rows held by another live CLI (a 2-hex name
+    /// collision) are left alone. Without a transcript there is nothing to
+    /// check, so a row past the grace is taken as delivered rather than
+    /// replayed on every hook. A transcript-proven delivery also acks a
+    /// scheduled wake at the proof site (the deliver-once atom), so the
+    /// 24 h stale-claim heartbeat never re-fires it.
     fn settle_deliveries(
         &self,
         names: &[String],
@@ -1429,9 +1437,12 @@ impl Mailroom {
                 let path = row.path();
                 let mail_id = file_name.trim_end_matches(".json");
                 let verdict = if !process_alive(pid) {
-                    Settle::Redeliver("its waiter's CLI exited before the rewake landed")
+                    (
+                        Settle::Redeliver("its waiter's CLI exited before the rewake landed"),
+                        false,
+                    )
                 } else if current_pid != Some(pid) {
-                    Settle::Leave
+                    (Settle::Leave, false)
                 } else {
                     let tail = transcript.map(|transcript| {
                         transcript_tail
@@ -1446,13 +1457,16 @@ impl Mailroom {
                         .and_then(|claimed| SystemTime::now().duration_since(claimed).ok())
                         .is_none_or(|age| age < DELIVERY_CONFIRM_GRACE);
                     match (shown, young, tail.is_some()) {
-                        (true, _, _) | (false, false, false) => Settle::Delivered,
-                        (false, true, _) => Settle::Leave,
-                        (false, false, true) => {
-                            Settle::Redeliver("the rewake never reached the transcript")
-                        }
+                        (true, _, _) => (Settle::Delivered, true),
+                        (false, false, false) => (Settle::Delivered, false),
+                        (false, true, _) => (Settle::Leave, false),
+                        (false, false, true) => (
+                            Settle::Redeliver("the rewake never reached the transcript"),
+                            false,
+                        ),
                     }
                 };
+                let (verdict, transcript_proven) = verdict;
                 let target = match verdict {
                     Settle::Leave => continue,
                     Settle::Delivered => inbox.join("cur").join(file_name),
@@ -1468,6 +1482,17 @@ impl Mailroom {
                     Ok(()) => {
                         if matches!(verdict, Settle::Delivered) {
                             stamp_claimed(&target);
+                            // Issue 1284: the deliver-once atom. A
+                            // transcript-proven delivery of a scheduled wake
+                            // clears `deliver_at` at the proof site, so the
+                            // 24 h stale-claim heartbeat can never re-fire it
+                            // (rows 5/6's replay class). Unproven deliveries
+                            // (the no-transcript fallback) stay unacked — the
+                            // heartbeat is their safety net. Idempotent and
+                            // silent on non-wakes.
+                            if transcript_proven {
+                                self.mark_wake_delivered(name, &[mail_id.to_string()]);
+                            }
                         }
                     }
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -2379,7 +2404,19 @@ impl Mailroom {
             if fyi_only && (event == "Stop" || event == "SubagentStop") {
                 return Ok(HookOutcome::default());
             }
-            let mut mail = self.claim(&names)?;
+            // Issue 1284: with the session and transcript known, claims take
+            // the per-claim delivery path — the row settles at the next hook
+            // on the transcript signal instead of the plain claim's
+            // unverifiable `cur/` move (which stranded a row rendered by a
+            // hook that died before its output landed). The transcript signal
+            // is proven: PostToolUse attachments, Stop block reasons,
+            // SessionStart and UserPromptSubmit rows all carry the rendered
+            // `id="…"`. Without a transcript the plain claim keeps the
+            // incumbent shape.
+            let mut mail = match (&session, input.transcript_path.as_deref()) {
+                (Some(session), Some(_)) => self.claim_for_delivery(&names, session.pid),
+                _ => self.claim(&names)?,
+            };
             mail.extend(self.take_broadcasts(&reader));
             if mail.is_empty() {
                 return Ok(HookOutcome::default());
@@ -4135,10 +4172,30 @@ mod tests {
         assert!(spooled.exists());
 
         // Past the grace with no delivery in the transcript: back to new/,
-        // and this very hook delivers it.
+        // and this very hook re-claims it through the delivery path (issue
+        // 1284 routing: the injecting hook has the session + transcript) and
+        // delivers it again — the row re-spools awaiting the next hook's
+        // transcript proof instead of moving to cur/ unverified.
         age(&spooled);
         let replayed = room.claude_hook_in(&prompt, false, &injecting).unwrap();
         assert!(replayed.stdout.unwrap().contains("self-wake one"));
+        assert!(
+            spooled.exists(),
+            "the redelivered row re-spools for its proof"
+        );
+        assert!(!inbox.join("cur").join(format!("{lost}.json")).exists());
+
+        // The next hook with the transcript showing the id settles it.
+        fs::write(
+            &transcript,
+            format!("{{\"text\":\"<agent_mail from=\\\"zed-wk@m3\\\" id=\\\"{lost}\\\">\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            room.claude_hook_in(&prompt, false, &injecting).unwrap(),
+            HookOutcome::default(),
+            "a confirmed delivery is never replayed"
+        );
         assert!(!spooled.exists());
         assert!(inbox.join("cur").join(format!("{lost}.json")).exists());
 
@@ -4225,6 +4282,183 @@ mod tests {
         record(&render(std::slice::from_ref(&wake), None));
         room.claude_hook_in(&hook, false, &context).unwrap();
         assert!(acked(), "the transcript shows the delivered wake");
+    }
+
+    /// Issue 1284: the non-wait hook routes its claim through the per-claim
+    /// delivery path when the session and transcript are known — the row
+    /// spools instead of the plain claim's unverifiable `cur/` move, the
+    /// next hook settles it on the transcript signal, and a transcript-
+    /// proven settle of a wake acks it at the proof site (deliver_at
+    /// cleared, the deliver-once atom).
+    #[test]
+    fn non_wait_hook_routes_claims_through_the_delivery_path_and_settles_on_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let claude_home = dir.path().join("claude");
+        fs::create_dir_all(claude_home.join("sessions")).unwrap();
+        let pid = std::process::id();
+        fs::write(
+            claude_home.join("sessions").join(format!("{pid}.json")),
+            format!(
+                r#"{{"pid":{pid},"sessionId":"sid-route","name":"zed-route","entrypoint":"cli"}}"#
+            ),
+        )
+        .unwrap();
+        let context = HookContext {
+            claude_home: Some(claude_home),
+            skip_wait: true,
+        };
+        let transcript = dir.path().join("transcript.jsonl");
+        let hook = format!(
+            r#"{{"session_id":"sid-route","hook_event_name":"PostToolUse","transcript_path":"{}"}}"#,
+            transcript.display()
+        );
+        let mut wake = room
+            .compose(
+                &Address::parse("zed-route@m3").unwrap(),
+                "peer@amo",
+                "routed wake".into(),
+                None,
+            )
+            .unwrap();
+        wake.deliver_at = Some("2026-12-21T16:30:00Z".into());
+        room.send(&wake).unwrap();
+        let inbox = room.inbox("zed-route");
+
+        // The routed claim spools; it does not move to cur/ unverified.
+        let injected = room.claude_hook_in(&hook, false, &context).unwrap();
+        assert!(injected.stdout.unwrap().contains("routed wake"));
+        let spooled = inbox
+            .join(DELIVERING_DIR)
+            .join(format!("{pid}_{}.json", wake.id));
+        assert!(spooled.exists(), "the routed claim waits in delivering/");
+        assert!(!inbox.join("cur").join(format!("{}.json", wake.id)).exists());
+
+        // The next hook with the transcript showing the id settles it to
+        // cur/ AND acks the wake at the proof site.
+        fs::write(
+            &transcript,
+            format!(
+                "{{\"text\":\"<agent_mail from=\\\"peer@amo\\\" id=\\\"{}\\\" sent_at=\\\"x\\\">\"}}\n",
+                wake.id
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            room.claude_hook_in(&hook, false, &context).unwrap(),
+            HookOutcome::default(),
+            "a confirmed delivery is never replayed"
+        );
+        let settled = read_envelope(&inbox.join("cur").join(format!("{}.json", wake.id))).unwrap();
+        assert!(
+            settled.deliver_at.is_none(),
+            "a transcript-proven settle acks the wake (deliver-once)"
+        );
+        assert!(
+            settled.delivered_late_secs.is_some(),
+            "the ack-time staleness stamp rides the settle-site ack"
+        );
+    }
+
+    /// Issue 1284: a routed claim whose transcript never shows the id
+    /// redelivers at the next past-grace hook (per-claim redelivery instead
+    /// of the 24 h heartbeat), and a hook without a session record keeps the
+    /// plain claim's incumbent `cur/` move.
+    #[test]
+    fn a_routed_claim_the_transcript_never_shows_redelivers_and_no_session_keeps_the_plain_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let claude_home = dir.path().join("claude");
+        fs::create_dir_all(claude_home.join("sessions")).unwrap();
+        let pid = std::process::id();
+        fs::write(
+            claude_home.join("sessions").join(format!("{pid}.json")),
+            format!(
+                r#"{{"pid":{pid},"sessionId":"sid-bounce","name":"zed-bounce","entrypoint":"cli"}}"#
+            ),
+        )
+        .unwrap();
+        let routed = HookContext {
+            claude_home: Some(claude_home),
+            skip_wait: true,
+        };
+        let plain = HookContext {
+            claude_home: None,
+            skip_wait: true,
+        };
+        let transcript = dir.path().join("transcript.jsonl");
+        let hook = format!(
+            r#"{{"session_id":"sid-bounce","hook_event_name":"PostToolUse","transcript_path":"{}"}}"#,
+            transcript.display()
+        );
+        let mail = room
+            .compose(
+                &Address::parse("zed-bounce@m3").unwrap(),
+                "peer@amo",
+                "bounce probe".into(),
+                None,
+            )
+            .unwrap();
+        room.send(&mail).unwrap();
+        let inbox = room.inbox("zed-bounce");
+        let spooled = |id: &str| inbox.join(DELIVERING_DIR).join(format!("{pid}_{id}.json"));
+
+        // First hook: spooled, rendered.
+        let injected = room.claude_hook_in(&hook, false, &routed).unwrap();
+        assert!(injected.stdout.unwrap().contains("bounce probe"));
+        assert!(spooled(&mail.id).exists());
+
+        // Past the grace with the transcript still silent: back to new/, and
+        // this very hook re-claims it through the delivery path and renders
+        // it again — bounded redelivery, never a silent strand.
+        fs::File::options()
+            .write(true)
+            .open(spooled(&mail.id))
+            .unwrap()
+            .set_modified(SystemTime::now() - DELIVERY_CONFIRM_GRACE * 2)
+            .unwrap();
+        let replayed = room.claude_hook_in(&hook, false, &routed).unwrap();
+        assert!(replayed.stdout.unwrap().contains("bounce probe"));
+        assert!(spooled(&mail.id).exists(), "re-spooled awaiting proof");
+        assert!(!inbox.join("cur").join(format!("{}.json", mail.id)).exists());
+
+        // The transcript shows it: settled once, never replayed again.
+        fs::write(
+            &transcript,
+            format!("{{\"text\":\"<agent_mail id=\\\"{}\\\">\"}}\n", mail.id),
+        )
+        .unwrap();
+        assert_eq!(
+            room.claude_hook_in(&hook, false, &routed).unwrap(),
+            HookOutcome::default()
+        );
+        assert!(inbox.join("cur").join(format!("{}.json", mail.id)).exists());
+        assert_eq!(
+            room.claude_hook_in(&hook, false, &routed).unwrap(),
+            HookOutcome::default(),
+            "no third delivery"
+        );
+
+        // Without a session record there is no pid to spool under: the plain
+        // claim moves straight to cur/ (the incumbent shape).
+        let other = room
+            .compose(
+                &Address::parse("zed-bounce@m3").unwrap(),
+                "peer@amo",
+                "plain probe".into(),
+                None,
+            )
+            .unwrap();
+        room.send(&other).unwrap();
+        let injected = room.claude_hook_in(&hook, false, &plain).unwrap();
+        assert!(injected.stdout.unwrap().contains("plain probe"));
+        assert!(
+            inbox
+                .join("cur")
+                .join(format!("{}.json", other.id))
+                .exists(),
+            "the plain claim keeps its cur/ move"
+        );
     }
 
     /// Issue 1284: `scheduled` is the delivery-ack view — armed rows render
