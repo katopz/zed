@@ -9,6 +9,7 @@
 //! then holds it alone. Once an exclusive job is first in line nothing starts
 //! behind it, so benchmarks cannot be starved by a stream of builds.
 
+use crate::executor_driver::{self, ExecutorViaDriver};
 use crate::mirror;
 use crate::rig::{self, Contention};
 use crate::verify::{
@@ -584,6 +585,13 @@ pub struct JobRecord {
     /// Ratio-to-baseline verdicts, set when a verify run finished.
     #[serde(default)]
     pub verify_outcome: Option<VerifyOutcome>,
+    /// The launch context the executor was born into, named by its parent
+    /// chain's top ancestor (issue 158 T1): `launchd` on a good GUI-domain
+    /// birth, `launchd (sshd-rooted)` when an sshd login sits anywhere in
+    /// the chain — the class that loses local-network access once the login
+    /// ends. `None` when the process table cannot answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
 }
 
 /// The one field the tenant census reads from a finished job's record. A
@@ -2362,7 +2370,16 @@ impl Mailroom {
             // stranding in `.starting` — a marker no executor consumed is
             // invisible to the reaper, to `rig status`, and to `rig cancel`.
             // A failed rollback is fine: the recovery sweep below requeues it.
+            // (issue 158, macOS: this error is the ExecutorViaDriver signal —
+            // the spawn went through launchd's driver instead and the rollback
+            // hands the job back to the admission the driver's own kick
+            // drains; the kickstart already succeeded, so the job starts
+            // within one driver pass.)
             fs::rename(&starting, &queued).ok();
+            if error.is::<ExecutorViaDriver>() {
+                executor_driver::kickstart()?;
+                return Ok(());
+            }
             return Err(error);
         }
         Ok(())
@@ -2420,6 +2437,35 @@ impl Mailroom {
             return Ok(());
         }
         let log = fs::File::create(logs.join(format!("{label}.executor.log")))?;
+        // Issue 158 (macOS): a scheduler born from an ended ssh login passes
+        // its lost local-network context to every plain child, and the job
+        // then cannot reach the boxes it was booked against (nehelper: no
+        // bundle ID for com.apple.sshd-session). Both detached shapes — the
+        // kicker and the per-job executor — therefore run in launchd's
+        // GUI-domain context instead: ensure the driver plist, then
+        // kickstart it. For `rig exec` the just-made claim is rolled back
+        // first so the launchd-context kicker admits the job itself through
+        // the normal admission path (a fresh `.starting` marker would strand
+        // it for STARTING_GRACE); a failed kickstart rolls back and surfaces
+        // the error exactly like a failed spawn did. Windows keeps the
+        // schtasks arm above; Linux keeps the direct spawn (the
+        // responsible-process loss is a macOS privacy behavior).
+        #[cfg(target_os = "macos")]
+        if args.first().is_some_and(|arg| *arg == "rig") {
+            drop(log);
+            let home = std::env::var("HOME").context("HOME unset")?;
+            executor_driver::ensure_installed(&binary, &home)?;
+            if args.get(1) == Some(&"exec") {
+                // The caller owns the claim rollback (spawn_executor).
+                return Err(ExecutorViaDriver {
+                    id: args.get(2).map(|id| (*id).to_string()),
+                }
+                .into());
+            }
+            return executor_driver::kickstart();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = &log;
         let mut command = crate::command(binary);
         command
             .args(args)
@@ -2477,6 +2523,7 @@ impl Mailroom {
             environment: None,
             measured: None,
             verify_outcome: None,
+            launcher: rig::launch_context(),
         };
         // sprint!087 F1: the record lands BEFORE the claim is released — the
         // claim-to-record gap used to span the environment capture below

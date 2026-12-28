@@ -1057,6 +1057,16 @@ pub fn process_command_lines() -> Option<Vec<String>> {
     Some(table.rows.into_iter().map(|row| row.command).collect())
 }
 
+/// The launch context of THIS process, named by its parent chain's top
+/// ancestor (issue 158 T1): `launchd` on a good GUI-domain birth,
+/// `launchd (sshd-rooted)` when an sshd login sits in the chain — the class
+/// that loses local-network access once the login ends. `None` when the
+/// table cannot answer (ps failed / the chain is broken).
+pub fn launch_context() -> Option<String> {
+    let output = run("ps", &["-axo", "pid=,ppid=,pgid=,pcpu=,rss=,time=,args="])?;
+    crate::executor_driver::launcher_chain(&parse_ps(&output), std::process::id())
+}
+
 #[cfg(unix)]
 fn process_table() -> ProcessTable {
     match run("ps", &["-axo", "pid=,ppid=,pgid=,pcpu=,rss=,time=,args="]) {

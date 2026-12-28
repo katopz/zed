@@ -1,0 +1,259 @@
+//! The macOS executor driver (issue 158): executors and kickers started as
+//! plain children of a scheduler that itself came from an ended ssh login
+//! inherit that login's lost local-network context — macOS ties LAN access
+//! to the responsible process, and an orphaned `sshd-session` child has
+//! none (`nehelper: Could not find bundle ID or display name for app:
+//! com.apple.sshd-session`), so the job cannot reach the boxes it was
+//! booked against (riir-infer 1263 T4b lost three cells to it). The fix is
+//! the macOS mirror of the Windows arm's schtasks one-shot (issues
+//! 069/072): a per-user LaunchAgent whose program is `agent-mail rig kick`
+//! runs in launchd's GUI-domain context — full LAN access, verified by
+//! probe — and every executor it spawns inherits that context. The
+//! scheduler (whatever its own context) only ever asks launchd to kick the
+//! driver; the driver drains the queue through the normal admission path.
+//!
+//! Install is implicit and idempotent: the first macOS spawn writes the
+//! plist (only when its content differs) and bootstraps it into the gui
+//! domain if not yet loaded. Linux keeps the direct spawn — the
+//! responsible-process loss is a macOS privacy behavior.
+
+use anyhow::{Context as _, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The macOS spawn handoff (issue 158): the claim was rolled back and the
+/// launchd executor driver is the admitted starter — `spawn_executor` turns
+/// this into a kickstart + success, any other caller sees a typed error.
+#[derive(Debug)]
+pub struct ExecutorViaDriver {
+    pub id: Option<String>,
+}
+
+impl std::fmt::Display for ExecutorViaDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "spawned via the launchd executor driver (issue 158)")
+    }
+}
+
+impl std::error::Error for ExecutorViaDriver {}
+
+/// The launchd label; the plist lives at
+/// `~/Library/LaunchAgents/<LABEL>.plist` in the gui domain.
+pub const LAUNCHD_LABEL: &str = "dev.agent-mail.executor";
+
+/// The plist body for the executor driver: on demand only (`RunAtLoad`
+/// false, `KeepAlive` false) — instances are started per drain via
+/// `launchctl kickstart -k`, which also replaces a wedged previous one
+/// (the same end-then-run shape the Windows arm uses for its fixed-name
+/// task). `AbandonProcessGroup` mirrors the zed-wake driver so the kicker's
+/// own children are not killed by launchd when the driver instance exits.
+pub fn plist_body(binary: &Path, home: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{}</string><string>rig</string><string>kick</string></array>
+  <key>RunAtLoad</key><false/>
+  <key>KeepAlive</key><false/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>{home}</string>
+    <key>PATH</key><string>{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>{home}/.agent-mail/jobs/logs/executor-driver.log</string>
+  <key>StandardErrorPath</key><string>{home}/.agent-mail/jobs/logs/executor-driver.log</string>
+</dict>
+</plist>
+"#,
+        binary.display()
+    )
+}
+
+/// The plist's path for `home`.
+pub fn plist_path(home: &str) -> PathBuf {
+    Path::new(home)
+        .join("Library/LaunchAgents")
+        .join(format!("{LAUNCHD_LABEL}.plist"))
+}
+
+/// Writes the plist when missing or stale (content compared, not mtime — a
+/// binary move must win over an old file even at the same second) and
+/// bootstraps it into the gui domain when not yet loaded. Returns the path.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+pub fn ensure_installed(binary: &Path, home: &str) -> Result<PathBuf> {
+    let path = plist_path(home);
+    fs::create_dir_all(path.parent().context("plist dir")?)?;
+    let body = plist_body(binary, home);
+    if fs::read_to_string(&path)
+        .map(|stale| stale != body)
+        .unwrap_or(true)
+    {
+        fs::write(&path, &body)?;
+    }
+    let uid = uid();
+    let loaded = crate::command("launchctl")
+        .args(["print", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !loaded {
+        crate::command("launchctl")
+            .args([
+                "bootstrap",
+                &format!("gui/{uid}"),
+                &path.display().to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .context("launchctl bootstrap failed")?;
+    }
+    Ok(path)
+}
+
+/// Starts (or replaces) one driver instance in the launchd context.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+pub fn kickstart() -> Result<()> {
+    let uid = uid();
+    crate::command("launchctl")
+        .args(["kickstart", "-k", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .context("launchctl kickstart failed")?
+        .success()
+        .then_some(())
+        .context("launchctl kickstart exited non-zero")?;
+    Ok(())
+}
+
+/// The gui-domain uid launchctl targets, from `id -u`.
+// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+#[allow(clippy::disallowed_methods)]
+fn uid() -> String {
+    crate::command("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
+        .unwrap_or_else(|| "501".into())
+}
+
+/// T1 (issue 158): the launch context an executor was born into, from the
+/// process table — the parent chain up to four hops, named by its top
+/// ancestor. `launchd` = the good GUI-domain context; an `sshd`-rooted
+/// chain is the risk class the record exists to expose. `None` when the
+/// table cannot answer (the ps parse fails) — a record field, never a
+/// gate.
+pub fn launcher_chain(rows: &[crate::rig::ProcessRow], own_pid: u32) -> Option<String> {
+    let mut cursor = own_pid;
+    let mut names = Vec::new();
+    for _ in 0..4 {
+        let row = rows.iter().find(|row| row.pid == cursor)?;
+        names.push(row.name.clone());
+        // The top ancestor has no parent — the chain is complete, not broken.
+        let Some(parent) = row
+            .parent
+            .filter(|parent| *parent != cursor && *parent != 0)
+        else {
+            break;
+        };
+        cursor = parent;
+    }
+    let top = names.last()?.clone();
+    let risk = names.iter().any(|name| name.contains("sshd"));
+    Some(if risk {
+        format!("{top} (sshd-rooted)")
+    } else {
+        top
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_names_the_binary_and_runs_kick() {
+        let body = plist_body(Path::new("/Users/k/.cargo/bin/agent-mail"), "/Users/k");
+        assert!(body.contains("<string>/Users/k/.cargo/bin/agent-mail</string>"));
+        assert!(body.contains("<string>rig</string>"));
+        assert!(body.contains("<string>kick</string>"));
+        assert!(body.contains(LAUNCHD_LABEL));
+        // on demand only: launchctl kickstart is the starter
+        assert!(body.contains("<false/>"));
+        assert!(body.contains("AbandonProcessGroup"));
+    }
+
+    #[test]
+    fn plist_changes_when_the_binary_moves() {
+        let a = plist_body(Path::new("/old/agent-mail"), "/Users/k");
+        let b = plist_body(Path::new("/new/agent-mail"), "/Users/k");
+        assert_ne!(a, b, "a binary move must win over a stale plist");
+    }
+
+    #[test]
+    fn plist_path_lives_in_launch_agents() {
+        let path = plist_path("/Users/k");
+        assert_eq!(
+            path,
+            Path::new("/Users/k/Library/LaunchAgents/dev.agent-mail.executor.plist")
+        );
+    }
+
+    #[test]
+    fn launcher_chain_names_launchd_for_a_gui_birth() {
+        let rows = vec![
+            row(1, None, "launchd"),
+            row(42, Some(1), "fleet-web"),
+            row(99, Some(42), "agent-mail"),
+        ];
+        assert_eq!(
+            launcher_chain(&rows, 99).as_deref(),
+            Some("launchd"),
+            "a GUI-domain birth reads launchd — the good context"
+        );
+    }
+
+    #[test]
+    fn launcher_chain_names_the_sshd_risk_class() {
+        let rows = vec![
+            row(1, None, "launchd"),
+            row(7, Some(1), "sshd-session"),
+            row(9, Some(7), "sh"),
+            row(99, Some(9), "agent-mail"),
+        ];
+        assert_eq!(
+            launcher_chain(&rows, 99).as_deref(),
+            Some("launchd (sshd-rooted)"),
+            "an sshd-rooted chain carries the risk marker even when launchd tops it"
+        );
+    }
+
+    #[test]
+    fn launcher_chain_is_none_when_the_table_cannot_answer() {
+        let rows = vec![row(1, None, "launchd")];
+        assert_eq!(launcher_chain(&rows, 99), None);
+    }
+
+    fn row(pid: u32, parent: Option<u32>, name: &str) -> crate::rig::ProcessRow {
+        crate::rig::ProcessRow {
+            pid,
+            parent,
+            group: None,
+            name: name.into(),
+            cpu_pct: 0.0,
+            rss_bytes: 0,
+            cputime_min: 0.0,
+            command: name.into(),
+        }
+    }
+}

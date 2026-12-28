@@ -177,6 +177,7 @@ fn a_cancelled_record_names_its_canceller() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     let path = running.join(format!("{}.json", spec.id));
     write_json(&path, &record).unwrap();
@@ -240,6 +241,7 @@ fn an_actorless_cancel_marker_is_named_not_invented() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     let path = running.join(format!("{}.json", spec.id));
     write_json(&path, &record).unwrap();
@@ -292,6 +294,7 @@ fn cancel_job_stamps_the_actor_beside_the_marker() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     write_json(&running.join(format!("{}.json", spec.id)), &record).unwrap();
     let actor = super::CancelActor {
@@ -2985,6 +2988,7 @@ fn an_orphaned_job_group_holds_the_reservation_until_it_exits() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     let path = running.join(format!("{}.json", spec.id));
     write_json(&path, &record).unwrap();
@@ -3047,6 +3051,7 @@ fn an_orphaned_job_child_holds_the_reservation_until_it_exits() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     let path = running.join(format!("{}.json", spec.id));
     write_json(&path, &record).unwrap();
@@ -3106,6 +3111,7 @@ fn a_dead_executor_cancel_marker_is_served_by_the_reap_sweep() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     let path = running.join(format!("{}.json", spec.id));
     write_json(&path, &record).unwrap();
@@ -4120,6 +4126,7 @@ fn rig_status_lines_and_the_census_carry_the_tenant() {
             environment: None,
             measured: None,
             verify_outcome: None,
+            launcher: None,
         },
     )
     .unwrap();
@@ -4746,6 +4753,7 @@ fn cancel_as_overrides_an_unbound_identity() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     write_json(&running.join(format!("{}.json", spec.id)), &record).unwrap();
     let verdict = room
@@ -4814,6 +4822,7 @@ fn rig_log_names_the_canceller_when_the_record_carries_one() {
         environment: None,
         measured: None,
         verify_outcome: None,
+        launcher: None,
     };
     write_json(&done.join(format!("{}.json", spec.id)), &record).unwrap();
     let log = room.job_log(&spec.id, 40).unwrap();

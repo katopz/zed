@@ -11,6 +11,7 @@ pub mod boss;
 mod bounded;
 pub mod branch_upkeep;
 pub mod census;
+pub mod executor_driver;
 mod handoff;
 pub mod jobs;
 pub mod mirror;
