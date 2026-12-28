@@ -765,11 +765,21 @@ const GIT_PILE_AT: usize = 24;
 /// The not-quiet reason for a pile of `git` processes outside the job trees.
 /// Idle orphans burn no CPU, so the contender arms never see them; their
 /// count is the signal.
+///
+/// `git fsmonitor--daemon` is not counted: it is a watcher that idles for as
+/// long as the session that opened it, so open Claude sessions alone reached
+/// the bar and held amo's whole queue (2026-12-28, 26 of 26). One that burns
+/// CPU is still a contender through the CPU arms.
 fn git_pile(rows: &[ProcessRow], excluded: &std::collections::HashSet<u32>) -> Option<String> {
     let count = rows
         .iter()
         .filter(|row| !excluded.contains(&row.pid))
         .filter(|row| matches!(row.name.to_ascii_lowercase().as_str(), "git" | "git.exe"))
+        .filter(|row| {
+            !row.command
+                .split_whitespace()
+                .any(|word| word == "fsmonitor--daemon")
+        })
         .count();
     (count >= GIT_PILE_AT).then(|| format!("{count} git processes (likely orphaned)"))
 }
@@ -2121,6 +2131,18 @@ mod tests {
             git_pile(&rows, &a_job_owns_one),
             None,
             "job-owned git is work"
+        );
+
+        for row in &mut rows {
+            row.command = "/usr/bin/git -c gc.auto=0 fsmonitor--daemon run".into();
+        }
+        assert_eq!(git_pile(&rows, &none), None, "idle watchers are not a pile");
+
+        rows.extend((200..200 + GIT_PILE_AT as u32).map(|pid| row(pid, "git")));
+        assert_eq!(
+            git_pile(&rows, &none).as_deref(),
+            Some("24 git processes (likely orphaned)"),
+            "watchers do not hide a real pile"
         );
     }
 
