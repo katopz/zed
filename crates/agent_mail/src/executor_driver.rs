@@ -12,6 +12,12 @@
 //! scheduler (whatever its own context) only ever asks launchd to kick the
 //! driver; the driver drains the queue through the normal admission path.
 //!
+//! `ProcessType` is `Interactive`: the driver admits timing-grade benchmark
+//! cells, and launchd's default (`Standard`) applies light CPU/IO throttling
+//! that has no place in a measured posture (katgpt-rs-61's review of the
+//! first cut; the first installed cells still carry a launchd-vs-direct
+//! comparison obligation — see issue 158's record).
+//!
 //! Install is implicit and idempotent: the first macOS spawn writes the
 //! plist (only when its content differs) and bootstraps it into the gui
 //! domain if not yet loaded. Linux keeps the direct spawn — the
@@ -59,6 +65,7 @@ pub fn plist_body(binary: &Path, home: &str) -> String {
   <key>RunAtLoad</key><false/>
   <key>KeepAlive</key><false/>
   <key>AbandonProcessGroup</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>{home}</string>
@@ -198,6 +205,19 @@ mod tests {
         let a = plist_body(Path::new("/old/agent-mail"), "/Users/k");
         let b = plist_body(Path::new("/new/agent-mail"), "/Users/k");
         assert_ne!(a, b, "a binary move must win over a stale plist");
+    }
+
+    #[test]
+    fn plist_is_interactive_and_ondemand() {
+        let body = plist_body(Path::new("/Users/k/.cargo/bin/agent-mail"), "/Users/k");
+        // katgpt-rs-61's review point 1: launchd's default ProcessType
+        // (Standard) applies light CPU/IO throttling — a benchmark fleet's
+        // driver must ask for Interactive explicitly.
+        assert!(body.contains("<key>ProcessType</key><string>Interactive</string>"));
+        // katgpt-rs-61's review point 2: kickstart -k replaces a running
+        // driver; the plist must abandon the process group so an already-
+        // admitted executor (own pgid, set by the payload spawn) survives it.
+        assert!(body.contains("AbandonProcessGroup"));
     }
 
     #[test]
