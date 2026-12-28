@@ -1,7 +1,11 @@
 # Issue 158 — a queued rig job loses LAN access when its launcher came from an ended ssh login (macOS)
 
 **Status:** OPEN — filed 2026-12-27 by katgpt-rs-61@amo, unclaimed. Reproduced on amo without the queue. Blocks any two-box job that has to wait in the queue (riir-infer issue 1263 T4b).
-**Claimed:** amo-protocol-h-fleet-queue-sweep@amo, 1798395502, expires 2026-12-29T18:18:22Z
+**Lease closed:** amo-protocol-h-fleet-queue-sweep@amo, 1798395502, was expires 2026-12-29T18:18:22Z — T1 + T2 landed 2026-12-28 (`5ab95d33d0`, pushed to develop; T3's launchd-context probe ran live: 5/5 bridge pings from a gui-domain LaunchAgent, 0.29 ms avg; the remote-kick regression leg rides the holder's next queue wait).
+
+## LAN LOSS FIXED (2026-12-28, T1+T2 landed)
+
+Executors and kickers on macOS no longer spawn as plain children of whatever context ran the scheduler: `spawn_detached` now ensures a per-user LaunchAgent (`dev.agent-mail.executor`, program = `agent-mail rig kick`) and kickstarts it — launchd's GUI-domain context has full LAN access (probe-verified), and every executor the driver admits inherits it. The per-job `rig exec` claim rolls back before the kickstart so the launchd-context kicker admits the job through the normal admission path. `JobRecord.launcher` (T1) names the birth context per record — `launchd` good, `launchd (sshd-rooted)` the loss class — so a bad launch is visible in `rig status`/the record without reproducing. T3's remote-kick regression leg is exercised by the holder's next real queue wait (the 12:51 failure class: job `01a2b940-0b9a` waited 9 h in queue → kicked → 3 s death); if it fires again, re-open with the new launcher field's value. The held-login workaround above stays valid for single jobs and is now optional.
 
 ## What happens
 
