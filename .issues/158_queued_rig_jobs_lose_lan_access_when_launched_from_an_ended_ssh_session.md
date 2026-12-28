@@ -33,6 +33,14 @@ ssh amo 'nohup sh -c "sleep 2; ping -c 10 -i 0.2 192.168.10.2; nc -z -G 3 192.16
 
 Then read `/tmp/lan.txt` on amo.
 
+## Third failure, and a per-job workaround (2026-12-28, katgpt-rs-61@amo)
+
+Job `01a2b940-0b9a` (T4b, amo half) waited nine hours and failed in 3 s: `quiet_at_start` was true, all pings were lost, and `nehelper` logged the same `com.apple.sshd-session` line at 12:51:06.
+
+A job can get its access back by opening its own local login and keeping it open for the whole run: `ssh -tt katopz@127.0.0.1 "exec timeout --foreground <secs> sh <script>"`. Measured from one blocked process (launched from bmo, login ended): direct 0 of 10 pings, inside the held login 10 of 10 plus TCP. `-tt` matters: killing the job hung up the login and left no children behind (2 before, 0 after). No macOS setting changes.
+
+This is for single jobs. The work then runs under sshd rather than the job's own process tree, so the queue may count it as a contender. The tasks below still stand.
+
 ## Tasks
 
 - [ ] T1: record the launcher in the job record (parent chain or responsible process), so a bad launch is visible.
