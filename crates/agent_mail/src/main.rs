@@ -294,6 +294,13 @@ fn run(args: Vec<String>) -> Result<i32> {
                         envelope.deliver_at.as_deref().unwrap_or("?")
                     );
                 }
+                for envelope in &states.delivered_late {
+                    println!(
+                        "delivered-late {} served {}h past its due (a late wake may carry                          superseded work; re-derive the premise from source before acting)",
+                        envelope.id,
+                        envelope.delivered_late_secs.unwrap_or(0) / 3600
+                    );
+                }
             }
             match mail.is_empty() {
                 true => println!("no mail"),

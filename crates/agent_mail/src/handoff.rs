@@ -221,6 +221,7 @@ mod tests {
             mode: MailMode::Queued,
             via_boss: false,
             provider: None,
+            delivered_late_secs: None,
             body,
         };
         let section = render_handoff_mail(&[envelope], &[]).unwrap();

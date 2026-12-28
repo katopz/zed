@@ -179,6 +179,13 @@ pub struct Envelope {
     /// receiver that predates the field resolves across every provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<census::Provider>,
+    /// Issue 1284: set at delivery ack when a scheduled wake was served
+    /// after its due time — seconds past `deliver_at`. A late wake may carry
+    /// superseded work, so consumers re-derive the premise from source
+    /// before acting; the delivery-ack view surfaces fresh late acks.
+    /// Payloads written before the field decode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_late_secs: Option<i64>,
     pub body: String,
 }
 
@@ -593,6 +600,10 @@ pub struct ScheduledStates {
     pub armed: Vec<Envelope>,
     pub claimed: Vec<Envelope>,
     pub dead: Vec<Envelope>,
+    /// Issue 1284: acked wakes stamped `delivered_late_secs`, bounded to
+    /// rows modified within [`CLAIMED_WAKE_STALE`] so the view cannot grow
+    /// without limit (the delivered pile keeps every acked row forever).
+    pub delivered_late: Vec<Envelope>,
 }
 
 #[derive(Deserialize)]
@@ -1108,6 +1119,7 @@ impl Mailroom {
         let mut armed = Vec::new();
         let mut claimed = Vec::new();
         let mut dead = Vec::new();
+        let mut delivered_late = Vec::new();
         for name in names {
             let inbox = self.inbox(name);
             armed.extend(read_envelopes_lenient(&list_dir(&inbox.join("later"))));
@@ -1124,6 +1136,26 @@ impl Mailroom {
                     .into_iter()
                     .filter(|envelope| envelope.deliver_at.is_some()),
             );
+            // Issue 1284: the late-delivery disclosure — acked wakes the
+            // ack stamped `delivered_late_secs`, bounded to rows modified
+            // within the stale window so the view cannot grow without
+            // limit (the delivered pile keeps every acked row forever).
+            for path in list_dir(&inbox.join("cur")) {
+                let fresh = path
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age <= CLAIMED_WAKE_STALE);
+                if !fresh {
+                    continue;
+                }
+                if let Ok(envelope) = read_envelope(&path) {
+                    if envelope.deliver_at.is_none() && envelope.delivered_late_secs.is_some() {
+                        delivered_late.push(envelope);
+                    }
+                }
+            }
         }
         let sort = |rows: &mut Vec<Envelope>| {
             rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1131,10 +1163,12 @@ impl Mailroom {
         sort(&mut armed);
         sort(&mut claimed);
         sort(&mut dead);
+        sort(&mut delivered_late);
         ScheduledStates {
             armed,
             claimed,
             dead,
+            delivered_late,
         }
     }
 
@@ -1161,6 +1195,7 @@ impl Mailroom {
             }
         }
         names.sort();
+        names.shrink_to_fit();
         names
     }
 
@@ -1204,6 +1239,7 @@ impl Mailroom {
             }
         }
         names.sort();
+        names.shrink_to_fit();
         names
     }
 
@@ -1343,6 +1379,7 @@ impl Mailroom {
                 ),
             }
         }
+        claimed.shrink_to_fit();
         claimed
     }
 
@@ -1624,7 +1661,27 @@ impl Mailroom {
             if envelope.deliver_at.is_none() {
                 continue;
             }
-            envelope.deliver_at = None;
+            let due = envelope.deliver_at.take();
+            if let Some(due) = due {
+                // Issue 1284: the ack-time staleness classification — a
+                // wake served after its due time records how late it was,
+                // so late delivery is machine-readable instead of only a
+                // requeue-side fact. Past the stale bound the delivery is
+                // also disclosed loudly (the 44 h witness class: the wake
+                // re-fired a day-plus late and its payload was superseded
+                // on arrival).
+                if let Ok(due_at) = chrono::DateTime::parse_from_rfc3339(&due) {
+                    if let Ok(late) = (self.now() - due_at.with_timezone(&chrono::Utc)).to_std() {
+                        envelope.delivered_late_secs = Some(late.as_secs() as i64);
+                        if late >= CLAIMED_WAKE_STALE {
+                            eprintln!(
+                                "agent-mail: wake {id} delivered {}h late — a late wake                                  may carry superseded work; re-derive the premise from                                  source before acting",
+                                late.as_secs() / 3600
+                            );
+                        }
+                    }
+                }
+            }
             let serialized = match serde_json::to_vec(&envelope) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -1675,6 +1732,7 @@ impl Mailroom {
             mode: MailMode::Queued,
             via_boss: false,
             provider: None,
+            delivered_late_secs: None,
             body,
         })
     }
@@ -3268,6 +3326,7 @@ mod tests {
             mode: MailMode::Queued,
             via_boss: false,
             provider: None,
+            delivered_late_secs: None,
             body: "wake".into(),
         };
         let rendered = render(std::slice::from_ref(&scheduled), None);
@@ -3569,6 +3628,7 @@ mod tests {
             mode: MailMode::Fyi,
             via_boss: false,
             provider: None,
+            delivered_late_secs: None,
             body: "hi".into(),
         };
         let text = serde_json::to_string(&envelope).unwrap();
@@ -3701,6 +3761,7 @@ mod tests {
             mode: MailMode::Fyi,
             via_boss: false,
             provider: None,
+            delivered_late_secs: None,
             body: "advisory".into(),
         };
         let text = render(&[envelope], Some("zed-bb"));
@@ -4279,6 +4340,166 @@ mod tests {
         assert!(
             ordinary_cur.exists(),
             "ordinary claimed mail is never requeued"
+        );
+    }
+
+    /// Issue 1284: the ack-time staleness classification — an ack of a wake
+    /// served after its due time stamps how late it was; an on-time (or
+    /// early) ack stamps nothing.
+    #[test]
+    fn an_ack_stamps_lateness_and_an_on_time_ack_stamps_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let inbox = dir.path().join("inbox").join("sleeper");
+        let send_wake = |due: chrono::DateTime<chrono::Utc>| {
+            let mut envelope = room
+                .compose(
+                    &Address::parse("sleeper").unwrap(),
+                    "me",
+                    "wake".into(),
+                    None,
+                )
+                .unwrap();
+            envelope.deliver_at = Some(due.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            room.send(&envelope).unwrap();
+            envelope.id
+        };
+        let claim = |id: &str| {
+            // A due wake lands in `new/` (delivered on send); an armed one
+            // in `later/`. The test claims whichever spool holds the row.
+            fs::create_dir_all(inbox.join("cur")).unwrap();
+            // `later/` rows carry the due-millis prefix (`<millis>_<id>.json`).
+            let plain = format!("{id}.json");
+            let prefixed = format!("_{plain}");
+            let mut from = None;
+            for sub in ["new", "later"] {
+                for entry in fs::read_dir(inbox.join(sub)).unwrap().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == plain || name.ends_with(&prefixed) {
+                        from = Some(inbox.join(sub).join(name));
+                        break;
+                    }
+                }
+                if from.is_some() {
+                    break;
+                }
+            }
+            fs::rename(
+                from.expect("the wake row exists in new/ or later/"),
+                inbox.join("cur").join(plain),
+            )
+            .unwrap();
+        };
+        let read_row = |id: &str| {
+            let bytes = fs::read(inbox.join("cur").join(format!("{id}.json"))).unwrap();
+            serde_json::from_slice::<Envelope>(&bytes).unwrap()
+        };
+
+        let now = chrono::Utc::now();
+        let late_id = send_wake(now - chrono::Duration::hours(3));
+        claim(&late_id);
+        assert_eq!(
+            room.mark_wake_delivered("sleeper", std::slice::from_ref(&late_id)),
+            1
+        );
+        let late = read_row(&late_id);
+        assert!(late.deliver_at.is_none(), "the ack cleared the armed stamp");
+        let late_secs = late
+            .delivered_late_secs
+            .expect("a late ack carries the staleness classification");
+        assert!(
+            (10_800..=11_400).contains(&late_secs),
+            "3h late recorded as seconds, got {late_secs}"
+        );
+
+        let early_id = send_wake(now + chrono::Duration::hours(1));
+        claim(&early_id);
+        assert_eq!(
+            room.mark_wake_delivered("sleeper", std::slice::from_ref(&early_id)),
+            1
+        );
+        let early = read_row(&early_id);
+        assert!(
+            early.delivered_late_secs.is_none(),
+            "an on-time ack stamps no lateness"
+        );
+    }
+
+    /// Issue 1284: the delivery-ack view surfaces fresh late acks as a
+    /// `delivered-late` state row; ordinary delivered mail and stale late
+    /// rows (past the bounded window) stay out of the view.
+    #[test]
+    fn the_view_surfaces_fresh_late_acks_and_bounds_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = mailroom(dir.path(), "m3");
+        let inbox = dir.path().join("inbox").join("sleeper");
+        let send_wake = |body: &str, due: chrono::DateTime<chrono::Utc>| {
+            let mut envelope = room
+                .compose(&Address::parse("sleeper").unwrap(), "me", body.into(), None)
+                .unwrap();
+            envelope.deliver_at = Some(due.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            room.send(&envelope).unwrap();
+            envelope.id
+        };
+        let claim = |id: &str| {
+            fs::create_dir_all(inbox.join("cur")).unwrap();
+            // `later/` rows carry the due-millis prefix (`<millis>_<id>.json`).
+            let plain = format!("{id}.json");
+            let prefixed = format!("_{plain}");
+            let mut from = None;
+            for sub in ["new", "later"] {
+                for entry in fs::read_dir(inbox.join(sub)).unwrap().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == plain || name.ends_with(&prefixed) {
+                        from = Some(inbox.join(sub).join(name));
+                        break;
+                    }
+                }
+                if from.is_some() {
+                    break;
+                }
+            }
+            fs::rename(
+                from.expect("the wake row exists in new/ or later/"),
+                inbox.join("cur").join(plain),
+            )
+            .unwrap();
+        };
+
+        let now = chrono::Utc::now();
+        let late_id = send_wake("late wake", now - chrono::Duration::hours(3));
+        claim(&late_id);
+        room.mark_wake_delivered("sleeper", std::slice::from_ref(&late_id));
+
+        let on_time_id = send_wake("on-time wake", now + chrono::Duration::hours(1));
+        claim(&on_time_id);
+        room.mark_wake_delivered("sleeper", &[on_time_id]);
+
+        let states = room.scheduled_states(&["sleeper".to_string()]);
+        let late_ids: Vec<&str> = states
+            .delivered_late
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(late_ids, vec![late_id.as_str()]);
+        assert!(
+            states.claimed.iter().all(|row| row.id != late_id),
+            "an acked row leaves the claimed-unconfirmed bucket"
+        );
+
+        // The bound: a late ack older than the stale window leaves the view
+        // (the delivered pile keeps the row; the view stays bounded).
+        let late_path = inbox.join("cur").join(format!("{late_id}.json"));
+        fs::File::options()
+            .write(true)
+            .open(&late_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - CLAIMED_WAKE_STALE * 2)
+            .unwrap();
+        let states = room.scheduled_states(&["sleeper".to_string()]);
+        assert!(
+            states.delivered_late.is_empty(),
+            "a stale late ack leaves the bounded view"
         );
     }
 
