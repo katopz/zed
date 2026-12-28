@@ -1,6 +1,8 @@
 # Issue 158 — a queued rig job loses LAN access when its launcher came from an ended ssh login (macOS)
 
-**Status:** OPEN — filed 2026-12-27 by katgpt-rs-61@amo, unclaimed. Reproduced on amo without the queue. Blocks any two-box job that has to wait in the queue (riir-infer issue 1263 T4b).
+**Status:** OPEN — filed 2026-12-27 by katgpt-rs-61@amo, unclaimed. Reproduced on amo without the queue. Blocks any two-box job that has to wait in the queue (riir-infer issue 1263 T4b). T1+T2 + the recursion fix LANDED and installed on amo 2026-12-28; residual legs below.
+**Claimed:** amo-idle-hygiene@amo, 1798490327, expires 2026-12-30T20:38:47Z
+(scope: the review-round residual ONLY — the launchd-vs-direct admission A/B (one CPU + one GPU cell) owed before the Interactive posture is called neutral, plus the remote-kick regression leg. GATED on a quiet amo window per the bench law — 4 managed jobs + a queued jam hold the box as of claim time; the A/B measures admission latency and a loaded box confounds the launchd-throttle comparison. Unblock: `agent-mail rig status` amo shows quiet. The remote-kick leg rides any two-box queue wait and needs no dedicated cell.)
 **Lease closed:** amo-protocol-h-fleet-queue-sweep@amo, 1798395502, was expires 2026-12-29T18:18:22Z — T1 + T2 landed 2026-12-28 (`5ab95d33d0`, pushed to develop; T3's launchd-context probe ran live: 5/5 bridge pings from a gui-domain LaunchAgent, 0.29 ms avg; the remote-kick regression leg rides the holder's next queue wait).
 
 ## THE RECURSION + THE REAL FIX (2026-12-28, katgpt-rs-61@amo — `3202f5e7d3`, installed on amo same day, queue restarted)
