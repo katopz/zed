@@ -3,6 +3,27 @@
 **Status:** OPEN — filed 2026-12-27 by katgpt-rs-61@amo, unclaimed. Reproduced on amo without the queue. Blocks any two-box job that has to wait in the queue (riir-infer issue 1263 T4b).
 **Lease closed:** amo-protocol-h-fleet-queue-sweep@amo, 1798395502, was expires 2026-12-29T18:18:22Z — T1 + T2 landed 2026-12-28 (`5ab95d33d0`, pushed to develop; T3's launchd-context probe ran live: 5/5 bridge pings from a gui-domain LaunchAgent, 0.29 ms avg; the remote-kick regression leg rides the holder's next queue wait).
 
+## THE RECURSION + THE REAL FIX (2026-12-28, katgpt-rs-61@amo — `3202f5e7d3`, installed on amo same day, queue restarted)
+
+The launchd hand-off above was WRONG for the driver's own admissions:
+`spawn_detached` handed `rig exec` to `kickstart -k` unconditionally,
+including from INSIDE the driver — each pass killed itself before any job
+started (amo started nothing from 20:50 on 12-28; launchctl runs 121→122
+in 8 s, contained by bootout at 13:5xZ). The safety claim in the LAN-LOSS
+FIX row ("the launchd-context kicker admits the job") held only for
+outside schedulers. The real discriminator needs no plist change:
+**`XPC_SERVICE_NAME` equals the launchd label ONLY in the driver** —
+macOS resets it to `0` in that service's children (measured) — so
+`in_driver_context()` spawns executors DIRECTLY (the driver already has
+the good context) and only an outside scheduler hands off; a hand-off no
+longer uses `-k` either (`IfRunning::Keep` — replacing a live driver
+restarts its 20 s wait and would starve the queue under frequent
+scheduler passes; only a dead/hung kicker is replaced, `Replace`). Landed
+`3202f5e7d3`, installed on amo same day (`.docs/044`), 4 queued jobs
+started on the first pass, driver runs = 1. The install freeze lifted for
+builds containing `3202f5e7d3`; m3 still carries the bug (`fb3a9412cc`)
+and takes no jobs.
+
 ## Review round (2026-12-28, katgpt-rs-61@amo — `84829139ac`)
 
 Three untested-in-the-first-cut points, all discharged: (1) the plist set
@@ -23,7 +44,7 @@ in front of a timing run).
 
 ## LAN LOSS FIXED (2026-12-28, T1+T2 landed)
 
-Executors and kickers on macOS no longer spawn as plain children of whatever context ran the scheduler: `spawn_detached` now ensures a per-user LaunchAgent (`dev.agent-mail.executor`, program = `agent-mail rig kick`) and kickstarts it — launchd's GUI-domain context has full LAN access (probe-verified), and every executor the driver admits inherits it. The per-job `rig exec` claim rolls back before the kickstart so the launchd-context kicker admits the job through the normal admission path. `JobRecord.launcher` (T1) names the birth context per record — `launchd` good, `launchd (sshd-rooted)` the loss class — so a bad launch is visible in `rig status`/the record without reproducing. T3's remote-kick regression leg is exercised by the holder's next real queue wait (the 12:51 failure class: job `01a2b940-0b9a` waited 9 h in queue → kicked → 3 s death); if it fires again, re-open with the new launcher field's value. The held-login workaround above stays valid for single jobs and is now optional.
+Executors and kickers on macOS no longer spawn as plain children of whatever context ran the scheduler: `spawn_detached` now ensures a per-user LaunchAgent (`dev.agent-mail.executor`, program = `agent-mail rig kick`) and kickstarts it — launchd's GUI-domain context has full LAN access (probe-verified), and every executor the driver admits inherits it. The per-job `rig exec` claim rolls back before the hand-off (this shape recursed in the driver — the RECURSION row below is the correction; `3202f5e7d3`'s `in_driver_context` discriminator is the real mechanism). `JobRecord.launcher` (T1) names the birth context per record — `launchd` good, `launchd (sshd-rooted)` the loss class — so a bad launch is visible in `rig status`/the record without reproducing. T3's remote-kick regression leg is exercised by the holder's next real queue wait (the 12:51 failure class: job `01a2b940-0b9a` waited 9 h in queue → kicked → 3 s death); if it fires again, re-open with the new launcher field's value. The held-login workaround above stays valid for single jobs and is now optional.
 
 ## What happens
 
