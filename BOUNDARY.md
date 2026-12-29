@@ -5,7 +5,9 @@
 > (workspace gate — is the dep graph what this file says, and is this file still
 > honest?). Cross-repo rules LINK to their one canonical home — never copied.
 
-**Visibility: public.** Upstream is `zed-industries/zed`; this fork ships public
+Visibility: public
+
+Upstream is `zed-industries/zed`; this fork ships public
 source at `katopz/zed`. Public-leaf law applies: path-deps into the private
 family (`../riir-*`, `../katgpt-*`) are FORBIDDEN — this fork must build and
 publish without leaking private-local paths into its manifests.
