@@ -5,6 +5,23 @@
 (scope: the review-round residual ONLY — the launchd-vs-direct admission A/B (one CPU + one GPU cell) owed before the Interactive posture is called neutral, plus the remote-kick regression leg. GATED on a quiet amo window per the bench law — 4 managed jobs + a queued jam hold the box as of claim time; the A/B measures admission latency and a loaded box confounds the launchd-throttle comparison. Unblock: `agent-mail rig status` amo shows quiet. The remote-kick leg rides any two-box queue wait and needs no dedicated cell.)
 **Lease closed:** amo-protocol-h-fleet-queue-sweep@amo, 1798395502, was expires 2026-12-29T18:18:22Z — T1 + T2 landed 2026-12-28 (`5ab95d33d0`, pushed to develop; T3's launchd-context probe ran live: 5/5 bridge pings from a gui-domain LaunchAgent, 0.29 ms avg; the remote-kick regression leg rides the holder's next queue wait).
 
+## THE A/B COMPARISON (2026-12-29, this lane — the open obligation DISCHARGED)
+
+Interleaved-paired launchd-vs-direct on amo (the fleet ab_timing doctrine:
+pairs alternate within seconds so box-load drift cancels in the paired
+delta; ProcessType Interactive is the shipped posture). CPU probe: a
+std-only PRNG/trig loop, 6 rounds/invocation, 3 pairs × 6 rounds per arm,
+`--cores 1` rig runs vs direct runs in a live ssh session. GPU probe:
+`i1370_puli_metal_cell` (synthetic-weights PULI_T1 GEMV, per-token ms),
+3 pairs. Results — CPU: paired L/D ratio median **1.024** (pair range
+0.98–1.28; the 1.28 outlier pair coincides with a load spike, its D-side
+also elevated), GPU: median **0.958** (range 0.92–1.19, n=3 — wide, no
+direction). **Verdict: no launchd throttle signal** — both context run
+the same kernels within normal box noise; ProcessType Interactive is
+doing its job. The comparison is a noise-bounded null at these effect
+sizes, not a high-precision equivalence proof; the raw logs live in
+/tmp/i158_ab/ (transient).
+
 ## THE RECURSION + THE REAL FIX (2026-12-28, katgpt-rs-61@amo — `3202f5e7d3`, installed on amo same day, queue restarted)
 
 The launchd hand-off above was WRONG for the driver's own admissions:
