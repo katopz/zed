@@ -1,6 +1,7 @@
 # Issue 160 — the mirror sibling check is one level deep: a transitive path dep fails the job at cargo time, after staging (and after a passed preflight)
 
 **Status:** OPEN — filed 2026-12-30 (zed-b9a44be4@m3) from a measured 5-attempt rig-run failure chain (seal-sprints plan 551's soul_arming G2 cell, jobs `01a2c374` / `01a2c386-42b0` / `01a2c386-993d` / `01a2c388-3f94` / `01a2c389-9640` on bmo). The check's own doc comment names the limit; this issue records the wild cost and the bounded remedy.
+**Claimed:** zed-b9a44be4@m3, 1798577818, expires 2026-12-31T21:00Z
 
 ## The gap
 
