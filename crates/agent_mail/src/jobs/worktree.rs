@@ -26,6 +26,12 @@ fn worktree_target_dir(path: &Path) -> PathBuf {
     path
 }
 
+/// How long the resolvability probe may take. Git on a rig whose disk is busy
+/// has needed up to 8 s for one clone, and a mirrored job asks 13 of them.
+fn resolve_timeout(targets: usize) -> Duration {
+    Duration::from_secs(20 + 10 * targets as u64)
+}
+
 /// The `rig status` suffix for a mirrored job, appended to its title: `, mirror:
 /// 2 siblings`. Empty without a mirror, so a plain line is byte-identical.
 pub(super) fn mirror_column(mirror: Option<&str>) -> String {
@@ -508,14 +514,17 @@ impl Mailroom {
             let command = mirror::probe_command_for(shell, &targets, git_root)?;
             let mut lines = Err(anyhow!("rig {target} has no ssh route"));
             for route in &rig.ssh {
-                lines = self.ssh_lines(route, &command, mirror::PROBE_END);
+                lines = self.ssh_within(
+                    route,
+                    &command,
+                    mirror::PROBE_END,
+                    resolve_timeout(targets.len()),
+                );
                 if lines.is_ok() {
                     break;
                 }
             }
-            lines.context(format!(
-                "rig {target} is unreachable — cannot verify the worktree there"
-            ))?
+            lines.context(format!("cannot verify the worktree on rig {target}"))?
         };
         mirror::probe_verdict(&lines, &targets, target)
     }

@@ -1973,8 +1973,6 @@ impl Mailroom {
         Ok(results)
     }
 
-    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
-    #[allow(clippy::disallowed_methods)]
     /// Runs `remote_command` on `route` and succeeds once a stdout line starts
     /// with `marker`. Success is the marker, not the exit status: Windows'
     /// OpenSSH client run inside an sshd session (an agent in a Zed remote
@@ -1985,6 +1983,19 @@ impl Mailroom {
         route: &SshRoute,
         remote_command: &str,
         marker: &str,
+    ) -> Result<Vec<String>> {
+        self.ssh_within(route, remote_command, marker, SSH_TIMEOUT)
+    }
+
+    // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
+    #[allow(clippy::disallowed_methods)]
+    /// [`Self::ssh`] with its own time limit, for a command that does real work.
+    pub(crate) fn ssh_within(
+        &self,
+        route: &SshRoute,
+        remote_command: &str,
+        marker: &str,
+        timeout: Duration,
     ) -> Result<Vec<String>> {
         let mut command = command("ssh");
         // accept-new only trusts a rig's first-seen host key (Tailscale already
@@ -2039,15 +2050,19 @@ impl Mailroom {
             BufReader::new(stderr).read_to_string(&mut text).ok();
             stderr_sender.send(text).ok();
         });
-        let found = marker_receiver.recv_timeout(SSH_TIMEOUT).ok().flatten();
+        let answer = marker_receiver.recv_timeout(timeout);
         child.kill().ok();
         let status = child.wait()?;
-        if let Some(lines) = found {
+        let timed_out = answer.is_err();
+        if let Ok(Some(lines)) = answer {
             return Ok(lines);
         }
         let stderr = stderr_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_default();
+        if timed_out {
+            bail!("no answer in {} s: {}", timeout.as_secs(), stderr.trim());
+        }
         bail!("exit {:?}: {}", status.code(), stderr.trim())
     }
 
