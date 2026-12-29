@@ -66,3 +66,9 @@ If a resolution needs more than a seam line, move that code into the fork file.
 2. If a file conflicted heavily, split its new fork code out with
    `script/fork-split-items` and record the before and after numbers from
    `script/fork-conflict-sim` in plan 038.
+3. If the merge touched `BOUNDARY.md` or Cargo manifests, run
+   `../riir-ai/scripts/ci_boundary_contract.sh --repo zed` from the repo root.
+   Confirm C3b counts one public repo. The guard matches the literal line
+   `Visibility: public` (fixed in `47075831bd`). Bold formatting silently
+   excluded the fork from that check. If C10 skips GitHub verification,
+   check the fork visibility separately.
