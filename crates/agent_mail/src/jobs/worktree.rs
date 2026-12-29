@@ -279,6 +279,120 @@ fn ensure_isolated(
     }
 }
 
+/// The transitive closure check (issue 160): every manifest of every
+/// staged tree — the primary's and each declared sibling's roots, their
+/// `members`, and every within-tree path-dep target — must resolve inside
+/// what the job pinned. One refusal names the WHOLE missing list, and it
+/// fires before the job's preflight or command can burn a rig window.
+fn ensure_mirror_closure(
+    root: Option<&Path>,
+    primary_path: &Path,
+    primary_repo: &str,
+    siblings: &[mirror::Target],
+    staged: &[(String, PathBuf)],
+) -> Result<()> {
+    // Seeds: every tree's root manifest, then the member manifests its
+    // `members` list names. A tree without a Cargo.toml is not Rust and has
+    // nothing to check (the same shape `ensure_isolated` reads).
+    let mut seeds: Vec<String> = Vec::new();
+    for (repo, dir) in staged {
+        let text = match fs::read_to_string(dir.join("Cargo.toml")) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context(format!("reading {repo}'s Cargo.toml")),
+        };
+        seeds.push(repo.clone());
+        let excludes = mirror::workspace_excludes(&text);
+        for member in mirror::workspace_members(&text) {
+            match member {
+                mirror::WorkspaceMember::Path(rel) => {
+                    // A member may legally spell its own manifest file.
+                    let rel = rel.strip_suffix("/Cargo.toml").unwrap_or(&rel);
+                    if !excludes.iter().any(|excluded| excluded == rel) {
+                        seeds.push(format!("{repo}/{rel}"));
+                    }
+                }
+                mirror::WorkspaceMember::StarDir(dir_rel) => {
+                    let mut children: Vec<String> = match fs::read_dir(dir.join(&dir_rel)) {
+                        Ok(entries) => entries
+                            .filter_map(|entry| entry.ok())
+                            .filter(|entry| entry.path().is_dir())
+                            .filter_map(|entry| entry.file_name().into_string().ok())
+                            .filter(|name| {
+                                dir.join(&dir_rel).join(name).join("Cargo.toml").is_file()
+                            })
+                            .collect(),
+                        // A glob naming no directory globs to nothing;
+                        // cargo accepts that, so the walk does too.
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                        Err(error) => {
+                            return Err(error).context(format!("enumerating {repo}/{dir_rel}"));
+                        }
+                    };
+                    // read_dir order is the OS's; the walk must be
+                    // deterministic.
+                    children.sort();
+                    for name in children {
+                        let rel = format!("{dir_rel}/{name}");
+                        if !excludes.iter().any(|excluded| excluded == &rel) {
+                            seeds.push(format!("{repo}/{rel}"));
+                        }
+                    }
+                }
+                mirror::WorkspaceMember::WideGlob(glob) => bail!(
+                    "{repo}'s members list spells {glob:?}; this walk cannot enumerate a wide glob, so the mirror closure cannot be proven — spell its members explicitly (issue 160)"
+                ),
+            }
+        }
+    }
+    // The reader over the staged bytes: an anchor's first component names
+    // the tree, the rest is the path inside it. A plain worktree has one
+    // tree — the primary.
+    let tree_base = |repo: &str| -> Option<PathBuf> {
+        match root {
+            Some(mirror_root) => Some(mirror_root.join(repo)),
+            None => (repo == primary_repo).then(|| primary_path.to_path_buf()),
+        }
+    };
+    let mut read_manifest = |anchor: &str| -> Option<String> {
+        let (repo, rest) = match anchor.split_once('/') {
+            Some((repo, rest)) => (repo, Some(rest)),
+            None => (anchor, None),
+        };
+        let base = tree_base(repo)?;
+        let path = match rest {
+            Some(rest) => base.join(rest).join("Cargo.toml"),
+            None => base.join("Cargo.toml"),
+        };
+        fs::read_to_string(path).ok()
+    };
+    let missing = mirror::missing_mirror_names(primary_repo, siblings, &seeds, &mut read_manifest)
+        .map_err(|error| match error {
+            mirror::ClosureWalkError::AbsentManifest { anchor } => anyhow!(
+                "{anchor}/Cargo.toml is not in the staged trees — cargo would fail to read it at build time, so the job refuses here (issue 160)"
+            ),
+            mirror::ClosureWalkError::TooManyManifests { cap } => anyhow!(
+                "the mirror closure walk passed its {cap}-manifest cap — refusing to scan blind (issue 160)"
+            ),
+        })?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing
+        .iter()
+        .map(|dep| format!("{} (named by {}'s manifest)", dep.name, dep.named_by))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match root {
+        Some(_) => bail!(
+            "missing mirrors: {list} — every manifest the mirror stages (roots, members and path-dep targets) must resolve inside it; add each name as repo@<sha> to ONE comma-separated --mirror flag (issue 160; one refusal names the whole closure)"
+        ),
+        None => bail!(
+            "undeclared siblings: {list} — a member manifest reaches past this worktree to a LIVE checkout, unpinned (the sprint!326 T2 laundering class); declare each name with --mirror name@<sha> (ONE comma-separated flag) so the runner stages it at that sha (issue 160)"
+        ),
+    }
+}
+
 impl Mailroom {
     // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
     #[allow(clippy::disallowed_methods)]
@@ -387,6 +501,9 @@ impl Mailroom {
         // that lands is recorded, so whatever fails later takes them all back.
         let mut added: Vec<Worktree> = Vec::new();
         let mut mirrored: Vec<(mirror::Target, Worktree)> = Vec::new();
+        // Issue 160: every staged tree the closure walk may read, primary
+        // first, then the siblings in declared order.
+        let mut staged: Vec<(String, PathBuf)> = vec![(repo.to_string(), primary_path.clone())];
         let built = add_worktree(&repo_path, &primary_path, &primary.sha)
             .map(|_| {
                 added.push(Worktree {
@@ -399,6 +516,7 @@ impl Mailroom {
                     let sibling_repo = find_repo(&target.repo)?;
                     let path = worktree_path(&target.repo);
                     add_worktree(&sibling_repo, &path, &target.sha)?;
+                    staged.push((target.repo.clone(), path.clone()));
                     added.push(Worktree {
                         repo: sibling_repo.clone(),
                         path: path.clone(),
@@ -415,9 +533,16 @@ impl Mailroom {
             });
         // The isolation guarantee (condition 2), asked only once the whole
         // mirror exists: nothing the primary's manifest names may point out
-        // of it. A plain worktree has no mirror to stay inside.
+        // of it. A plain worktree has no mirror to stay inside. The
+        // transitive closure walk (issue 160) runs right after: every
+        // staged manifest — roots, members, path-dep targets — must resolve
+        // inside what the job pinned too, and one refusal names the whole
+        // missing list before the preflight or command can run.
         let outcome = built
             .and_then(|_| ensure_isolated(root.as_deref(), &primary_path, repo, &siblings))
+            .and_then(|_| {
+                ensure_mirror_closure(root.as_deref(), &primary_path, repo, &siblings, &staged)
+            })
             .map(|_| Checkout {
                 repo: repo_path,
                 path: primary_path.clone(),
@@ -651,6 +776,26 @@ mod tests {
         fs::create_dir_all(path.join(".git")).unwrap();
         git(path, &["init", "--quiet"]);
         fs::write(path.join("Cargo.toml"), manifest).unwrap();
+        git(path, &["add", "."]);
+        git(path, &["commit", "--quiet", "-m", "init"]);
+        git(path, &["rev-parse", "HEAD"])
+    }
+
+    /// `committed_repo` with workspace member manifests: `members` is a
+    /// list of (directory relative to the repo root, manifest text).
+    fn committed_repo_with_members(
+        path: &std::path::Path,
+        manifest: &str,
+        members: &[(&str, &str)],
+    ) -> String {
+        fs::create_dir_all(path.join(".git")).unwrap();
+        git(path, &["init", "--quiet"]);
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+        for (rel, member_manifest) in members {
+            let file = path.join(rel).join("Cargo.toml");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, member_manifest).unwrap();
+        }
         git(path, &["add", "."]);
         git(path, &["commit", "--quiet", "-m", "init"]);
         git(path, &["rev-parse", "HEAD"])
@@ -1071,18 +1216,11 @@ mod tests {
         let room = Mailroom::new(dir.path().to_path_buf());
         let git_root = dir.path().join("gitroot");
         let app = git_root.join("solo");
-        let sha = committed_repo(
+        let sha = committed_repo_with_members(
             &app,
             "[package]\nname = \"solo\"\n\n[dependencies]\ninner = { path = \"crates/inner\" }\n",
+            &[("crates/inner", "[package]\nname = \"inner\"\n")],
         );
-        fs::create_dir_all(app.join("crates/inner")).unwrap();
-        fs::write(
-            app.join("crates/inner/Cargo.toml"),
-            "[package]\nname = \"inner\"\n",
-        )
-        .unwrap();
-        git(&app, &["add", "."]);
-        git(&app, &["commit", "--quiet", "-m", "inner"]);
         let mut spec = job("01int000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("solo@{sha}"));
         let (_cwd, checkout) = room
@@ -1307,5 +1445,201 @@ mod tests {
         assert_eq!(checkout.path, root.join("app"));
         assert_eq!(checkout.siblings.len(), 1);
         assert_eq!(checkout.siblings[0].1.path, root.join("lib"));
+    }
+
+    // ── issue 160: the transitive mirror-closure walk ──
+
+    #[test]
+    fn a_transitive_sibling_refuses_once_with_the_whole_closure() {
+        // Attempt 3's shape: app declares lib; lib's own manifest path-deps
+        // `../grand`. The one-level check passes; the closure walk refuses
+        // naming grand — before the preflight or command can run.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app_sha = committed_repo(&git_root.join("app"), "lib = { path = \"../lib\" }\n");
+        let lib_sha = committed_repo(&git_root.join("lib"), "grand = { path = \"../grand\" }\n");
+        let grand_sha = committed_repo(&git_root.join("grand"), "");
+        let mut spec = job("01trn000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{app_sha}"));
+        spec.mirror = Some(format!("lib@{lib_sha}"));
+        let id = &spec.id;
+        let root = git_root.join(format!(".agent-mail-mirror-{id}"));
+
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a transitive sibling must fail the job");
+        let message = format!("{error:#}");
+        assert!(message.contains("missing mirrors"), "{message}");
+        assert!(message.contains("grand"), "{message}");
+        assert!(message.contains("named by lib's manifest"), "{message}");
+        assert!(message.contains("--mirror"), "{message}");
+        // Nothing survives the refusal — no root, no registered worktrees.
+        assert!(!root.exists(), "rolled back");
+        assert_eq!(registered_worktrees(&git_root.join("app")).len(), 1);
+        assert_eq!(registered_worktrees(&git_root.join("lib")).len(), 1);
+        assert!(git_root.join("grand").is_dir(), "the live checkout stays");
+
+        // The whole closure declared passes.
+        spec.mirror = Some(format!("lib@{lib_sha},grand@{grand_sha}"));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        room.cleanup_worktree(checkout.as_ref());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_member_manifest_reaching_out_refuses_where_cargo_would_die() {
+        // Attempt 2's shape: the primary's ROOT manifest is clean; its
+        // workspace member `crates/engine` path-deps `../../../ndb`.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app_sha = committed_repo_with_members(
+            &git_root.join("app"),
+            "[package]\nname = \"app\"\n\n[workspace]\nmembers = [\"crates/engine\"]\n",
+            &[("crates/engine", "ndb = { path = \"../../../ndb\" }\n")],
+        );
+        let lib_sha = committed_repo(&git_root.join("lib"), "");
+        let mut spec = job("01mem000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{app_sha}"));
+        spec.mirror = Some(format!("lib@{lib_sha}"));
+        let id = &spec.id;
+        let root = git_root.join(format!(".agent-mail-mirror-{id}"));
+
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("the member's dep must fail the job");
+        let message = format!("{error:#}");
+        assert!(message.contains("ndb"), "{message}");
+        assert!(message.contains("app/crates/engine"), "{message}");
+        assert!(!root.exists(), "rolled back");
+
+        // An absent member manifest is cargo's `failed to read` class,
+        // refused at setup instead of at build time.
+        let ghost_sha = committed_repo_with_members(
+            &git_root.join("ghost"),
+            "[workspace]\nmembers = [\"crates/ghost\"]\n",
+            &[],
+        );
+        spec.worktree = Some(format!("ghost@{ghost_sha}"));
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("an absent member manifest must fail the job");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("app/crates/ghost") || message.contains("ghost/crates/ghost"),
+            "{message}"
+        );
+        assert!(message.contains("fail to read"), "{message}");
+
+        // Declaring ndb (a real repo) lets the first job pass.
+        let ndb_sha = committed_repo(&git_root.join("ndb"), "");
+        spec.worktree = Some(format!("app@{app_sha}"));
+        spec.mirror = Some(format!("lib@{lib_sha},ndb@{ndb_sha}"));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .unwrap();
+        room.cleanup_worktree(checkout.as_ref());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_plain_worktree_member_reaching_out_is_refused_too() {
+        // No mirror: the member's sibling dep would resolve to the LIVE
+        // checkout — the sprint!326 T2 laundering class, one level deeper.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app_sha = committed_repo_with_members(
+            &git_root.join("app"),
+            "[workspace]\nmembers = [\"crates/engine\"]\n",
+            &[("crates/engine", "ndb = { path = \"../../../ndb\" }\n")],
+        );
+        let _ = committed_repo(&git_root.join("ndb"), "");
+        let mut spec = job("01pln000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{app_sha}"));
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("the member's live-sibling dep must fail the job");
+        let message = format!("{error:#}");
+        assert!(message.contains("undeclared siblings"), "{message}");
+        assert!(message.contains("ndb"), "{message}");
+        assert!(message.contains("--mirror name@<sha>"), "{message}");
+        // The beside-repo worktree was rolled back.
+        assert!(
+            !git_root.join(format!("app-job-{}", spec.id)).exists(),
+            "rolled back"
+        );
+    }
+
+    #[test]
+    fn a_star_dir_member_list_enumerates_the_directory_and_refuses_the_offender() {
+        // `crates/*` members enumerate on disk: engine is clean, util
+        // reaches out — the refusal names util's dep.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app_sha = committed_repo_with_members(
+            &git_root.join("app"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+            &[
+                ("crates/engine", ""),
+                ("crates/util", "extra = { path = \"../../../extra\" }\n"),
+            ],
+        );
+        let lib_sha = committed_repo(&git_root.join("lib"), "");
+        let mut spec = job("01str000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{app_sha}"));
+        spec.mirror = Some(format!("lib@{lib_sha}"));
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("the enumerated member's dep must fail the job");
+        let message = format!("{error:#}");
+        assert!(message.contains("extra"), "{message}");
+        assert!(message.contains("app/crates/util"), "{message}");
+    }
+
+    #[test]
+    fn an_excluded_member_is_not_walked_and_a_wide_glob_refuses() {
+        // cargo does not load workspace excludes, so their deps stay
+        // invisible to the mirror: the excluded member may reach out.
+        let dir = tempfile::tempdir().unwrap();
+        let room = Mailroom::new(dir.path().to_path_buf());
+        let git_root = dir.path().join("gitroot");
+        let app_sha = committed_repo_with_members(
+            &git_root.join("app"),
+            "[workspace]\nmembers = [\"crates/engine\"]\nexclude = [\"repro/old\"]\n",
+            &[
+                ("crates/engine", ""),
+                ("repro/old", "extra = { path = \"../../extra\" }\n"),
+            ],
+        );
+        let lib_sha = committed_repo(&git_root.join("lib"), "");
+        let mut spec = job("01exc000000000000000000000000001", Lane::Shared, 0.0);
+        spec.worktree = Some(format!("app@{app_sha}"));
+        spec.mirror = Some(format!("lib@{lib_sha}"));
+        let (_cwd, checkout) = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect("the excluded member's deps are cargo-invisible");
+        room.cleanup_worktree(checkout.as_ref());
+
+        // A wide glob cannot be enumerated — the walk refuses rather than
+        // scan blind.
+        let wide_sha = committed_repo(
+            &git_root.join("wide"),
+            "[workspace]\nmembers = [\"crates/*/*\"]\n",
+        );
+        spec.worktree = Some(format!("wide@{wide_sha}"));
+        let error = room
+            .prepare_worktree_under(&spec, std::slice::from_ref(&git_root))
+            .expect_err("a wide members glob must refuse");
+        let message = format!("{error:#}");
+        assert!(message.contains("crates/*/*"), "{message}");
+        assert!(
+            message.contains("cannot enumerate a wide glob"),
+            "{message}"
+        );
     }
 }

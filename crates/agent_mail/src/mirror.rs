@@ -12,6 +12,12 @@
 //! Everything here is pure (no `Mailroom`, no I/O) so the refusals, the
 //! identity, and the isolation guarantee are unit-testable; [`crate::jobs`]
 //! owns the git worktree adds, the rollback, and the SSH probe.
+//!
+//! Two layers guard a mirror: [`undeclared_path_dep`] refuses what the
+//! primary's OWN manifest names, and [`missing_mirror_names`] (issue 160)
+//! walks every staged manifest — roots, workspace members, path-dep
+//! targets — so a transitive sibling refuses at setup with the whole list,
+//! before the job's preflight or command can burn a rig window.
 
 use anyhow::{Context as _, Result, anyhow};
 use std::path::{Component, Path, PathBuf};
@@ -306,18 +312,29 @@ pub enum PathDep {
 }
 
 /// Classifies one manifest `path` literal, resolved against the primary's
-/// directory `<root>/<repo>`.
+/// directory `<root>/<repo>`. The sentinel-anchored form of
+/// [`classify_path_dep_under`].
 pub fn classify_path_dep(entry: &str) -> PathDep {
+    classify_path_dep_under(PRIMARY_ANCHOR, entry, PRIMARY_ANCHOR)
+}
+
+/// [`classify_path_dep`] resolved against `anchor` — the manifest-owning
+/// directory relative to the mirror root (`app` for the primary's own
+/// manifest, `app/crates/x` for a workspace member's, `lib` for a
+/// sibling's). A resolution whose first component is `primary` stays inside
+/// the primary tree; one that survives a leading `..` leaves the root for
+/// good; any other first component names the repo it lands on.
+pub fn classify_path_dep_under(anchor: &str, entry: &str, primary: &str) -> PathDep {
     if Path::new(entry).is_absolute() {
         return PathDep::Outside(component_name(entry).unwrap_or_else(|| entry.to_string()));
     }
-    let resolved = normalize(&Path::new(PRIMARY_ANCHOR).join(entry));
+    let resolved = normalize(&Path::new(anchor).join(entry));
     let first = resolved
         .components()
         .next()
         .map(|component| component.as_os_str().to_string_lossy().into_owned());
     match first.as_deref() {
-        Some(PRIMARY_ANCHOR) => PathDep::WithinPrimary,
+        Some(name) if name == primary => PathDep::WithinPrimary,
         // `..` survived: the entry climbed past the root. Whatever follows the
         // whole climb is the repo it was aiming at.
         Some("..") => PathDep::Outside(
@@ -356,8 +373,10 @@ fn component_name(path: &str) -> Option<String> {
 /// key-name-based. It sees a `path = "…"` key wherever one starts a line or
 /// follows `{` / `,` — dependency tables, inline tables, and `[patch]` rows
 /// alike — but it is not a parser: a key split across lines, a multi-line
-/// `'''` string, escaped quotes, or a sibling's own manifest (transitive
-/// path deps) is not seen.
+/// `'''` string, or escaped quotes is not seen. A manifest beyond this one
+/// — a sibling's own, or a workspace member's — is
+/// [`missing_mirror_names`]'s walk, run right after this check at setup
+/// (issue 160).
 pub fn undeclared_path_dep(manifest: &str, primary: &str, siblings: &[Target]) -> Option<String> {
     path_entries(manifest)
         .into_iter()
@@ -384,7 +403,7 @@ fn path_entries(manifest: &str) -> Vec<String> {
         if rest.starts_with('#') {
             continue;
         }
-        while let Some(after) = split_path_key(rest)
+        while let Some(after) = split_key_after(rest, "path")
             && let Some(entry) = quoted(after.trim_start_matches([' ', '\t']))
         {
             entries.push(entry);
@@ -394,37 +413,38 @@ fn path_entries(manifest: &str) -> Vec<String> {
     entries
 }
 
-/// Splits `rest` at the next `path` KEY — one preceded by nothing, whitespace,
+/// Splits `rest` at the next `key` — one preceded by nothing, whitespace,
 /// `{`, or `,`, so `some_path` and `foo.path` are other keys — returning the
 /// text after its `=`.
-fn split_path_key(rest: &str) -> Option<&str> {
+fn split_key_after<'a>(rest: &'a str, key: &str) -> Option<&'a str> {
     let mut search = 0;
-    while let Some(offset) = rest[search..].find("path") {
+    while let Some(offset) = rest[search..].find(key) {
         let at = search + offset;
         let boundary_ok = match rest[..at].chars().next_back() {
             None | Some(' ') | Some('\t') | Some('{') | Some(',') => true,
             Some(_) => false,
         };
-        let after = &rest[at + "path".len()..];
+        let after = &rest[at + key.len()..];
         let trimmed = after.trim_start_matches([' ', '\t']);
         if boundary_ok && let Some(after_equals) = trimmed.strip_prefix('=') {
             return Some(after_equals);
         }
-        search = at + "path".len();
+        search = at + key.len();
     }
     None
 }
 
-/// The body of the `"…"` starting at the head of `text`, honoring `\"`.
-fn quoted(text: &str) -> Option<String> {
+/// The body of the `"…"` starting at the head of `text`, honoring `\"`,
+/// with the text after its closing quote.
+fn quoted_and_rest(text: &str) -> Option<(String, &str)> {
     let body = text.strip_prefix('"')?;
     let mut out = String::new();
-    let mut chars = body.chars();
-    while let Some(character) = chars.next() {
+    let mut chars = body.char_indices();
+    while let Some((at, character)) = chars.next() {
         match character {
-            '"' => return Some(out),
+            '"' => return Some((out, &body[at + 1..])),
             '\\' => {
-                if let Some(escaped) = chars.next() {
+                if let Some((_, escaped)) = chars.next() {
                     out.push(escaped);
                 }
             }
@@ -432,6 +452,244 @@ fn quoted(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The body of the `"…"` starting at the head of `text`, honoring `\"`.
+fn quoted(text: &str) -> Option<String> {
+    quoted_and_rest(text).map(|(body, _)| body)
+}
+
+/// One entry of a root manifest's `members = [...]`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkspaceMember {
+    /// A spelled member path relative to the tree root (`crates/x`, `.`).
+    Path(String),
+    /// A one-level glob (`crates/*`): the caller enumerates that directory's
+    /// child directories on disk — the only glob shape this std-only scan
+    /// can prove.
+    StarDir(String),
+    /// Any other glob (`a/*/b`, `tools/**`): not enumerable here; the walk
+    /// refuses rather than scan blind.
+    WideGlob(String),
+}
+
+/// Every `members = [...]` string literal of a root manifest, in file order.
+/// Line-based like [`path_entries`] — a members key that neither starts a
+/// line nor follows `{`/`,`, a member spelled in a multi-line string
+/// literal, or a `]` inside a member path is not seen. `default-members` is
+/// another key (the key boundary keeps it out), `members = []` is an empty
+/// roster, and the root-package member `.` survives as
+/// [`WorkspaceMember::Path`].
+pub fn workspace_members(manifest: &str) -> Vec<WorkspaceMember> {
+    array_literals_after_key(manifest, "members")
+        .into_iter()
+        .map(|entry| {
+            if let Some(dir) = entry.strip_suffix("/*") {
+                if dir.is_empty() || dir.contains('*') {
+                    WorkspaceMember::WideGlob(entry)
+                } else {
+                    WorkspaceMember::StarDir(dir.to_string())
+                }
+            } else if entry.contains('*') {
+                WorkspaceMember::WideGlob(entry)
+            } else {
+                WorkspaceMember::Path(entry)
+            }
+        })
+        .collect()
+}
+
+/// Every `exclude = [...]` string literal of a root manifest — the members
+/// cargo does NOT load, so the closure walk must not either. Same
+/// line-based limits as [`workspace_members`].
+pub fn workspace_excludes(manifest: &str) -> Vec<String> {
+    array_literals_after_key(manifest, "exclude")
+}
+
+/// The string literals of a TOML inline array starting at `text` (just
+/// after its `[`), with whether the closing `]` was seen. A `]` outside any
+/// literal ends the array; one inside a literal cannot — the scanner
+/// consumes whole literals.
+fn array_literals(mut text: &str) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    loop {
+        match text.find(['"', ']']) {
+            None => return (out, false),
+            Some(at) => {
+                if text[at..].starts_with(']') {
+                    return (out, true);
+                }
+                match quoted_and_rest(&text[at..]) {
+                    Some((literal, rest)) => {
+                        out.push(literal);
+                        text = rest;
+                    }
+                    None => return (out, false),
+                }
+            }
+        }
+    }
+}
+
+/// Every quoted literal of every `key = [...]` array in `manifest`, in file
+/// order. Comment lines are skipped whole — one inside an array neither
+/// contributes a literal nor ends it.
+fn array_literals_after_key(manifest: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lines = manifest.lines();
+    while let Some(line) = lines.next() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some(after_key) = split_key_after(line.trim_start(), key) else {
+            continue;
+        };
+        let Some(after_bracket) = after_key.trim_start().strip_prefix('[') else {
+            continue; // not an array value — not seen
+        };
+        let (literals, mut closed) = array_literals(after_bracket);
+        out.extend(literals);
+        while !closed {
+            let Some(line) = lines.next() else { break };
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            let (more, done) = array_literals(line);
+            out.extend(more);
+            closed = done;
+        }
+    }
+    out
+}
+
+/// A sibling the mirror lacks, named by a staged manifest.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingDep {
+    /// The repo the mirror lacks.
+    pub name: String,
+    /// The staged manifest's anchor (its directory relative to the mirror
+    /// root) that named it — where to look when the list surprises you.
+    pub named_by: String,
+}
+
+/// Why the closure walk refused instead of answering.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClosureWalkError {
+    /// A manifest the walk needed is absent from the staged trees — cargo
+    /// would die reading it at build time (issue 160's measured
+    /// `failed to read …/Cargo.toml` class), so the job refuses at setup.
+    AbsentManifest { anchor: String },
+    /// More manifests than [`MAX_CLOSURE_MANIFESTS`] — refusing to scan
+    /// blind rather than truncating the guarantee.
+    TooManyManifests { cap: usize },
+}
+
+/// The manifests one closure walk may read before it refuses. A fleet tree
+/// is tens of manifests; the cap keeps a pathological tree from turning the
+/// setup check into an unbounded read.
+pub const MAX_CLOSURE_MANIFESTS: usize = 1024;
+
+/// Resolves `entry` against `anchor` (both slash-separated, relative to the
+/// mirror root) to the anchor string the walk queues — lexically, the same
+/// resolution [`classify_path_dep_under`] performs, with `/` separators so
+/// the reader splits them back apart on every platform.
+fn anchor_join(anchor: &str, entry: &str) -> String {
+    normalize(&Path::new(anchor).join(entry))
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A dep may legally spell its target's manifest file (`path =
+/// "../x/Cargo.toml"`); the walk anchors at directories, so a trailing
+/// manifest file name folds away.
+fn manifest_anchor(anchor: &str, entry: &str) -> String {
+    let joined = anchor_join(anchor, entry);
+    joined
+        .strip_suffix("/Cargo.toml")
+        .unwrap_or(&joined)
+        .to_string()
+}
+
+/// Issue 160: the transitive closure check over the whole mirror. Every
+/// staged manifest — the primary's and each declared sibling's roots, their
+/// `members`, and every within-tree path-dep target — is scanned with
+/// [`path_entries`], and every `path` dep must resolve to the primary or a
+/// declared sibling. A dep that names anything else, or climbs past the
+/// root, is missing — and the walk returns EVERY such name at once, each
+/// with the manifest that named it, so one refusal carries the whole
+/// closure instead of the measured one-repo-per-retry chain.
+///
+/// `seeds` lists the anchors to walk (tree roots and member manifests,
+/// slash-separated relative to the mirror root — `app`,
+/// `app/crates/engine`, `lib`); `read_manifest` returns a staged tree's
+/// manifest text for an anchor, or `None` when absent — which is
+/// [`ClosureWalkError::AbsentManifest`], never a pass. The walk also
+/// follows covered siblings' and within-tree dep targets, and stops at the
+/// declared set: a missing name has no staged manifest to walk, so the
+/// fixed point is the mirror itself.
+pub fn missing_mirror_names(
+    primary: &str,
+    siblings: &[Target],
+    seeds: &[String],
+    read_manifest: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<Vec<MissingDep>, ClosureWalkError> {
+    let mut covered: Vec<&str> = vec![primary];
+    covered.extend(siblings.iter().map(|sibling| sibling.repo.as_str()));
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for anchor in seeds {
+        if seen.insert(anchor.clone()) {
+            queue.push_back(anchor.clone());
+        }
+    }
+    let mut missing: Vec<MissingDep> = Vec::new();
+    let mut walked = 0usize;
+    while let Some(anchor) = queue.pop_front() {
+        walked += 1;
+        if walked > MAX_CLOSURE_MANIFESTS {
+            return Err(ClosureWalkError::TooManyManifests {
+                cap: MAX_CLOSURE_MANIFESTS,
+            });
+        }
+        let Some(text) = read_manifest(&anchor) else {
+            return Err(ClosureWalkError::AbsentManifest { anchor });
+        };
+        for entry in path_entries(&text) {
+            match classify_path_dep_under(&anchor, &entry, primary) {
+                PathDep::WithinPrimary => {
+                    let dir = manifest_anchor(&anchor, &entry);
+                    if seen.insert(dir.clone()) {
+                        queue.push_back(dir);
+                    }
+                }
+                PathDep::Sibling(name) => {
+                    if covered.contains(&name.as_str()) {
+                        if seen.insert(name.clone()) {
+                            queue.push_back(name);
+                        }
+                    } else if !missing.iter().any(|dep| dep.name == name) {
+                        missing.push(MissingDep {
+                            name,
+                            named_by: anchor.clone(),
+                        });
+                    }
+                }
+                // Past the root always: `../../lib` aims at the LIVE lib,
+                // exactly as the one-level check spells it.
+                PathDep::Outside(name) => {
+                    if !missing.iter().any(|dep| dep.name == name) {
+                        missing.push(MissingDep {
+                            name,
+                            named_by: anchor.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(missing)
 }
 
 #[cfg(test)]
@@ -818,5 +1076,271 @@ mod tests {
         let look_alike = ["WT-OK lib-extra", PROBE_END].map(str::to_string);
         let error = probe_verdict(&look_alike, &[target("lib@b")], "bmo").unwrap_err();
         assert!(error.to_string().contains("lib@b"), "{error:#}");
+    }
+
+    // ── issue 160: the transitive closure walk ──
+
+    /// Runs the walk against an in-memory staged tree.
+    fn walk(
+        primary: &str,
+        siblings: &[Target],
+        seeds: &[&str],
+        manifests: &[(&str, &str)],
+    ) -> Result<Vec<MissingDep>, ClosureWalkError> {
+        let map: std::collections::HashMap<&str, &str> = manifests.iter().copied().collect();
+        let mut read = move |anchor: &str| map.get(anchor).map(|text| text.to_string());
+        let owned: Vec<String> = seeds.iter().map(|seed| seed.to_string()).collect();
+        missing_mirror_names(primary, siblings, &owned, &mut read)
+    }
+
+    #[test]
+    fn a_dep_is_classified_from_its_own_manifest_anchor() {
+        use PathDep::*;
+        // The primary's own manifest, anchored at its real name.
+        assert_eq!(
+            classify_path_dep_under("app", "../lib", "app"),
+            Sibling("lib".into())
+        );
+        // A member's manifest: three climbs to reach the sibling slot.
+        assert_eq!(
+            classify_path_dep_under("app/crates/engine", "../../../ndb", "app"),
+            Sibling("ndb".into())
+        );
+        // A member reaching inside its own tree stays inside the primary.
+        assert_eq!(
+            classify_path_dep_under("app/crates/engine", "core", "app"),
+            WithinPrimary
+        );
+        assert_eq!(
+            classify_path_dep_under("app/crates/engine", "../shared", "app"),
+            WithinPrimary
+        );
+        // A sibling's manifest naming the primary's own slot is inside the
+        // primary — covered by its name either way.
+        assert_eq!(
+            classify_path_dep_under("lib", "../app/crates/x", "app"),
+            WithinPrimary
+        );
+        // A sibling's own internal dep lands in its own sibling slot —
+        // covered, never walked twice.
+        assert_eq!(
+            classify_path_dep_under("lib", "crates/sub", "app"),
+            Sibling("lib".into())
+        );
+        // Two climbs from the primary leave the root, wherever they land.
+        assert_eq!(
+            classify_path_dep_under("app", "../../lib", "app"),
+            Outside("lib".into())
+        );
+        // The sentinel form is byte-for-byte the old behavior.
+        assert_eq!(classify_path_dep("../lib"), Sibling("lib".into()));
+        assert_eq!(classify_path_dep("../app/crates/x"), Sibling("app".into()));
+        assert_eq!(classify_path_dep("../../lib"), Outside("lib".into()));
+    }
+
+    #[test]
+    fn members_and_excludes_are_read_from_the_root_manifest_text() {
+        let manifest = "[workspace]\nresolver = \"2\"\nmembers = [\n    \
+# a comment naming \"crates/ghost\" must not become a member\n    \
+\"crates/engine\",\n    \"crates/util\",\n]\nexclude = [\"repro/old\", \"tools/x\"]\n\n\
+[package]\nname = \"app\"\ndefault-members = [\"crates/engine\"]\n";
+        assert_eq!(
+            workspace_members(manifest),
+            [
+                WorkspaceMember::Path("crates/engine".into()),
+                WorkspaceMember::Path("crates/util".into()),
+            ]
+        );
+        assert_eq!(workspace_excludes(manifest), ["repro/old", "tools/x"]);
+        // `default-members` is another key and was never captured above.
+        // The one-level glob enumerates a directory; anything wider refuses.
+        assert_eq!(
+            workspace_members("members = [\"crates/*\", \"a/*/b\", \"tools/**\"]\n"),
+            [
+                WorkspaceMember::StarDir("crates".into()),
+                WorkspaceMember::WideGlob("a/*/b".into()),
+                WorkspaceMember::WideGlob("tools/**".into()),
+            ]
+        );
+        // Inline array on one line.
+        assert_eq!(
+            workspace_members("members = [\"crates/x\", \"crates/y\"]\n"),
+            [
+                WorkspaceMember::Path("crates/x".into()),
+                WorkspaceMember::Path("crates/y".into()),
+            ]
+        );
+        // No members key at all, and an explicitly empty roster.
+        assert!(workspace_members("[package]\nname = \"solo\"\n").is_empty());
+        assert!(workspace_members("members = []\n").is_empty());
+    }
+
+    #[test]
+    fn the_walk_names_every_missing_sibling_in_one_pass() {
+        let siblings = [target("lib@b")];
+        let missing = walk(
+            "app",
+            &siblings,
+            &["app", "lib"],
+            &[
+                ("app", "lib = { path = \"../lib\" }\n"),
+                // The declared sibling's own manifest reaches one level
+                // further — the measured attempt-3 shape.
+                ("lib", "grand = { path = \"../grand\" }\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            missing,
+            [MissingDep {
+                name: "grand".into(),
+                named_by: "lib".into(),
+            }]
+        );
+        // Declaring the grand-child clears the walk.
+        assert!(
+            walk(
+                "app",
+                &[target("lib@b"), target("grand@c")],
+                &["app", "lib", "grand"],
+                &[
+                    ("app", "lib = { path = \"../lib\" }\n"),
+                    ("lib", "grand = { path = \"../grand\" }\n"),
+                    ("grand", ""),
+                ],
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_walk_reaches_a_transitive_dep_through_a_member_manifest() {
+        // Attempt 2's shape: the primary's ROOT manifest is clean; its
+        // MEMBER carries the dep.
+        let missing = walk(
+            "app",
+            &[],
+            &["app", "app/crates/engine"],
+            &[
+                ("app", "[workspace]\nmembers = [\"crates/engine\"]\n"),
+                ("app/crates/engine", "ndb = { path = \"../../../ndb\" }\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            missing,
+            [MissingDep {
+                name: "ndb".into(),
+                named_by: "app/crates/engine".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_walk_follows_within_tree_dep_targets_and_refuses_their_deps() {
+        // A [patch] target inside the tree is loaded by cargo, so the walk
+        // follows it — and its own dep target too. An absent one is the
+        // cargo-time `failed to read` class, refused here instead.
+        let error = walk(
+            "app",
+            &[],
+            &["app"],
+            &[
+                (
+                    "app",
+                    "[patch.crates-io]\nvend = { path = \"vendor/vend\" }\n",
+                ),
+                (
+                    "app/vendor/vend",
+                    "elsewhere = { path = \"../elsewhere/Cargo.toml\" }\n",
+                ),
+            ],
+        )
+        .unwrap_err();
+        // The trailing `Cargo.toml` folded away into the anchor.
+        assert_eq!(
+            error,
+            ClosureWalkError::AbsentManifest {
+                anchor: "app/vendor/elsewhere".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_absent_member_manifest_refuses_instead_of_passing() {
+        let error = walk(
+            "app",
+            &[],
+            &["app", "app/crates/ghost"],
+            &[("app", "[workspace]\nmembers = [\"crates/ghost\"]\n")],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ClosureWalkError::AbsentManifest {
+                anchor: "app/crates/ghost".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_name_is_reported_once_with_its_first_namer() {
+        let missing = walk(
+            "app",
+            &[target("lib@b")],
+            &["app", "lib"],
+            &[
+                ("app", "a = { path = \"../a\" }\n"),
+                ("lib", "a = { path = \"../a\" }\n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].named_by, "app");
+    }
+
+    #[test]
+    fn an_escape_past_the_root_is_missing_even_when_a_sibling_of_that_name_is_declared() {
+        let missing = walk(
+            "app",
+            &[target("lib@b")],
+            &["app"],
+            &[("app", "live = { path = \"../../lib\" }\n")],
+        )
+        .unwrap();
+        assert_eq!(
+            missing,
+            [MissingDep {
+                name: "lib".into(),
+                named_by: "app".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_pathological_tree_refuses_at_the_manifest_cap_instead_of_scanning_blind() {
+        // A chain of within-tree dep targets longer than the cap.
+        let mut manifests: Vec<(String, String)> = Vec::new();
+        manifests.push(("app".into(), "a = { path = \"d0\" }\n".into()));
+        let mut anchor = String::from("app");
+        for step in 0..=MAX_CLOSURE_MANIFESTS {
+            anchor = format!("{anchor}/d{step}");
+            manifests.push((
+                anchor.clone(),
+                format!("a = {{ path = \"d{}\" }}\n", step + 1),
+            ));
+        }
+        let refs: Vec<(&str, &str)> = manifests
+            .iter()
+            .map(|(anchor, text)| (anchor.as_str(), text.as_str()))
+            .collect();
+        let error = walk("app", &[], &["app"], &refs).unwrap_err();
+        assert_eq!(
+            error,
+            ClosureWalkError::TooManyManifests {
+                cap: MAX_CLOSURE_MANIFESTS,
+            }
+        );
     }
 }
