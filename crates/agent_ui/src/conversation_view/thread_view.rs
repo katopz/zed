@@ -814,6 +814,7 @@ pub struct ThreadView {
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
     thread_feedback: ThreadFeedbackState,
     pub fork: ForkThreadViewState,
+    speech: Option<Task<()>>,
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -1393,6 +1394,7 @@ impl ThreadView {
             mode_selector,
             model_selector,
             profile_selector,
+            speech: None,
             list_state,
             session_capabilities,
             resumed_without_history,
@@ -8397,6 +8399,28 @@ impl ThreadView {
                 is_generating,
                 cx,
             ))
+            .when_some(copy_response_index, |el, index| {
+                el.child(
+                    IconButton::new(
+                        ("speak-response", entry_ix),
+                        if self.speech.is_some() {
+                            IconName::Stop
+                        } else {
+                            IconName::AudioOn
+                        },
+                    )
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(if self.speech.is_some() {
+                        "Stop Speaking"
+                    } else {
+                        "Speak"
+                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_speech(index, None, cx)),
+                    ),
+                )
+            })
             .when_some(copy_response_button, |this, button| this.child(button))
             .child(Self::render_manual_auto_prompt_button(cx))
             .child(scroll_to_recent_user_prompt)
@@ -8904,6 +8928,20 @@ impl ThreadView {
                         .debug_selector(move || {
                             format!("message-content-{entry_ix}-{chunk_ix}-{block_ix}")
                         })
+                        .on_action(cx.listener(move |view, _: &markdown::SpeakContent, _, cx| {
+                            view.toggle_speech(entry_ix, None, cx)
+                        }))
+                        .when_some(block.markdown().cloned(), |el, md| {
+                            el.on_action(cx.listener(
+                                move |view, _: &markdown::SpeakSelection, _, cx| {
+                                    if let Some(text) =
+                                        md.read(cx).context_menu_selected_text().cloned()
+                                    {
+                                        view.toggle_speech(entry_ix, Some(text), cx)
+                                    }
+                                },
+                            ))
+                        })
                         .child(self.render_message_context_menu(
                             entry_ix,
                             block.markdown().cloned(),
@@ -9108,6 +9146,9 @@ impl ThreadView {
                             }
                         });
 
+                    let selected = selected_text.clone();
+                    let active = this.speech.is_some();
+                    let owner = entity.clone();
                     menu.when_some(focus, |menu, focus| menu.context(focus))
                         .when_some(context_menu_link, |menu, url| {
                             menu.entry("Copy Link", None, move |_, cx| {
@@ -9133,6 +9174,25 @@ impl ThreadView {
                                 },
                             )
                         })
+                        .when_some(selected, |menu, text| {
+                            let owner = owner.clone();
+                            menu.entry(
+                                "Speak Selection",
+                                Some(Box::new(markdown::SpeakSelection)),
+                                move |_, cx| {
+                                    owner.update(cx, |view, cx| {
+                                        view.toggle_speech(entry_ix, Some(text.clone()), cx)
+                                    })
+                                },
+                            )
+                        })
+                        .entry(
+                            if active { "Stop Speaking" } else { "Speak" },
+                            Some(Box::new(markdown::SpeakContent)),
+                            move |_, cx| {
+                                owner.update(cx, |view, cx| view.toggle_speech(entry_ix, None, cx))
+                            },
+                        )
                         .item(copy_this_agent_response)
                         .extend(verdict_entries)
                         .separator()
@@ -9143,10 +9203,70 @@ impl ThreadView {
             .into_any_element()
     }
 
+    fn toggle_speech(
+        &mut self,
+        index: usize,
+        selection: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.speech.take().is_none() {
+            let text = selection
+                .map(|s| s.to_string())
+                .or_else(|| Self::spoken_response(self.thread.read(cx).entries(), index, cx));
+            let Some(text) = text.filter(|s| !s.trim().is_empty()) else {
+                return;
+            };
+            self.speech = Some(markdown::speech::start(
+                text,
+                |view: &mut Self, failed, cx| {
+                    view.speech = None;
+                    if failed && let Some(workspace) = view.workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            let toast =
+                                StatusToast::new(markdown::speech::ERROR, cx, |toast, _| toast);
+                            workspace.toggle_status_toast(toast, cx);
+                        });
+                    }
+                },
+                cx,
+            ));
+        }
+        cx.notify();
+    }
+
     fn get_agent_message_content(
         entries: &[AgentThreadEntry],
         entry_index: usize,
         cx: &App,
+    ) -> Option<String> {
+        Self::project_response(
+            entries,
+            entry_index,
+            cx,
+            acp_thread::MessageContent::to_markdown,
+        )
+    }
+
+    pub(super) fn spoken_response(
+        entries: &[AgentThreadEntry],
+        index: usize,
+        cx: &App,
+    ) -> Option<String> {
+        Self::project_response(entries, index, cx, |content, cx| {
+            content
+                .markdowns()
+                .map(|md| markdown::speech::rendered_text(md.read(cx).source()))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+    }
+
+    fn project_response(
+        entries: &[AgentThreadEntry],
+        entry_index: usize,
+        cx: &App,
+        project: fn(&acp_thread::MessageContent, &App) -> String,
     ) -> Option<String> {
         let entry = entries.get(entry_index)?;
         if matches!(entry, AgentThreadEntry::UserMessage(_)) {
@@ -9173,7 +9293,7 @@ impl ThreadView {
                         .iter()
                         .filter_map(|chunk| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
-                                let markdown = block.to_markdown(cx);
+                                let markdown = project(block, cx);
                                 if markdown.trim().is_empty() {
                                     None
                                 } else {

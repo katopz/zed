@@ -12680,6 +12680,8 @@ pub(crate) mod tests {
                     gpui::MouseButton::Right,
                     gpui::Modifiers::default(),
                 );
+                assert!(cx.debug_bounds("MENU_ITEM-Speak").is_some());
+                assert!(cx.debug_bounds("MENU_ITEM-Speak Selection").is_some());
                 let copy = cx
                     .debug_bounds(menu_item)
                     .expect("thinking selection copy command");
@@ -12710,6 +12712,13 @@ pub(crate) mod tests {
             .await
             .expect("text prompt");
         cx.run_until_parked();
+
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread_view::ThreadView::spoken_response(thread.entries(), 1, cx).as_deref(),
+                Some("first\n\nsecond")
+            );
+        });
 
         for (selector, plain, markdown) in [
             ("message-content-1-0-0", "first", "**first**"),
@@ -12743,6 +12752,8 @@ pub(crate) mod tests {
                     gpui::MouseButton::Right,
                     gpui::Modifiers::default(),
                 );
+                assert!(cx.debug_bounds("MENU_ITEM-Speak").is_some());
+                assert!(cx.debug_bounds("MENU_ITEM-Speak Selection").is_some());
                 let copy = cx.debug_bounds(menu_item).expect("selection copy command");
                 cx.simulate_click(copy.center(), gpui::Modifiers::default());
                 let copied =

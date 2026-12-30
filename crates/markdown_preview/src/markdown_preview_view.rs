@@ -76,6 +76,7 @@ pub struct MarkdownPreviewView {
     markdown: Entity<Markdown>,
     _markdown_subscription: Subscription,
     active_source_index: Option<usize>,
+    speech: Option<Task<()>>,
     scroll_handle: ScrollHandle,
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
@@ -429,6 +430,7 @@ impl MarkdownPreviewView {
                 ),
                 markdown,
                 active_source_index: None,
+                speech: None,
                 scroll_handle: ScrollHandle::new(),
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
@@ -1158,6 +1160,35 @@ impl MarkdownPreviewView {
         let theme_selection = theme_settings.markdown_preview_theme.as_ref()?;
         let theme_name = theme_selection.name(SystemAppearance::global(cx).0);
         ThemeRegistry::global(cx).get(&theme_name.0).ok()
+    }
+
+    fn toggle_speech(&mut self, selection: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.speech.take().is_none() {
+            let text = selection.map(|s| s.to_string()).unwrap_or_else(|| {
+                markdown::speech::rendered_text(self.markdown.read(cx).source())
+            });
+            if text.trim().is_empty() {
+                return;
+            }
+            self.speech = Some(markdown::speech::start(
+                text,
+                |view: &mut Self, failed, cx| {
+                    view.speech = None;
+                    if failed && let Some(workspace) = view.workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            let toast = notifications::status_toast::StatusToast::new(
+                                markdown::speech::ERROR,
+                                cx,
+                                |toast, _| toast,
+                            );
+                            workspace.toggle_status_toast(toast, cx);
+                        });
+                    }
+                },
+                cx,
+            ));
+        }
+        cx.notify();
     }
 
     fn render_markdown_element(
@@ -2011,6 +2042,15 @@ impl Render for MarkdownPreviewView {
         div()
             .image_cache(self.image_cache.clone())
             .id("MarkdownPreview")
+            .group("preview-speech")
+            .on_action(
+                cx.listener(|view, _: &markdown::SpeakContent, _, cx| view.toggle_speech(None, cx)),
+            )
+            .on_action(cx.listener(|view, _: &markdown::SpeakSelection, _, cx| {
+                if let Some(text) = view.markdown.read(cx).context_menu_selected_text().cloned() {
+                    view.toggle_speech(Some(text), cx)
+                }
+            }))
             .key_context("MarkdownPreview")
             .track_focus(&self.focus_handle(cx))
             .on_hover(cx.listener(|view, hovered, _window, cx| {
@@ -2050,6 +2090,7 @@ impl Render for MarkdownPreviewView {
                                 self.render_markdown_element(&preview_theme, window, cx);
                             let markdown = self.markdown.clone();
                             let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
+                            let owner = cx.entity();
                             let content = right_click_menu("markdown-preview-context-menu")
                                 .trigger(move |_, _, _| markdown_element)
                                 .maybe_menu(move |window, cx| {
@@ -2060,12 +2101,19 @@ impl Render for MarkdownPreviewView {
                                         markdown.context_menu_selected_text().cloned();
                                     let selected_markdown =
                                         markdown.context_menu_selected_markdown().cloned();
-                                    if context_menu_link.is_none()
+                                    let active = owner.read(cx).speech.is_some();
+                                    let speakable = active
+                                        || !markdown::speech::rendered_text(markdown.source())
+                                            .is_empty();
+                                    if !speakable
+                                        && context_menu_link.is_none()
                                         && selected_text.is_none()
                                         && selected_markdown.is_none()
                                     {
                                         return None;
                                     }
+                                    let owner = owner.clone();
+                                    let selected = selected_text.clone();
                                     Some(ContextMenu::build(window, cx, move |menu, _, _cx| {
                                         menu.when_some(focus, |menu, focus| menu.context(focus))
                                             .when_some(selected_text, |menu, text| {
@@ -2094,6 +2142,32 @@ impl Render for MarkdownPreviewView {
                                                     },
                                                 )
                                             })
+                                            .when_some(selected, |menu, text| {
+                                                let owner = owner.clone();
+                                                menu.entry(
+                                                    "Speak Selection",
+                                                    Some(Box::new(markdown::SpeakSelection)),
+                                                    move |_, cx| {
+                                                        owner.update(cx, |view, cx| {
+                                                            view.toggle_speech(
+                                                                Some(text.clone()),
+                                                                cx,
+                                                            )
+                                                        })
+                                                    },
+                                                )
+                                            })
+                                            .when(speakable, |menu| {
+                                                menu.entry(
+                                                    if active { "Stop Speaking" } else { "Speak" },
+                                                    Some(Box::new(markdown::SpeakContent)),
+                                                    move |_, cx| {
+                                                        owner.update(cx, |view, cx| {
+                                                            view.toggle_speech(None, cx)
+                                                        })
+                                                    },
+                                                )
+                                            })
                                             .when_some(context_menu_link, |menu, url| {
                                                 menu.entry("Copy Link", None, move |_, cx| {
                                                     cx.write_to_clipboard(
@@ -2104,6 +2178,7 @@ impl Render for MarkdownPreviewView {
                                     }))
                                 });
                             div()
+                                .debug_selector(|| "preview-markdown".to_string())
                                 .w_full()
                                 .when_some(max_width, |this, max_width| {
                                     this.max_w(max_width).mx_auto()
@@ -2111,6 +2186,31 @@ impl Render for MarkdownPreviewView {
                                 .child(content)
                         }),
                 ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_4()
+                    .when(self.speech.is_none(), |el| {
+                        el.visible_on_hover("preview-speech")
+                    })
+                    .child(
+                        IconButton::new(
+                            "speak-preview",
+                            if self.speech.is_some() {
+                                IconName::Stop
+                            } else {
+                                IconName::AudioOn
+                            },
+                        )
+                        .tooltip(ui::Tooltip::text(if self.speech.is_some() {
+                            "Stop Speaking"
+                        } else {
+                            "Speak"
+                        }))
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_speech(None, cx))),
+                    ),
             )
             .custom_scrollbars(
                 Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
@@ -3515,6 +3615,19 @@ mod tests {
                 assert_eq!(pane.preview_item_id(), None);
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn speak_without_selection_or_link(cx: &mut TestAppContext) {
+        let (project, _, window) = markdown_workspace(cx, json!({"note.md":"# Note"}), false).await;
+        open_project_file(cx, &project, &window, "note.md", None, true).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        click_tab_menu_target(cx, "TAB-0", MouseButton::Right, 1);
+        click_tab_menu_target(cx, "MENU_ITEM-Open Markdown Preview", MouseButton::Left, 1);
+        click_tab_menu_target(cx, "preview-markdown", MouseButton::Right, 1);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Speak").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Speak Selection").is_none());
     }
 
     #[gpui::test]

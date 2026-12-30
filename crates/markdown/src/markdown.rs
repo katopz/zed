@@ -3,6 +3,7 @@ mod mermaid;
 pub mod parser;
 mod path_range;
 mod selection;
+pub mod speech;
 
 use base64::Engine as _;
 use gpui::EdgesRefinement;
@@ -579,7 +580,11 @@ actions!(
         /// Copies the selected text to the clipboard.
         Copy,
         /// Copies the selected text as markdown to the clipboard.
-        CopyAsMarkdown
+        CopyAsMarkdown,
+        /// Speaks the current rendered selection.
+        SpeakSelection,
+        /// Speaks rendered Markdown or stops active speech.
+        SpeakContent
     ]
 );
 
@@ -3485,6 +3490,21 @@ impl Element for MarkdownElement {
                 let text = text.clone();
                 if phase == DispatchPhase::Bubble {
                     entity.update(cx, move |this, cx| this.copy(&text, window, cx))
+                }
+            }
+        });
+        // Keybindings use the live range. Menu handlers capture before focus moves.
+        window.on_action(std::any::TypeId::of::<crate::SpeakSelection>(), {
+            let entity = self.markdown.clone();
+            let text = rendered_markdown.text.clone();
+            move |_, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    entity.update(cx, |markdown, _| {
+                        let range = markdown.selection.start..markdown.selection.end;
+                        markdown.context_menu_selected_text = (!range.is_empty())
+                            .then(|| SharedString::new(text.text_for_range(range)));
+                    });
+                    cx.propagate();
                 }
             }
         });

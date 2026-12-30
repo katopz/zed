@@ -1326,6 +1326,9 @@ pub enum LineIndicatorFormat {
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct MarkdownPreviewSettingsContent {
+    /// Local speech command and arguments. Rendered text is sent on stdin.
+    /// Only read from user settings. Defaults to ["react", "speak", "--stdin"].
+    pub speak_command: Option<Vec<String>>,
     /// The name of a font to use for rendering in the markdown preview.
     /// Falls back to the UI font if unset.
     pub font_family: Option<FontFamilyName>,
