@@ -1774,13 +1774,23 @@ pub fn detect(
                 && !agent.wake_scheduled
                 && !agent.auto_prompt;
             if stalled {
+                // Issue 161: a dead session's last-said asserts a state the
+                // plan may have moved past (the plan-662 loop: four nags from
+                // one stale verdict). When the paragraph names a plan or
+                // issue file, its current Status rides along, so the
+                // orchestrator sees closure without a repo walk.
+                let status = agent
+                    .last_paragraph
+                    .as_deref()
+                    .and_then(|paragraph| plan_status_note(paragraph, &repo_roots()));
                 incidents.push(Incident {
                     fingerprint: format!("stalled:{name}:{}", agent.name),
                     detail: format!(
-                        "agent {}@{name} idle {idle:.0} min in {}, nothing scheduled; last said: {}",
+                        "agent {}@{name} idle {idle:.0} min in {}, nothing scheduled; last said: {}{}",
                         agent.name,
                         agent.cwd,
-                        agent.last_paragraph.as_deref().unwrap_or("(nothing)")
+                        agent.last_paragraph.as_deref().unwrap_or("(nothing)"),
+                        status.as_deref().unwrap_or(""),
                     ),
                     min_ticks: 1,
                 reset_key: None,
@@ -2157,6 +2167,105 @@ pub fn repo_roots() -> Vec<PathBuf> {
         .collect()
 }
 
+/// When a quoted last-said names a plan or issue file, its current Status
+/// rides along on the digest row (issue 161): a dead session asserts the
+/// state as it left it, and the orchestrator nagged a CLOSED plan's holder
+/// four times because nothing on the row said otherwise. Recognized shapes:
+/// a path fragment under `.plans/` or `.issues/` (resolved under every repo
+/// root), or `plan[- ]NN` (matched against `<NN>_*` / `NNN_*` basenames).
+/// A handful of candidate files at the 10-minute tick cadence is free; the
+/// annotation is appended to the row verbatim when a Status line is found.
+#[allow(clippy::disallowed_methods)]
+fn plan_status_note(paragraph: &str, roots: &[PathBuf]) -> Option<String> {
+    let lower = paragraph.to_lowercase();
+    let mut candidates: Vec<String> = Vec::new();
+    // Any whitespace-delimited token ending in `.md`: `.plans/061_bench.md`,
+    // `issues/161_watchdog...`, or a bare `663_nag.md` beside its repo name.
+    // Candidates match by basename-substring, so the `.plans/` prefix rides
+    // along harmlessly.
+    for token in paragraph.split(|char: char| char.is_whitespace() || char == ')' || char == '"' || char == '\'') {
+        let token = token.trim_matches(|char: char| !char.is_alphanumeric() && char != '/' && char != '_' && char != '-' && char != '.');
+        if token.ends_with(".md") && token.contains(|char: char| char.is_ascii_digit()) {
+            candidates.push(token.to_lowercase());
+        }
+    }
+    // Numbered mentions: `plan 662`, `plan-662`, `issue 161`.
+    let mut numbers: Vec<String> = Vec::new();
+    let mut index = 0;
+    while let Some(hit) = lower[index..].find("plan ").or_else(|| lower[index..].find("plan-")).or_else(|| lower[index..].find("issue ")).or_else(|| lower[index..].find("issue-")) {
+        let start = index + hit;
+        let rest = &lower[start..];
+        let digits: String = rest
+            .chars()
+            .skip_while(|char| !char.is_ascii_digit())
+            .take_while(|char| char.is_ascii_digit())
+            .collect();
+        if digits.len() >= 2 && !numbers.contains(&digits) {
+            numbers.push(digits);
+        }
+        index = start + 5;
+    }
+    let note_of = |path: &Path| {
+        fs::read_to_string(path).ok().and_then(|text| {
+            text.lines().take(12).find_map(|line| {
+                // `**Status:** CLOSED` and `Status: OPEN` read the same after
+                // the markdown bold markers go.
+                let mut cleaned = line.trim().replace('*', "");
+                if !cleaned.to_lowercase().starts_with("status") {
+                    return None;
+                }
+                cleaned.truncate(140);
+                Some(cleaned.trim().to_string())
+            })
+        })
+    };
+    let mut notes: Vec<String> = Vec::new();
+    for root in roots {
+        for repo in fs::read_dir(root).into_iter().flatten() {
+            let Ok(repo) = repo else { continue };
+            let repo_name = repo.path().file_name().and_then(|n| n.to_str()).map(str::to_string);
+            for dir in [".plans", ".issues"] {
+                let Ok(entries) = fs::read_dir(repo.path().join(dir)) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let name_lower = name.to_lowercase();
+                    let path_hit = candidates
+                        .iter()
+                        .any(|candidate| name_lower.contains(candidate.as_str()));
+                    let number_hit = numbers.iter().any(|number| {
+                        name_lower.starts_with(number.as_str())
+                            || name_lower.starts_with(format!("0{number}").as_str())
+                    });
+                    if (path_hit || number_hit) && name.ends_with(".md") {
+                        if let Some(status) = note_of(&path) {
+                            // Plan numbers are per-repo: `plan 662` is
+                            // ambiguous across roots, so every match speaks
+                            // and names its repo (issue 161: the wrong
+                            // repo's CLOSED/EXECUTED is worse than none).
+                            let note = match &repo_name {
+                                Some(repo_name) => format!("\n  [{repo_name} {name} now: {status}]"),
+                                None => format!("\n  [{name} now: {status}]"),
+                            };
+                            if !notes.contains(&note) {
+                                notes.push(note);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match notes.is_empty() {
+        true => None,
+        false => Some(notes.join("")),
+    }
+}
+
 /// Unclaimed open work: the first `- [ ]` of each `.plans`/`.issues` file in
 /// the tracked repos whose status is not done and that carries no live
 /// `**Claimed:**` lease, newest file first.
@@ -2350,11 +2459,15 @@ pub fn digest(
 ) -> String {
     let mut text = format!(
         "You are the rig orchestrator on {self_rig}. Resolve these incidents by mailing the agents \
-         involved: one Bash call per mail, exactly `agent-mail send <agent>@<rig> \"<one-line \
-         message>\"`, no `&&` chains or heredocs. Advisory only: they decide; never kill \
-         processes or edit repos; never start or move jobs onto m3 (agents already running \
-         there may still be nudged about their own work); skip agents waiting on the owner. \
-         Then end your turn.\n\n## Incidents\n"
+         involved: one Bash call per mail, exactly `agent-mail send <agent>@<rig> --from \
+         orchestrator \"<one-line message>\"`, no `&&` chains or heredocs - the `--from` matters: \
+         you are a one-shot session whose inbox dies with this run, so replies must land in the \
+         durable orchestrator sink, and you must never wait for a reply; one mail per incident. \
+         Advisory only: they decide; never kill processes or edit repos; never start or move jobs \
+         onto m3 (agents already running there may still be nudged about their own work); skip \
+         agents waiting on the owner. Before mailing anyone about a plan or issue, check that \
+         file's Status line - DONE/CLOSED/EXECUTED/LANDED means finished, do not mail the \
+         holder. Then end your turn.\n\n## Incidents\n"
     );
     for incident in incidents {
         text.push_str(&format!("- {}\n", incident.detail));

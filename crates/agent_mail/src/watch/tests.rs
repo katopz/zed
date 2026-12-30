@@ -1618,6 +1618,99 @@ fn beat(enabled: bool, heartbeat: Heartbeat) -> RigProbe {
 }
 
 #[test]
+fn plan_status_note_reads_the_named_file_s_status_line() {
+    // Issue 161: the digest quoted a dead reviewer's verdict while plan 662
+    // was CLOSED — the Status annotation is what lets the orchestrator see
+    // closure without a repo walk.
+    let dir = tempfile::tempdir().unwrap();
+    let plans = dir.path().join("riir-refine/.plans");
+    let issues = dir.path().join("riir-refine/.issues");
+    fs::create_dir_all(&plans).unwrap();
+    fs::create_dir_all(&issues).unwrap();
+    fs::write(
+        plans.join("662_bench061.md"),
+        "# 662 — bench061\n\n**Date:** 2026-12-29\n**Status:** CLOSED — R4b PASS d1755474\n- [x] done\n",
+    )
+    .unwrap();
+    fs::write(
+        issues.join("663_nag.md"),
+        "# 663\nStatus: OPEN — one item\n- [ ] later\n",
+    )
+    .unwrap();
+    let roots = vec![dir.path().to_path_buf()];
+
+    let note = plan_status_note(
+        "The round 2 verdict stands: REVISE, with three script edits required before R4 is \
+         queued for plan 662.",
+        &roots,
+    )
+    .expect("a numbered plan mention resolves to the file's Status");
+    assert!(note.contains("Status: CLOSED"), "{note}");
+    assert!(note.contains("riir-refine 662_bench061.md"), "{note}");
+
+    // Path-shaped mentions resolve too.
+    let note = plan_status_note(
+        "landed 663_nag.md in riir-refine; next is .plans/664_followup.md",
+        &roots,
+    )
+    .expect("a path mention resolves to the .issues file");
+    assert!(note.contains("Status: OPEN"), "{note}");
+
+    // No mention, no annotation — the common case stays free of file reads.
+    assert_eq!(plan_status_note("Done: shipped 9df6737acf; next is P1.", &roots), None);
+    // A mention with no matching file annotates nothing.
+    assert_eq!(
+        plan_status_note("plan 999 does not exist anywhere", &roots),
+        None,
+        "a wrong number is not evidence"
+    );
+}
+
+#[test]
+fn the_stalled_row_carries_the_named_plan_s_live_status() {
+    // Issue 161 end-to-end: a dead session's verdict paragraph naming plan
+    // 662 gets the file's real Status appended to the incident detail, so
+    // the digest (and the orchestrator that reads it) sees the closure.
+    let mut amo = probe("amo");
+    amo.agents.push(Agent {
+        name: "Bench 061 clippy capture mirror fix".into(),
+        title: Some("Bench 061 clippy capture mirror fix".into()),
+        status: "idle".into(),
+        cwd: "/Users/katopz/git/zed".into(),
+        idle_minutes: Some(40.0),
+        last_paragraph: Some(
+            "The round 2 verdict stands: REVISE, with three script edits required before R4 is \
+             queued for plan 662."
+                .into(),
+        ),
+        last_commit_age_secs: Some(3 * 60 * 60),
+        wake_scheduled: false,
+        auto_prompt: false,
+    });
+    let results = vec![("amo".to_string(), Ok(amo), Duration::ZERO)];
+    let incidents = detect(&results, &rigs(), &[], 10 * 60_000);
+    let stalled = incidents
+        .iter()
+        .find(|incident| incident.fingerprint.starts_with("stalled:amo:Bench 061"))
+        .expect("the dead reviewer reads as stalled");
+    assert!(
+        stalled.detail.contains("last said:"),
+        "the verbatim quote stays: {}",
+        stalled.detail
+    );
+    assert!(
+        stalled.detail.to_lowercase().contains("status: closed"),
+        "the named plan's live Status rides on the row: {}",
+        stalled.detail
+    );
+    assert!(
+        stalled.detail.contains("riir-refine"),
+        "the note names its repo (plan numbers are per-repo): {}",
+        stalled.detail
+    );
+}
+
+#[test]
 fn the_election_picks_the_designated_rig_then_runners_then_jobs_then_laptops() {
     let beat = |enabled, heartbeat| BossBeat {
         enabled,
