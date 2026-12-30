@@ -70,6 +70,17 @@ use super::*;
 mod fork;
 use fork::*;
 
+/// A pending confirmation (permission request or elicitation) that can be
+/// scrolled to, labelled `C1`, `C2`, … in thread order — the same
+/// numbered-series pattern as `M*` mail prompts.
+pub(super) struct ConfirmationJumpTarget {
+    pub label: String,
+    pub entry_ix: usize,
+    /// Tool-call title, request title or elicitation message, for the
+    /// tooltip. Truncated on a char boundary.
+    pub description: Option<String>,
+}
+
 /// Which side of a session message a transcript shows, and the other participant when it
 /// is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4633,6 +4644,19 @@ impl ThreadView {
                     .debug_selector(|| format!("generic-permission-description-{description}"))
                     .child(description.clone())
             }))
+            .when_some(
+                crate::auto_prompt::permission_auto_answer::countdown_text(
+                    &request_id,
+                    Instant::now(),
+                ),
+                |this, countdown| {
+                    this.child(
+                        Label::new(countdown)
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                    )
+                },
+            )
             .children(subject)
             .child(
                 h_flex()
@@ -4698,6 +4722,138 @@ impl ThreadView {
                     ),
             )
             .into_any()
+    }
+
+    /// The pending confirmations of this view's session, in entry order.
+    /// Requests that don't map to a list entry (e.g. command-subject generic
+    /// requests, which render pinned above the editor) are skipped — there is
+    /// nothing to scroll to. Recomputed every frame; both the generating
+    /// indicator and the prompt-jump strip call this so their `C*` labels
+    /// stay in sync.
+    pub(super) fn pending_confirmation_jumps(&self, cx: &Context<Self>) -> Vec<ConfirmationJumpTarget> {
+        let conversation = self.conversation.read(cx);
+        let thread = self.thread.read(cx);
+        let session_id = thread.session_id();
+        let entries = thread.entries();
+
+        struct RawTarget {
+            entry_ix: usize,
+            description: Option<String>,
+        }
+        let mut targets: Vec<RawTarget> = Vec::new();
+
+        if let Some(request_ids) = conversation.permission_requests.get(session_id) {
+            for request_id in request_ids {
+                let Some(request) = thread.permission_request(*request_id) else {
+                    continue;
+                };
+                let target = if let Some(generic) = request.generic_request() {
+                    Self::permission_tool_call(thread, generic).map(|(entry_ix, tool_call)| {
+                        let description = tool_call
+                            .name
+                            .clone()
+                            .or_else(|| tool_call.tool_name.clone())
+                            .unwrap_or_else(|| SharedString::from(generic.title.clone()));
+                        (entry_ix, Some(description.to_string()))
+                    })
+                } else {
+                    request
+                        .legacy_tool_call_id()
+                        .and_then(|tool_call_id| thread.tool_call(tool_call_id))
+                        .map(|(entry_ix, tool_call)| {
+                            let description = tool_call
+                                .name
+                                .clone()
+                                .or_else(|| tool_call.tool_name.clone())
+                                .map(|title| title.to_string());
+                            (entry_ix, description)
+                        })
+                };
+                if let Some((entry_ix, description)) = target {
+                    targets.push(RawTarget {
+                        entry_ix,
+                        description: description.map(|description| {
+                            description
+                                [..description.floor_char_boundary(80)]
+                                .to_string()
+                        }),
+                    });
+                }
+            }
+        }
+
+        if let Some(elicitation_ids) = conversation.elicitation_requests.get(session_id) {
+            for elicitation_id in elicitation_ids {
+                let Some(entry_ix) = entries.iter().position(|entry| {
+                    matches!(entry, AgentThreadEntry::Elicitation(id) if id == elicitation_id)
+                }) else {
+                    continue;
+                };
+                let description = thread
+                    .elicitation(elicitation_id)
+                    .map(|(_, elicitation)| {
+                        elicitation.request.message[..elicitation
+                            .request
+                            .message
+                            .floor_char_boundary(80)]
+                            .to_string()
+                    });
+                targets.push(RawTarget {
+                    entry_ix,
+                    description,
+                });
+            }
+        }
+
+        targets.sort_by_key(|target| target.entry_ix);
+        targets
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| ConfirmationJumpTarget {
+                label: format!("C{}", index + 1),
+                entry_ix: target.entry_ix,
+                description: target.description,
+            })
+            .collect()
+    }
+
+    /// The `[C1] [C2] …` jump-back buttons for pending confirmations, shared
+    /// by the generating indicator and the prompt-jump strip.
+    pub(super) fn render_confirmation_jump_buttons(
+        &self,
+        id_prefix: &'static str,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.pending_confirmation_jumps(cx)
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let tooltip = match &target.description {
+                    Some(description) => format!("Jump to confirmation {} — {description}", target.label),
+                    None => format!("Jump to confirmation {}", target.label),
+                };
+                div()
+                    .id((id_prefix, index))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_sm()
+                    .hover(|s| s.bg(cx.theme().colors().element_hover))
+                    .tooltip(Tooltip::text(tooltip))
+                    .child(
+                        Label::new(target.label.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.list_state.scroll_to(ListOffset {
+                            item_ix: target.entry_ix,
+                            offset_in_item: px(0.0),
+                        });
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     fn render_subagents_awaiting_permission(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -4858,6 +5014,12 @@ impl ThreadView {
         };
         let label =
             with_auto_allow_countdown(label, conversation, &active_session_id, &tool_call.id);
+        let label = match
+            crate::auto_prompt::permission_auto_answer::countdown_text(&request.id, Instant::now())
+        {
+            Some(countdown) => format!("{label} · {countdown}").into(),
+            None => label,
+        };
 
         let header = h_flex()
             .p_1p5()
@@ -8604,6 +8766,13 @@ impl ThreadView {
             !confirmation && self.is_blocked_on_terminal_command(cx);
         let is_waiting = confirmation || self.thread.read(cx).has_in_progress_tool_calls();
 
+        // One `C*` button per pending confirmation: the inline card lives far
+        // above the viewport while the thread keeps streaming, so this row is
+        // the only stable jump-back point.
+        let confirmation_jumps = confirmation
+            .then(|| self.render_confirmation_jump_buttons("confirmation-jump-indicator", cx))
+            .unwrap_or_default();
+
         let turn_tokens_label = elapsed_label
             .is_some()
             .then(|| {
@@ -8641,6 +8810,7 @@ impl ThreadView {
                                 .single_line(),
                         ),
                     )
+                    .children(confirmation_jumps)
                 } else if is_blocked_on_terminal_command {
                     this
                 } else {

@@ -2115,10 +2115,28 @@ impl ConversationView {
             // The parent's card and permission rows read the association; the notify below
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
-            AcpThreadEvent::ToolAuthorizationRequested(_) => {
+            AcpThreadEvent::ToolAuthorizationRequested(id) => {
                 self.notify_with_sound("Waiting for tool confirmation", IconName::Info, window, cx);
+                // A thread awaiting a confirmation never stops, so every other
+                // auto-prompt recovery path is unreachable — arm the
+                // auto-decision (reasoned pick, reject-once backstop). Resolve
+                // the view by the request's own session: the confirmation may
+                // land on a background thread while another is active.
+                if let Some(thread_view) = self.thread_view(&session_id) {
+                    crate::auto_prompt::permission_auto_answer::arm_if_enabled(
+                        thread_view,
+                        thread,
+                        *id,
+                        cx,
+                    );
+                }
             }
-            AcpThreadEvent::ToolAuthorizationReceived(_) => {}
+            AcpThreadEvent::ToolAuthorizationReceived(id) => {
+                // The auto-decision countdown is moot once the request is
+                // resolved (by the user, the auto-decision itself, or a
+                // cancel).
+                crate::auto_prompt::permission_auto_answer::clear_deadline(id);
+            }
             AcpThreadEvent::ElicitationRequested(id) => {
                 self.notify_with_sound("Waiting for input", IconName::Info, window, cx);
                 // A thread awaiting a decision form never stops, so every

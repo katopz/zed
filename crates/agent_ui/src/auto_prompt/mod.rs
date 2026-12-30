@@ -16,6 +16,7 @@ use crate::thread_metadata_store::ThreadMetadataStore;
 
 pub(crate) mod continuation_cap;
 pub(crate) mod elicitation_auto_answer;
+pub(crate) mod permission_auto_answer;
 
 // ── Plan 023 registries ───────────────────────────────────────────────────
 //

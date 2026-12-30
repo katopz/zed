@@ -115,6 +115,24 @@ pub struct AutoPromptConfig {
     #[serde(default, deserialize_with = "deserialize_positive_secs")]
     pub elicitation_countdown_secs: Option<u64>,
 
+    /// Whether tool-permission confirmations (`session/request_permission`)
+    /// are auto-decided on threads whose auto-prompt is enabled: an LLM
+    /// reasoning pass picks among the offered options and a countdown backstop
+    /// rejects once when reasoning fails or is slow. Without this, a worker
+    /// blocked on a confirmation stalls the whole chain until a human
+    /// answers. Never grants "always" and never rejects-forever on its own;
+    /// action choices (not allow/reject) stay manual.
+    #[serde(default = "default_permission_auto_answer_enabled")]
+    pub permission_auto_answer_enabled: bool,
+
+    /// Countdown override before the permission auto-decision fires. `None`
+    /// means unset here; the user setting
+    /// `agent.auto_prompt.permission_countdown_secs` wins over it, and
+    /// [`DEFAULT_PERMISSION_COUNTDOWN_SECS`] applies when both are unset.
+    /// Read through [`Self::permission_countdown_secs`].
+    #[serde(default, deserialize_with = "deserialize_positive_secs")]
+    pub permission_countdown_secs: Option<u64>,
+
     /// Slash command / skill dispatched once when an automatic chain stops
     /// with no remaining tasks (plan 023 E, req 6) — e.g. a housekeeping
     /// skill that syncs docs. Availability-checked against the thread's
@@ -260,8 +278,17 @@ fn default_elicitation_auto_answer_enabled() -> bool {
     true
 }
 
+fn default_permission_auto_answer_enabled() -> bool {
+    true
+}
+
 /// Shared choice-card countdown for every agent when no setting overrides it.
 pub const DEFAULT_ELICITATION_COUNTDOWN_SECS: u64 = 10;
+
+/// Permission confirmations decide more consequential actions than decision
+/// forms, so the auto-decision gets a longer window to reason (and for a
+/// human to notice and answer first) than the 10s elicitation countdown.
+pub const DEFAULT_PERMISSION_COUNTDOWN_SECS: u64 = 30;
 
 /// The per-lane cap and route-threshold env mirrors (issue 144): applied
 /// after either load path (file or pure env) so an operator's env beats the
@@ -336,6 +363,8 @@ impl Default for AutoPromptConfig {
             housekeeping_command: default_housekeeping_command(),
             elicitation_auto_answer_enabled: default_elicitation_auto_answer_enabled(),
             elicitation_countdown_secs: None,
+            permission_auto_answer_enabled: default_permission_auto_answer_enabled(),
+            permission_countdown_secs: None,
             paused: default_paused(),
             max_concurrent_streams: default_max_concurrent_streams(),
             max_active_continuation_threads: default_max_active_continuation_threads(),
@@ -496,6 +525,17 @@ impl AutoPromptConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|secs| *secs > 0);
 
+        let permission_auto_answer_enabled =
+            std::env::var("ZED_AUTO_PROMPT_PERMISSION_AUTO_ANSWER_ENABLED")
+                .ok()
+                .map(|v| !matches!(v.as_str(), "0" | "false"))
+                .unwrap_or_else(default_permission_auto_answer_enabled);
+
+        let permission_countdown_secs = std::env::var("ZED_AUTO_PROMPT_PERMISSION_COUNTDOWN_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|secs| *secs > 0);
+
         let paused = std::env::var("ZED_AUTO_PROMPT_PAUSED")
             .ok()
             .map(|v| !matches!(v.as_str(), "0" | "false"))
@@ -527,6 +567,8 @@ impl AutoPromptConfig {
             housekeeping_command,
             elicitation_auto_answer_enabled,
             elicitation_countdown_secs,
+            permission_auto_answer_enabled,
+            permission_countdown_secs,
             paused,
             max_concurrent_streams,
             max_active_continuation_threads,
@@ -543,6 +585,13 @@ impl AutoPromptConfig {
     pub fn elicitation_countdown_secs(&self) -> u64 {
         self.elicitation_countdown_secs
             .unwrap_or(DEFAULT_ELICITATION_COUNTDOWN_SECS)
+    }
+
+    /// The permission countdown (`auto_prompt.json` or env) or the shared
+    /// default.
+    pub fn permission_countdown_secs(&self) -> u64 {
+        self.permission_countdown_secs
+            .unwrap_or(DEFAULT_PERMISSION_COUNTDOWN_SECS)
     }
 
     /// Calculate backoff delay for a given retry count.
@@ -642,6 +691,32 @@ mod tests {
             let config: AutoPromptConfig = serde_json::from_str(raw).unwrap();
             assert_eq!(config.elicitation_countdown_secs, None, "{raw}");
             assert_eq!(config.elicitation_countdown_secs(), 10, "{raw}");
+        }
+    }
+
+    #[test]
+    fn permission_auto_answer_defaults() {
+        assert!(default_permission_auto_answer_enabled());
+        assert_eq!(DEFAULT_PERMISSION_COUNTDOWN_SECS, 30);
+        assert!(AutoPromptConfig::default().permission_auto_answer_enabled);
+        assert_eq!(AutoPromptConfig::default().permission_countdown_secs, None);
+        assert_eq!(AutoPromptConfig::default().permission_countdown_secs(), 30);
+    }
+
+    #[test]
+    fn permission_countdown_file_value_is_kept_and_invalid_falls_back() {
+        let config: AutoPromptConfig =
+            serde_json::from_str(r#"{"permission_countdown_secs": 120}"#).unwrap();
+        assert_eq!(config.permission_countdown_secs, Some(120));
+        assert_eq!(config.permission_countdown_secs(), 120);
+
+        for raw in [
+            r#"{}"#,
+            r#"{"permission_countdown_secs": 0}"#,
+            r#"{"permission_countdown_secs": "thirty"}"#,
+        ] {
+            let config: AutoPromptConfig = serde_json::from_str(raw).unwrap();
+            assert_eq!(config.permission_countdown_secs(), 30, "{raw}");
         }
     }
 

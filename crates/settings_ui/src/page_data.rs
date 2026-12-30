@@ -9449,7 +9449,7 @@ fn ai_page(cx: &App) -> SettingsPage {
         })]
     }
 
-    fn auto_prompt_section() -> [SettingsPageItem; 2] {
+    fn auto_prompt_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("Auto-Prompt"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9478,6 +9478,37 @@ fn ai_page(cx: &App) -> SettingsPage {
                             .auto_prompt
                             .get_or_insert_default()
                             .elicitation_countdown_secs = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Confirmation Countdown (seconds)",
+                description: "On threads with Auto-Prompt enabled, how long a tool-permission confirmation waits before the default model decides it. The decision can never grant allow-always or reject-forever; without a reasoned pick the confirmation is rejected once. Applies to every agent. A countdown already on screen keeps its deadline.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.auto_prompt.permission_countdown_secs"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent
+                            .as_ref()?
+                            .fork
+                            .0
+                            .auto_prompt
+                            .as_ref()?
+                            .permission_countdown_secs
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .fork
+                            .0
+                            .auto_prompt
+                            .get_or_insert_default()
+                            .permission_countdown_secs = value;
                     },
                 }),
                 metadata: None,

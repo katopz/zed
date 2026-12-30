@@ -170,6 +170,15 @@ pub struct AutoPromptSettingsContent {
     ///
     /// Default: 10
     pub elicitation_countdown_secs: Option<NonZeroU32>,
+
+    /// Seconds a tool-permission confirmation waits on a thread with
+    /// Auto-Prompt enabled before the default model decides it (conservative
+    /// fallback: reject once). When unset here, a value in
+    /// `~/.config/zed/auto_prompt.json` or `ZED_AUTO_PROMPT_PERMISSION_COUNTDOWN_SECS`
+    /// still applies.
+    ///
+    /// Default: 30
+    pub permission_countdown_secs: Option<NonZeroU32>,
 }
 
 /// Fork agent settings as they load through [`AgentSettingsContent`]'s

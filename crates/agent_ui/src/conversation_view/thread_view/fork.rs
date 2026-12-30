@@ -2628,7 +2628,10 @@ impl ThreadView {
             })
             .collect::<Vec<_>>();
         let user_prompt_count = mail_flags.len();
-        if user_prompt_count == 0 {
+        // `C*` buttons render whenever confirmations are pending, even with no
+        // prompts — that's exactly the stuck state the strip must surface.
+        let confirmation_jumps = self.render_confirmation_jump_buttons("confirmation-jump", cx);
+        if user_prompt_count == 0 && confirmation_jumps.is_empty() {
             return None;
         }
 
@@ -2739,6 +2742,23 @@ impl ThreadView {
                     .when(overflow_right, |this| {
                         this.child(self.prompt_strip_overflow_marker(false, cx))
                     }),
+            );
+        }
+
+        // Pending-confirmation buttons (`C1`, `C2`, …), kept out of the
+        // scrollable numbered strip so they never collapse out of view: a
+        // hidden jump-back for a blocking confirmation defeats its purpose.
+        // They disappear on their own once the requests are resolved.
+        if !confirmation_jumps.is_empty() {
+            buttons = buttons.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(cx.theme().colors().element_active)
+                    .children(confirmation_jumps),
             );
         }
 
