@@ -2377,7 +2377,10 @@ impl Mailroom {
             // within one driver pass.)
             fs::rename(&starting, &queued).ok();
             if error.is::<ExecutorViaDriver>() {
-                executor_driver::kickstart(executor_driver::IfRunning::Keep)?;
+                executor_driver::kickstart(
+                    &executor_driver::session_domain()?,
+                    executor_driver::IfRunning::Keep,
+                )?;
                 return Ok(());
             }
             return Err(error);
@@ -2442,7 +2445,7 @@ impl Mailroom {
         // then cannot reach the boxes it was booked against (nehelper: no
         // bundle ID for com.apple.sshd-session). Both detached shapes — the
         // kicker and the per-job executor — therefore run in launchd's
-        // GUI-domain context instead: ensure the driver plist, then
+        // context instead (`session_domain`): ensure the driver plist, then
         // kickstart it. For `rig exec` the just-made claim is rolled back
         // first so the launchd-context kicker admits the job itself through
         // the normal admission path (a fresh `.starting` marker would strand
@@ -2460,7 +2463,8 @@ impl Mailroom {
         {
             drop(log);
             let home = std::env::var("HOME").context("HOME unset")?;
-            executor_driver::ensure_installed(&binary, &home)?;
+            let domain = executor_driver::session_domain()?;
+            executor_driver::ensure_installed(&binary, &home, &domain)?;
             if args.get(1) == Some(&"exec") {
                 // The caller owns the claim rollback (spawn_executor).
                 return Err(ExecutorViaDriver {
@@ -2468,7 +2472,7 @@ impl Mailroom {
                 }
                 .into());
             }
-            return executor_driver::kickstart(executor_driver::IfRunning::Replace);
+            return executor_driver::kickstart(&domain, executor_driver::IfRunning::Replace);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = &log;
@@ -2482,6 +2486,11 @@ impl Mailroom {
         {
             use std::os::unix::process::CommandExt as _;
             command.process_group(0);
+        }
+        // A job booked without `--cwd` inherits this directory. Under launchd
+        // that is `/`, where a relative path breaks and nothing can be written.
+        if let Some(home) = std::env::var_os("HOME") {
+            command.current_dir(home);
         }
         command.spawn().context("starting a detached agent-mail")?;
         Ok(())

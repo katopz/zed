@@ -2183,8 +2183,12 @@ fn plan_status_note(paragraph: &str, roots: &[PathBuf]) -> Option<String> {
     // `issues/161_watchdog...`, or a bare `663_nag.md` beside its repo name.
     // Candidates match by basename-substring, so the `.plans/` prefix rides
     // along harmlessly.
-    for token in paragraph.split(|char: char| char.is_whitespace() || char == ')' || char == '"' || char == '\'') {
-        let token = token.trim_matches(|char: char| !char.is_alphanumeric() && char != '/' && char != '_' && char != '-' && char != '.');
+    for token in paragraph
+        .split(|char: char| char.is_whitespace() || char == ')' || char == '"' || char == '\'')
+    {
+        let token = token.trim_matches(|char: char| {
+            !char.is_alphanumeric() && char != '/' && char != '_' && char != '-' && char != '.'
+        });
         if token.ends_with(".md") && token.contains(|char: char| char.is_ascii_digit()) {
             candidates.push(token.to_lowercase());
         }
@@ -2192,7 +2196,12 @@ fn plan_status_note(paragraph: &str, roots: &[PathBuf]) -> Option<String> {
     // Numbered mentions: `plan 662`, `plan-662`, `issue 161`.
     let mut numbers: Vec<String> = Vec::new();
     let mut index = 0;
-    while let Some(hit) = lower[index..].find("plan ").or_else(|| lower[index..].find("plan-")).or_else(|| lower[index..].find("issue ")).or_else(|| lower[index..].find("issue-")) {
+    while let Some(hit) = lower[index..]
+        .find("plan ")
+        .or_else(|| lower[index..].find("plan-"))
+        .or_else(|| lower[index..].find("issue "))
+        .or_else(|| lower[index..].find("issue-"))
+    {
         let start = index + hit;
         let rest = &lower[start..];
         let digits: String = rest
@@ -2223,7 +2232,11 @@ fn plan_status_note(paragraph: &str, roots: &[PathBuf]) -> Option<String> {
     for root in roots {
         for repo in fs::read_dir(root).into_iter().flatten() {
             let Ok(repo) = repo else { continue };
-            let repo_name = repo.path().file_name().and_then(|n| n.to_str()).map(str::to_string);
+            let repo_name = repo
+                .path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
             for dir in [".plans", ".issues"] {
                 let Ok(entries) = fs::read_dir(repo.path().join(dir)) else {
                     continue;
@@ -2248,7 +2261,9 @@ fn plan_status_note(paragraph: &str, roots: &[PathBuf]) -> Option<String> {
                             // and names its repo (issue 161: the wrong
                             // repo's CLOSED/EXECUTED is worse than none).
                             let note = match &repo_name {
-                                Some(repo_name) => format!("\n  [{repo_name} {name} now: {status}]"),
+                                Some(repo_name) => {
+                                    format!("\n  [{repo_name} {name} now: {status}]")
+                                }
                                 None => format!("\n  [{name} now: {status}]"),
                             };
                             if !notes.contains(&note) {
@@ -2753,8 +2768,6 @@ pub fn install_launchd(mailroom: &Mailroom) -> Result<PathBuf> {
 /// reboots stays dark until something bootstraps the plist; a peer's probe is
 /// the one agent-mail process still sure to run here. A rig with a GUI session
 /// is left alone: there an unloaded watchdog was unloaded by hand.
-// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
-#[allow(clippy::disallowed_methods)]
 pub fn revive_headless_watchdog() {
     if !cfg!(target_os = "macos") || crate::jobs::require_standalone().is_err() {
         return;
@@ -2769,29 +2782,14 @@ pub fn revive_headless_watchdog() {
     else {
         return;
     };
-    let launchctl = |args: &[&str]| {
-        crate::command("launchctl")
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    let launchctl = |args: &[&str]| crate::executor_driver::launchctl(args).unwrap_or(false);
+    let Ok(domain) = crate::executor_driver::session_domain() else {
+        return;
     };
-    #[cfg(unix)]
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    #[cfg(not(unix))]
-    let uid = 0;
-    if launchctl(&["print", &format!("gui/{uid}")])
-        || launchctl(&["print", &format!("user/{uid}/{LAUNCHD_LABEL}")])
-    {
+    if domain.starts_with("gui/") || launchctl(&["print", &format!("{domain}/{LAUNCHD_LABEL}")]) {
         return;
     }
-    match launchctl(&[
-        "bootstrap",
-        &format!("user/{uid}"),
-        &plist.to_string_lossy(),
-    ]) {
+    match launchctl(&["bootstrap", &domain, &plist.to_string_lossy()]) {
         true => eprintln!("[watch] headless rig: watchdog was not loaded, bootstrapped it"),
         false => eprintln!(
             "[watch] headless rig: watchdog is not loaded and `launchctl bootstrap` refused {}",

@@ -44,7 +44,7 @@ impl std::fmt::Display for ExecutorViaDriver {
 impl std::error::Error for ExecutorViaDriver {}
 
 /// The launchd label; the plist lives at
-/// `~/Library/LaunchAgents/<LABEL>.plist` in the gui domain.
+/// `~/Library/LaunchAgents/<LABEL>.plist`, loaded into [`session_domain`].
 pub const LAUNCHD_LABEL: &str = "dev.agent-mail.executor";
 
 /// The plist body for the executor driver: on demand only (`RunAtLoad`
@@ -53,6 +53,8 @@ pub const LAUNCHD_LABEL: &str = "dev.agent-mail.executor";
 /// (the same end-then-run shape the Windows arm uses for its fixed-name
 /// task). `AbandonProcessGroup` mirrors the zed-wake driver so the kicker's
 /// own children are not killed by launchd when the driver instance exits.
+/// `Background` beside the default `Aqua`: an Aqua-only agent cannot load on a
+/// rig with nobody logged in at the screen.
 pub fn plist_body(binary: &Path, home: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -66,6 +68,8 @@ pub fn plist_body(binary: &Path, home: &str) -> String {
   <key>KeepAlive</key><false/>
   <key>AbandonProcessGroup</key><true/>
   <key>ProcessType</key><string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <array><string>Aqua</string><string>Background</string></array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>{home}</string>
@@ -89,10 +93,8 @@ pub fn plist_path(home: &str) -> PathBuf {
 
 /// Writes the plist when missing or stale (content compared, not mtime — a
 /// binary move must win over an old file even at the same second) and
-/// bootstraps it into the gui domain when not yet loaded. Returns the path.
-// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
-#[allow(clippy::disallowed_methods)]
-pub fn ensure_installed(binary: &Path, home: &str) -> Result<PathBuf> {
+/// bootstraps it into `domain` when not yet loaded there. Returns the path.
+pub fn ensure_installed(binary: &Path, home: &str, domain: &str) -> Result<PathBuf> {
     let path = plist_path(home);
     fs::create_dir_all(path.parent().context("plist dir")?)?;
     let body = plist_body(binary, home);
@@ -102,25 +104,9 @@ pub fn ensure_installed(binary: &Path, home: &str) -> Result<PathBuf> {
     {
         fs::write(&path, &body)?;
     }
-    let uid = uid();
-    let loaded = crate::command("launchctl")
-        .args(["print", &format!("gui/{uid}/{LAUNCHD_LABEL}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    if !loaded {
-        crate::command("launchctl")
-            .args([
-                "bootstrap",
-                &format!("gui/{uid}"),
-                &path.display().to_string(),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .context("launchctl bootstrap failed")?;
+    if !launchctl(&["print", &format!("{domain}/{LAUNCHD_LABEL}")])? {
+        // A concurrent submitter may load it first; the kickstart is the judge.
+        launchctl(&["bootstrap", domain, &path.display().to_string()])?;
     }
     Ok(path)
 }
@@ -153,34 +139,46 @@ fn kickstart_args(service: &str, if_running: IfRunning) -> Vec<&str> {
     }
 }
 
-/// Starts one driver instance in the launchd context.
-// agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
-#[allow(clippy::disallowed_methods)]
-pub fn kickstart(if_running: IfRunning) -> Result<()> {
-    let uid = uid();
-    let service = format!("gui/{uid}/{LAUNCHD_LABEL}");
-    crate::command("launchctl")
-        .args(kickstart_args(&service, if_running))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("launchctl kickstart failed")?
-        .success()
-        .then_some(())
-        .context("launchctl kickstart exited non-zero")?;
+/// Starts one driver instance in `domain`.
+pub fn kickstart(domain: &str, if_running: IfRunning) -> Result<()> {
+    let service = format!("{domain}/{LAUNCHD_LABEL}");
+    anyhow::ensure!(
+        launchctl(&kickstart_args(&service, if_running))?,
+        "launchctl kickstart {service} exited non-zero"
+    );
     Ok(())
 }
 
-/// The gui-domain uid launchctl targets, from `id -u`.
+/// Runs `launchctl` quietly; whether it succeeded.
 // agent-mail is a runtime-free std binary; the smol-preferring lint targets async gpui code.
 #[allow(clippy::disallowed_methods)]
-fn uid() -> String {
-    crate::command("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
-        .unwrap_or_else(|| "501".into())
+pub(crate) fn launchctl(args: &[&str]) -> Result<bool> {
+    Ok(crate::command("launchctl")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("launchctl {} failed to run", args.join(" ")))?
+        .success())
+}
+
+/// The launchd domain this user's agents load into. `gui/<uid>` exists only
+/// while somebody is logged in at the screen; a headless rig (bmo) has
+/// `user/<uid>` alone, and every job start failed there until 2026-12-30.
+pub(crate) fn session_domain() -> Result<String> {
+    #[cfg(unix)]
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
+    let gui = format!("gui/{uid}");
+    let has_gui = launchctl(&["print", &gui])?;
+    Ok(domain_for(uid, has_gui))
+}
+
+fn domain_for(uid: u32, has_gui: bool) -> String {
+    let kind = if has_gui { "gui" } else { "user" };
+    format!("{kind}/{uid}")
 }
 
 /// T1 (issue 158): the launch context an executor was born into, from the
@@ -268,6 +266,14 @@ mod tests {
             kickstart_args("gui/501/x", IfRunning::Replace),
             ["kickstart", "-k", "gui/501/x"]
         );
+    }
+
+    #[test]
+    fn a_rig_with_nobody_at_the_screen_uses_the_user_domain() {
+        assert_eq!(domain_for(501, true), "gui/501");
+        assert_eq!(domain_for(501, false), "user/501");
+        let body = plist_body(Path::new("/Users/k/.cargo/bin/agent-mail"), "/Users/k");
+        assert!(body.contains("<array><string>Aqua</string><string>Background</string></array>"));
     }
 
     #[test]
