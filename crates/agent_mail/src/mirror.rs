@@ -370,11 +370,14 @@ fn component_name(path: &str) -> Option<String> {
 /// and the first offender's sibling name is returned.
 ///
 /// Limits, on purpose (std-only, no TOML crate): the scan is line-based and
-/// key-name-based. It sees a `path = "…"` key wherever one starts a line or
-/// follows `{` / `,` — dependency tables, inline tables, and `[patch]` rows
-/// alike — but it is not a parser: a key split across lines, a multi-line
-/// `'''` string, or escaped quotes is not seen. A manifest beyond this one
-/// — a sibling's own, or a workspace member's — is
+/// key-name-based, and TABLE-SCOPED to the dependency families — a `path`
+/// key under `[[bench]]`/`[[bin]]`/`[[test]]`/`[[example]]`/`[lib]`/
+/// `[package]` (or any non-dep table) names a source file cargo reads at
+/// build time, never a cross-tree dep, and is not seen. Within a dep table
+/// it sees a `path = "…"` key that starts a line or follows `{` / `,` —
+/// inline tables and `[patch]` rows alike — but it is not a parser: a key
+/// split across lines, a multi-line `'''` string, or escaped quotes is not seen. A manifest beyond
+/// this one — a sibling's own, or a workspace member's — is
 /// [`missing_mirror_names`]'s walk, run right after this check at setup
 /// (issue 160).
 pub fn undeclared_path_dep(manifest: &str, primary: &str, siblings: &[Target]) -> Option<String> {
@@ -394,13 +397,37 @@ pub fn undeclared_path_dep(manifest: &str, primary: &str, siblings: &[Target]) -
         })
 }
 
-/// Every `path = "…"` string literal in `manifest`, in file order. A whole
-/// comment line is skipped; a trailing comment after a value is not parsed.
+/// Every `path = "…"` string literal of a DEPENDENCY table in `manifest`,
+/// in file order. A whole comment line is skipped; a trailing comment
+/// after a value is not parsed.
+///
+/// Table-scoped (the measured false positive behind it: riir-gpu's
+/// `[[bench]] path = "benches/bench_283_spectral_adaptive.rs"` — a
+/// target-section `path` names a SOURCE FILE cargo reads at build time,
+/// never a cross-tree dep; the unscoped scan fed it to the closure walk,
+/// which queued it as a manifest anchor and refused a rig job at setup).
+/// A line that is a table header (`[table]`, `[[table]]`,
+/// `[target.'cfg'.table]`) re-scopes the scan; entries are collected only
+/// under the dependency families — `dependencies`, `dev-dependencies`,
+/// `build-dependencies`, `patch.*`, and `workspace.dependencies` (the
+/// shared table's path rows resolve within the tree, so the walk treats
+/// them as within-primary anchors) — never under
+/// `[[bench]]`/`[[bin]]`/`[[test]]`/`[[example]]`/`[lib]`/`[package]` or
+/// anything else. A `path` key before the first header (invalid TOML for
+/// cargo) is not seen.
 fn path_entries(manifest: &str) -> Vec<String> {
     let mut entries = Vec::new();
+    let mut section = String::new();
     for line in manifest.lines() {
         let mut rest = line.trim_start();
         if rest.starts_with('#') {
+            continue;
+        }
+        if rest.starts_with('[') {
+            section = table_path(rest);
+            continue;
+        }
+        if !is_dependency_section(&section) {
             continue;
         }
         while let Some(after) = split_key_after(rest, "path")
@@ -411,6 +438,47 @@ fn path_entries(manifest: &str) -> Vec<String> {
         }
     }
     entries
+}
+
+/// The dotted table path of a header line — `[ workspace . dependencies ]`,
+/// `[[patch.crates-io]]`, `[target.'cfg(unix)'.dependencies]` →
+/// `target.'cfg(unix)'.dependencies` (the quoted cfg stays as spelled; the
+/// dependency family is matched by the LAST segment). A non-header line
+/// yields `""`.
+fn table_path(header: &str) -> String {
+    let Some(body) = header.strip_prefix('[') else {
+        return String::new();
+    };
+    let body = body.strip_prefix('[').unwrap_or(body);
+    let Some(end) = body.rfind(']') else {
+        return String::new();
+    };
+    // A `[[table]]` header carries two closing brackets; trim whatever the
+    // opening side spent.
+    body[..end].trim_end_matches(']').trim().to_string()
+}
+
+/// Whether `section` names a table whose `path` keys are dependency path
+/// deps: the three dependency families (which sit FIRST in the dotted
+/// spellings — `[dependencies.foo]` — and LAST in
+/// `[target.'cfg'.dependencies]` / `[workspace.dependencies]`), and the
+/// `[patch.*]` tables. `[workspace.dependencies]`'s path rows resolve
+/// within the tree; the walk handles them as within-primary anchors.
+fn is_dependency_section(section: &str) -> bool {
+    const FAMILIES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    // A family sits FIRST in `[dependencies.foo]` (the dep name follows)
+    // and LAST in `[target.'cfg'.dependencies]` / `[workspace.dependencies]`
+    // (the table the section filters rides before it).
+    let family_first = FAMILIES.iter().any(|family| {
+        section == *family
+            || section
+                .strip_prefix(*family)
+                .is_some_and(|rest| rest.starts_with('.'))
+    });
+    let family_last = FAMILIES
+        .iter()
+        .any(|family| section.rsplit('.').next() == Some(*family));
+    family_first || family_last || section == "patch" || section.starts_with("patch.")
 }
 
 /// Splits `rest` at the next `key` — one preceded by nothing, whitespace,
@@ -866,35 +934,36 @@ mod tests {
                   [workspace]\nmembers = [\"crates/x\"]\n";
         assert_eq!(undeclared_path_dep(clean, "app", &siblings), None);
         // Workspace-internal and self-referential paths are never siblings.
-        let internal = "x = { path = \"crates/x\" }\ny = { path = \"../app/crates/y\" }\nz = { path = \".\" }\n";
+        let internal = "[dependencies]\nx = { path = \"crates/x\" }\ny = { path = \"../app/crates/y\" }\nz = { path = \".\" }\n";
         assert_eq!(undeclared_path_dep(internal, "app", &siblings), None);
         // A second path dep NOT in --mirror is named.
-        let manifest = "lib = { path = \"../lib\" }\nextra = { path = \"../extra\" }\n";
+        let manifest =
+            "[dependencies]\nlib = { path = \"../lib\" }\nextra = { path = \"../extra\" }\n";
         assert_eq!(
             undeclared_path_dep(manifest, "app", &siblings),
             Some("extra".into())
         );
         // A dep that climbs PAST the root reaches a live checkout: refused even
         // when a sibling of that name is declared.
-        let escape = "lib = { path = \"../../lib\" }\n";
+        let escape = "[dependencies]\nlib = { path = \"../../lib\" }\n";
         assert_eq!(
             undeclared_path_dep(escape, "app", &siblings),
             Some("lib".into())
         );
         // An absolute path dep is outside the mirror too.
-        let absolute = "lib = { path = \"/Users/kat/git/lib\" }\n";
+        let absolute = "[dependencies]\nlib = { path = \"/Users/kat/git/lib\" }\n";
         assert_eq!(
             undeclared_path_dep(absolute, "app", &siblings),
             Some("lib".into())
         );
         // Without any mirror declared, the first offender wins.
-        let first = "a = { path = \"../a\" }\nb = { path = \"../b\" }\n";
+        let first = "[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\n";
         assert_eq!(undeclared_path_dep(first, "app", &[]), Some("a".into()));
     }
 
     #[test]
     fn the_manifest_scan_is_text_based_with_known_limits() {
-        // `[patch]` rows and bare keys are seen like any other line.
+        // `[patch]` rows and dep-table keys are seen.
         assert_eq!(
             path_entries("[patch.crates-io]\nlib = { path = \"../lib\" }\n"),
             ["../lib"]
@@ -907,7 +976,7 @@ mod tests {
         // `path` (another key) is not taken.
         assert_eq!(
             path_entries(
-                "a = { path = \"../a\", optional = true } b = { path = \"../b\" }\n\
+                "[dependencies]\na = { path = \"../a\", optional = true } b = { path = \"../b\" }\n\
                       some_path = \"../nope\"\nfoo.path = \"../nope\"\n"
             ),
             ["../a", "../b"]
@@ -916,9 +985,78 @@ mod tests {
         assert!(path_entries("# path = \"../old\"\n").is_empty());
         // Escapes inside the literal are decoded.
         assert_eq!(
-            path_entries("a = { path = \"crates\\\\x\" }\n"),
+            path_entries("[dependencies]\na = { path = \"crates\\\\x\" }\n"),
             ["crates\\x"]
         );
+    }
+
+    /// The measured false positive (the rig refusal that opened this): a
+    /// `[[bench]] path` names a SOURCE FILE cargo reads at build time —
+    /// never a cross-tree dep — and target sections, `[lib]`, `[package]`
+    /// and `[profile.*]` rows are the same shape. Only the dependency
+    /// families' `path` keys cross the walk.
+    #[test]
+    fn target_and_non_dep_table_paths_are_never_seen() {
+        // The bench that broke the rig job: a [[bench]] path + a later
+        // real dep on the same manifest — the dep survives, the bench does
+        // not.
+        let manifest = "[[bench]]\nname = \"bench_283\"\npath = \"benches/bench_283.rs\"\n\
+               [dependencies]\nlib = { path = \"../lib\" }\n";
+        assert_eq!(path_entries(manifest), ["../lib"]);
+        // The whole target-section family + lib/package/profile rows.
+        let manifest = "[[bin]]\npath = \"src/main.rs\"\n[[test]]\npath = \"tests/x.rs\"\n\
+               [[example]]\npath = \"examples/x.rs\"\n[lib]\npath = \"src/lib.rs\"\n\
+               [package]\nbuild = \"build.rs\"\n[profile.release]\nlto = true\n";
+        assert!(path_entries(manifest).is_empty());
+        // The workspace's shared dependency table IS a dependency family:
+        // its path rows resolve within the tree and the walk follows them
+        // as within-primary anchors.
+        assert_eq!(
+            path_entries(
+                "[workspace]\nmembers = []\n[workspace.dependencies]\nfoo = { path = \"crates/foo\" }\n"
+            ),
+            ["crates/foo"]
+        );
+        // Target-filtered dep tables are dep tables (the cfg stays in the
+        // section name; the last segment matches).
+        assert_eq!(
+            path_entries(
+                "[target.'cfg(unix)'.dependencies]\nun = { path = \"../un\" }\n\
+                 [target.'cfg(windows)'.dev-dependencies]\nwin = { path = \"../win\" }\n"
+            ),
+            ["../un", "../win"]
+        );
+        // A section re-scope: a dep after a non-dep section is seen, a
+        // non-dep after a dep section is dropped, and a key before any
+        // header (invalid TOML for cargo) is not seen.
+        assert_eq!(
+            path_entries(
+                "path = \"../orphan\"\n[features]\npath = \"../nope\"\n[dependencies]\nseen = { path = \"../seen\" }\n[[bench]]\npath = \"b.rs\"\n"
+            ),
+            ["../seen"]
+        );
+        // The dotted-table helpers the scan rides.
+        assert_eq!(
+            table_path("[ workspace . dependencies ]"),
+            "workspace . dependencies"
+        );
+        assert_eq!(table_path("[[patch.crates-io]]"), "patch.crates-io");
+        assert_eq!(
+            table_path("[target.'cfg(unix)'.dev-dependencies]"),
+            "target.'cfg(unix)'.dev-dependencies"
+        );
+        assert_eq!(table_path("path = \"../x\""), "");
+        assert!(is_dependency_section("dependencies"));
+        assert!(is_dependency_section(
+            "target.'cfg(unix)'.build-dependencies"
+        ));
+        assert!(is_dependency_section("patch.crates-io"));
+        assert!(is_dependency_section("workspace.dependencies"));
+        assert!(!is_dependency_section("bench"));
+        assert!(!is_dependency_section("package"));
+        assert!(!is_dependency_section("workspace"));
+        assert!(!is_dependency_section("target.'cfg(unix)'.lints"));
+        assert!(!is_dependency_section(""));
     }
 
     // ── the one bounded probe (condition 3) ──
@@ -1183,10 +1321,10 @@ mod tests {
             &siblings,
             &["app", "lib"],
             &[
-                ("app", "lib = { path = \"../lib\" }\n"),
+                ("app", "[dependencies]\nlib = { path = \"../lib\" }\n"),
                 // The declared sibling's own manifest reaches one level
                 // further — the measured attempt-3 shape.
-                ("lib", "grand = { path = \"../grand\" }\n"),
+                ("lib", "[dependencies]\ngrand = { path = \"../grand\" }\n"),
             ],
         )
         .unwrap();
@@ -1204,8 +1342,8 @@ mod tests {
                 &[target("lib@b"), target("grand@c")],
                 &["app", "lib", "grand"],
                 &[
-                    ("app", "lib = { path = \"../lib\" }\n"),
-                    ("lib", "grand = { path = \"../grand\" }\n"),
+                    ("app", "[dependencies]\nlib = { path = \"../lib\" }\n"),
+                    ("lib", "[dependencies]\ngrand = { path = \"../grand\" }\n"),
                     ("grand", ""),
                 ],
             )
@@ -1224,7 +1362,10 @@ mod tests {
             &["app", "app/crates/engine"],
             &[
                 ("app", "[workspace]\nmembers = [\"crates/engine\"]\n"),
-                ("app/crates/engine", "ndb = { path = \"../../../ndb\" }\n"),
+                (
+                    "app/crates/engine",
+                    "[dependencies]\nndb = { path = \"../../../ndb\" }\n",
+                ),
             ],
         )
         .unwrap();
@@ -1253,7 +1394,7 @@ mod tests {
                 ),
                 (
                     "app/vendor/vend",
-                    "elsewhere = { path = \"../elsewhere/Cargo.toml\" }\n",
+                    "[patch.crates-io]\nelsewhere = { path = \"../elsewhere/Cargo.toml\" }\n",
                 ),
             ],
         )
@@ -1291,8 +1432,8 @@ mod tests {
             &[target("lib@b")],
             &["app", "lib"],
             &[
-                ("app", "a = { path = \"../a\" }\n"),
-                ("lib", "a = { path = \"../a\" }\n"),
+                ("app", "[dependencies]\na = { path = \"../a\" }\n"),
+                ("lib", "[dependencies]\na = { path = \"../a\" }\n"),
             ],
         )
         .unwrap();
@@ -1306,7 +1447,7 @@ mod tests {
             "app",
             &[target("lib@b")],
             &["app"],
-            &[("app", "live = { path = \"../../lib\" }\n")],
+            &[("app", "[dependencies]\nlive = { path = \"../../lib\" }\n")],
         )
         .unwrap();
         assert_eq!(
@@ -1322,13 +1463,16 @@ mod tests {
     fn a_pathological_tree_refuses_at_the_manifest_cap_instead_of_scanning_blind() {
         // A chain of within-tree dep targets longer than the cap.
         let mut manifests: Vec<(String, String)> = Vec::new();
-        manifests.push(("app".into(), "a = { path = \"d0\" }\n".into()));
+        manifests.push((
+            "app".into(),
+            "[dependencies]\na = { path = \"d0\" }\n".into(),
+        ));
         let mut anchor = String::from("app");
         for step in 0..=MAX_CLOSURE_MANIFESTS {
             anchor = format!("{anchor}/d{step}");
             manifests.push((
                 anchor.clone(),
-                format!("a = {{ path = \"d{}\" }}\n", step + 1),
+                format!("[dependencies]\na = {{ path = \"d{}\" }}\n", step + 1),
             ));
         }
         let refs: Vec<(&str, &str)> = manifests

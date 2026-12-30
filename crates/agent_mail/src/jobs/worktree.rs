@@ -929,7 +929,10 @@ mod tests {
         let room = Mailroom::new(dir.path().to_path_buf());
         let git_root = dir.path().join("gitroot");
         // A SECOND path dep (`../render`) that --mirror does not declare.
-        let fixture = mirror_repo_fixture(&git_root, "render = { path = \"../render\" }\n");
+        let fixture = mirror_repo_fixture(
+            &git_root,
+            "[dependencies]\nrender = { path = \"../render\" }\n",
+        );
         let mut spec = job("01und000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{}", fixture.app_sha));
         spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
@@ -969,7 +972,10 @@ mod tests {
         let room = Mailroom::new(dir.path().to_path_buf());
         let git_root = dir.path().join("gitroot");
         // `../../lib` from `<root>/app` leaves the root for the LIVE lib.
-        let fixture = mirror_repo_fixture(&git_root, "live = { path = \"../../lib\" }\n");
+        let fixture = mirror_repo_fixture(
+            &git_root,
+            "[dependencies]\nlive = { path = \"../../lib\" }\n",
+        );
         let mut spec = job("01esc000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{}", fixture.app_sha));
         spec.mirror = Some(format!("lib@{}", fixture.lib_sha));
@@ -1457,8 +1463,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let room = Mailroom::new(dir.path().to_path_buf());
         let git_root = dir.path().join("gitroot");
-        let app_sha = committed_repo(&git_root.join("app"), "lib = { path = \"../lib\" }\n");
-        let lib_sha = committed_repo(&git_root.join("lib"), "grand = { path = \"../grand\" }\n");
+        let app_sha = committed_repo(
+            &git_root.join("app"),
+            "[dependencies]\nlib = { path = \"../lib\" }\n",
+        );
+        let lib_sha = committed_repo(
+            &git_root.join("lib"),
+            "[dependencies]\ngrand = { path = \"../grand\" }\n",
+        );
         let grand_sha = committed_repo(&git_root.join("grand"), "");
         let mut spec = job("01trn000000000000000000000000001", Lane::Shared, 0.0);
         spec.worktree = Some(format!("app@{app_sha}"));
@@ -1499,7 +1511,10 @@ mod tests {
         let app_sha = committed_repo_with_members(
             &git_root.join("app"),
             "[package]\nname = \"app\"\n\n[workspace]\nmembers = [\"crates/engine\"]\n",
-            &[("crates/engine", "ndb = { path = \"../../../ndb\" }\n")],
+            &[(
+                "crates/engine",
+                "[dependencies]\nndb = { path = \"../../../ndb\" }\n",
+            )],
         );
         let lib_sha = committed_repo(&git_root.join("lib"), "");
         let mut spec = job("01mem000000000000000000000000001", Lane::Shared, 0.0);
@@ -1555,7 +1570,10 @@ mod tests {
         let app_sha = committed_repo_with_members(
             &git_root.join("app"),
             "[workspace]\nmembers = [\"crates/engine\"]\n",
-            &[("crates/engine", "ndb = { path = \"../../../ndb\" }\n")],
+            &[(
+                "crates/engine",
+                "[dependencies]\nndb = { path = \"../../../ndb\" }\n",
+            )],
         );
         let _ = committed_repo(&git_root.join("ndb"), "");
         let mut spec = job("01pln000000000000000000000000001", Lane::Shared, 0.0);
@@ -1586,7 +1604,10 @@ mod tests {
             "[workspace]\nmembers = [\"crates/*\"]\n",
             &[
                 ("crates/engine", ""),
-                ("crates/util", "extra = { path = \"../../../extra\" }\n"),
+                (
+                    "crates/util",
+                    "[dependencies]\nextra = { path = \"../../../extra\" }\n",
+                ),
             ],
         );
         let lib_sha = committed_repo(&git_root.join("lib"), "");
@@ -1613,7 +1634,10 @@ mod tests {
             "[workspace]\nmembers = [\"crates/engine\"]\nexclude = [\"repro/old\"]\n",
             &[
                 ("crates/engine", ""),
-                ("repro/old", "extra = { path = \"../../extra\" }\n"),
+                (
+                    "repro/old",
+                    "[dependencies]\nextra = { path = \"../../extra\" }\n",
+                ),
             ],
         );
         let lib_sha = committed_repo(&git_root.join("lib"), "");
