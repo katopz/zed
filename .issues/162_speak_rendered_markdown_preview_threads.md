@@ -1,6 +1,6 @@
 # 162 — Speak the rendered markdown — speaker icon + "Speak" context menu in markdown preview and agent threads (consumes `react speak`; blocked by riir-react 004)
-
-**Status:** OPEN — **BLOCKED BY** riir-react `.issues/004_speak_voice_lane_cli.md` (`react speak "text"` / `--stdin`, which consumes riir-infer `.issues/1392_tts_voice_substrate_ane.md`, the TTS substrate). Filed 2026-12-30 (m3, owner ask: "add speak icon in thread or previewed md ... read it either whole previewed md (not reading tag but read rendered) or select and right click to read ... rn it has Copy/Copy as MD menu item, need speak option there").
+**Status:** IN PROGRESS — consuming riir-react `.issues/004_speak_voice_lane_cli.md` (`react speak "text"` / `--stdin`, which consumes riir-infer `.issues/1392_tts_voice_substrate_ane.md`, the TTS substrate). Filed 2026-12-30 (m3, owner ask: "add speak icon in thread or previewed md ... read it either whole previewed md (not reading tag but read rendered) or select and right click to read ... rn it has Copy/Copy as MD menu item, need speak option there").
+**Claimed:** codex-speak@amo, 1798621856, expires 2027-01-01T08:00:00Z
 
 ## Ask
 
