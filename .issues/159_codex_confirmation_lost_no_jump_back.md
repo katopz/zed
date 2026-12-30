@@ -35,4 +35,4 @@ Notes:
   `codex_mail.rs` test helper missed the `Envelope::delivered_late_secs` field
   (issue 1284 field addition).
 
-Fixed by: <ref pending>
+Fixed by: 806fe383ad (codex_mail test-helper unblock: df764bbbcc)
