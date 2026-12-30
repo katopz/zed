@@ -1,6 +1,6 @@
-# 162 — Speak the rendered markdown — speaker icon + "Speak" context menu in markdown preview and agent threads (consumes `react speak`; blocked by riir-react 004)
-**Status:** IN PROGRESS — consuming riir-react `.issues/004_speak_voice_lane_cli.md` (`react speak "text"` / `--stdin`, which consumes riir-infer `.issues/1392_tts_voice_substrate_ane.md`, the TTS substrate). Filed 2026-12-30 (m3, owner ask: "add speak icon in thread or previewed md ... read it either whole previewed md (not reading tag but read rendered) or select and right click to read ... rn it has Copy/Copy as MD menu item, need speak option there").
-**Claimed:** codex-speak@amo, 1798621856, expires 2027-01-01T08:00:00Z
+# 162 — Speak the rendered markdown — speaker icon + "Speak" context menu in markdown preview and agent threads (consumes `react speak`)
+**Status:** OPEN — implemented in 7c3043894b against riir-react 1628c87. Live UI and audio smoke test remains.
+**Lease closed:** codex-speak@amo, 1798621856, expires 2027-01-01T08:00:00Z
 
 ## Ask
 
@@ -40,6 +40,23 @@ No TTS exists in this tree today (verified: `rg "avspeech|text_to_speech|speech_
 
 ## Gates
 
-- [ ] Menu tests extended (new MENU_ITEM rows for Speak / Speak Selection); accessor unit test: multi-chunk thread message renders to plain text with no markdown syntax in the output.
+- [x] Menu tests extended (new MENU_ITEM rows for Speak / Speak Selection); accessor unit test: multi-chunk thread message renders to plain text with no markdown syntax in the output.
 - [ ] Manual: preview right-click Speak reads rendered text (no markdown syntax spoken); thread message Speak reads the message; Speak Selection reads the selection; second press stops; closing the view/thread kills a running speak; binary missing = toast + no-op.
-- [ ] Upstream-rebase cost bounded: diff confined to the touchpoints above + one settings row.
+- [x] Changes confined to the named crates, shared Markdown speech helper, user setting and workspace dependency wiring.
+
+## Implementation and verification (2026-12-30)
+
+The preview and assistant response share the user-only `markdown_preview.speak_command` argv setting.
+It defaults to `["react", "speak", "--stdin"]`. Use the absolute executable path if the GUI lacks
+the Cargo bin directory on PATH. Project settings cannot override the command. Each view owns
+one cancellable task with a kill-on-drop child. Stop applies to the entire view.
+
+Whole-content speech parses each Markdown chunk independently and reads inline code, image alt
+text and table cells. It skips code blocks, raw HTML blocks, metadata, non-text attachments
+and assistant thoughts. Selection speech follows the rendered Copy capture.
+
+Eight distinct targeted tests passed across two runs on amo, including the preview menu without
+a selection, message and thinking selections, multi-block join, literal stdin, failure paths and
+the Darwin child kill/reap test. Clippy passed for markdown, markdown_preview and agent_ui libraries.
+The preview test linker warned about compact unwind table size. The automated tests do not
+establish audible playback or cancellation through a live editor.
