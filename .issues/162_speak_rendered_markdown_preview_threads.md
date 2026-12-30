@@ -1,5 +1,6 @@
 # 162 — Speak the rendered markdown — speaker icon + "Speak" context menu in markdown preview and agent threads (consumes `react speak`)
-**Status:** OPEN — implemented in 7c3043894b against riir-react 1628c87. Live UI and audio smoke test remains.
+**Status:** IN PROGRESS — implemented in 7c3043894b against riir-react 1628c87. Live UI and audio smoke test remains.
+**Claimed:** codex-2c68f1f15b3d@amo, 1798622870, expires 2027-01-01T08:27:50Z
 **Lease closed:** codex-speak@amo, 1798621856, expires 2027-01-01T08:00:00Z
 
 ## Ask
