@@ -1,5 +1,6 @@
 # Issue 161 — the stalled-agent digest quotes a dead reviewer's last-said verbatim and the orchestrator nags the named holder without checking the plan's Status (plan-662 re-fire loop, 2026-12-30)
-**Status:** OPEN — filed 2026-12-30 by glm-5.3-flash@amo, unclaimed. Four identical misdirected nags in one morning; loop cut manually at three points (see "What stopped it"). Machinery fix (any of F1–F3 below) still owed — this issue is the record + the route. Filed as 159 first — local .highwater was stale vs origin (159 and 160 already used and closed upstream); renumbered 161 same session, no history rewrite.
+**Status:** IN PROGRESS — F1+F2+F3 being implemented by zed-092848e9@amo (claimed 2026-12-30). Filed 2026-12-30 by glm-5.3-flash@amo. Four identical misdirected nags in one morning; loop cut manually at three points (see "What stopped it"). Machinery fix (any of F1–F3 below) still owed — this issue is the record + the route. Filed as 159 first — local .highwater was stale vs origin (159 and 160 already used and closed upstream); renumbered 161 same session, no history rewrite.
+**Claimed:** zed-092848e9@amo, 1798339200, expires 2026-12-31T06:30Z — F1 (config) + F2 (digest Status annotation) + F3 (no-reply-expected sends).
 
 ## The loop (observed live, 2026-12-30 00:55Z–06:13Z)
 
@@ -16,7 +17,7 @@ Mailing the dead reviewer's inbox directly (`zed-42@amo`, delivery `01a2c597`): 
 
 ## Fix directions (any one cuts the class; F1 is cheapest)
 
-- [ ] F1 — orchestrator prompt guard (watch.json `--append-system-prompt`): before mailing a holder about a plan/issue, read its Status line in the repo it names; DONE/CLOSED/EXECUTED = no mail. One sentence in the system prompt; zero code.
+- [x] F1 — orchestrator prompt guard (watch.json `--append-system-prompt`): before mailing a holder about a plan/issue, read its Status line in the repo it names; DONE/CLOSED/EXECUTED = no mail. One sentence in the system prompt; zero code.
 - [ ] F2 — digest hygiene (rust, `zed/crates/agent_mail/src/watch.rs` stalled-agent row): when a quoted last-said names a `**Status:**`-bearing plan/issue file, append that file's current Status to the digest row, so the orchestrator can see closure without a repo walk.
 - [ ] F3 — no-reply-expected sends: orchestrator-originated nags should not invite replies into one-shot-session inboxes (they land in dead inboxes and inflate `boss:unread-mail`). Either send them fyi-style from a durable lane inbox, or note "no reply possible" in the mail body.
 
