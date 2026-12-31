@@ -1,7 +1,9 @@
 # 162 — Speak the rendered markdown — speaker icon + "Speak" context menu in markdown preview and agent threads (consumes `react speak`)
 **Status:** IN PROGRESS — implemented in 7c3043894b against riir-react 1628c87. Live UI and audio smoke test remains.
-**Claimed:** codex-2c68f1f15b3d@amo, 1798622870, expires 2027-01-01T08:27:50Z
+**Claimed:** zed-89@amo, 1798728811, expires 2027-01-01T02:53:31Z
 **Lease closed:** codex-speak@amo, 1798621856, expires 2027-01-01T08:00:00Z
+**Lease closed:** codex-2c68f1f15b3d@amo, 1798622870, expires 2027-01-01T08:27:50Z
+Taken over on the owner's direct request. That lane's live check (job `01a2c648`) failed with exit 101, the notice had no inbox to land in, and the lane has been idle since 2026-12-30 16:29 +07.
 
 ## Ask
 
