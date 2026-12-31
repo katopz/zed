@@ -3,6 +3,7 @@ use futures::io::AsyncWriteExt;
 use gpui::{AppContext, Context, Task};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use settings::SettingsStore;
+use std::{ffi::OsString, path::Path};
 use util::command::{Stdio, new_command};
 
 pub const ERROR: &str =
@@ -57,7 +58,10 @@ pub fn start<V: 'static>(
         .raw_user_settings()
         .and_then(|s| s.content.markdown_preview.as_ref())
         .and_then(|s| s.speak_command.clone())
-        .unwrap_or_else(|| vec!["react".into(), "speak".into(), "--stdin".into()]);
+        .unwrap_or_else(|| {
+            let program = default_program(std::env::var_os("PATH"), util::paths::home_dir());
+            vec![program, "speak".into(), "--stdin".into()]
+        });
     let job = cx.background_spawn(async move { pipe(&command, &text).await });
     cx.spawn(async move |view, cx| {
         let failed = job.await.is_err();
@@ -68,6 +72,19 @@ pub fn start<V: 'static>(
             });
         }
     })
+}
+
+/// `cargo install` puts `react` in `~/.cargo/bin`, which the login shell that
+/// supplies the app's PATH does not always include.
+fn default_program(path: Option<OsString>, home: &Path) -> String {
+    let on_path = path.is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join("react").is_file())
+    });
+    let installed = home.join(".cargo/bin/react");
+    match installed.to_str() {
+        Some(installed_path) if !on_path && installed.is_file() => installed_path.to_owned(),
+        _ => "react".to_owned(),
+    }
 }
 
 async fn pipe(command: &[String], text: &str) -> std::io::Result<()> {
@@ -110,6 +127,32 @@ mod tests {
             rendered_text("---\ntitle: hidden\n---\n\nVisible"),
             "Visible"
         );
+    }
+
+    #[test]
+    fn default_program_falls_back_to_cargo_bin() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let cargo_bin = home.path().join(".cargo/bin");
+        let elsewhere = home.path().join("elsewhere");
+        std::fs::create_dir_all(&cargo_bin).expect("cargo bin");
+        std::fs::create_dir_all(&elsewhere).expect("other directory");
+        let path = Some(elsewhere.clone().into_os_string());
+
+        assert_eq!(default_program(path.clone(), home.path()), "react");
+
+        let installed = cargo_bin.join("react");
+        std::fs::write(&installed, "").expect("installed react");
+        assert_eq!(
+            default_program(path.clone(), home.path()),
+            installed.to_string_lossy()
+        );
+        assert_eq!(
+            default_program(None, home.path()),
+            installed.to_string_lossy()
+        );
+
+        std::fs::write(elsewhere.join("react"), "").expect("react on PATH");
+        assert_eq!(default_program(path, home.path()), "react");
     }
 
     #[cfg(unix)]

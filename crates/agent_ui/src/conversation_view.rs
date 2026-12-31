@@ -936,6 +936,14 @@ impl ConversationView {
         connected.threads.get(session_id).cloned()
     }
 
+    pub(crate) fn stop_speech(&self, cx: &mut App) {
+        if let Some(connected) = self.as_connected() {
+            for thread_view in connected.threads.values() {
+                thread_view.update(cx, |thread_view, cx| thread_view.stop_speech(cx));
+            }
+        }
+    }
+
     pub fn as_connected(&self) -> Option<&ConnectedServerState> {
         match &self.server_state {
             ServerState::Connected(connected) => Some(connected),

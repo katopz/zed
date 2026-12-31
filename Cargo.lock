@@ -11057,6 +11057,7 @@ dependencies = [
  "smallvec",
  "stacksafe",
  "sum_tree",
+ "tempfile",
  "theme",
  "theme_settings",
  "ui",

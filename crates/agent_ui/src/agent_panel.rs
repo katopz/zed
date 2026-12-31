@@ -4280,6 +4280,11 @@ impl AgentPanel {
             return;
         };
 
+        // A retained view stays alive off screen, where its Stop button is unreachable.
+        conversation_view.update(cx, |conversation_view, cx| {
+            conversation_view.stop_speech(cx)
+        });
+
         if self
             .draft_thread
             .as_ref()
@@ -11741,6 +11746,78 @@ mod tests {
                 "Retained thread should be keyed by thread A's thread ID"
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_speech_stops_when_navigating_away(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pid_file = directory.path().join("pid");
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .markdown_preview
+                        .get_or_insert_default()
+                        .speak_command = Some(vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "echo $$ > \"$0\"; exec sleep 60".into(),
+                        pid_file.to_string_lossy().into_owned(),
+                    ]);
+                });
+            });
+        });
+
+        let connection_a = StubAgentConnection::new();
+        connection_a.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("Response".into()),
+        )]);
+        open_thread_with_connection(&panel, connection_a, &mut cx);
+        send_message(&panel, &mut cx);
+        let conversation_a =
+            panel.read_with(&cx, |panel, _| panel.active_conversation_view().cloned());
+        let conversation_a = conversation_a.expect("thread A");
+
+        let thread_view = conversation_a
+            .read_with(&cx, |view, _| view.root_thread_view())
+            .expect("thread A view");
+        thread_view.update(&mut cx, |view, cx| view.toggle_speech(1, None, cx));
+        let started = std::time::Instant::now();
+        let pid = loop {
+            cx.run_until_parked();
+            let contents = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if contents.ends_with('\n') {
+                break contents.trim().to_owned();
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "never spoke");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        #[allow(clippy::disallowed_methods)]
+        let is_running = || {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", &pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        assert!(is_running());
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.retained_threads.len(), 1, "thread A stays retained");
+        });
+        let stopped = std::time::Instant::now();
+        while is_running() {
+            assert!(
+                stopped.elapsed() < Duration::from_secs(10),
+                "speech survived leaving the thread"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[gpui::test]

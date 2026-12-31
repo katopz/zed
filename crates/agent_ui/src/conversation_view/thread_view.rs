@@ -9203,7 +9203,13 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn toggle_speech(
+    pub(crate) fn stop_speech(&mut self, cx: &mut Context<Self>) {
+        if self.speech.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_speech(
         &mut self,
         index: usize,
         selection: Option<SharedString>,

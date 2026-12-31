@@ -52,4 +52,5 @@ language = { workspace = true, features = ["test-support"] }
 languages = { workspace = true, features = ["load-grammars"] }
 node_runtime.workspace = true
 settings = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 util = { workspace = true, features = ["test-support"] }

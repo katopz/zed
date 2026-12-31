@@ -1750,6 +1750,19 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
 impl Item for MarkdownPreviewView {
     type Event = MarkdownPreviewEvent;
 
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        // A closed view can outlive its tab, so dropping it is not enough to stop speech.
+        if self.speech.is_some() {
+            let view = cx.entity();
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.speech = None;
+                    cx.notify();
+                })
+            });
+        }
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,
@@ -3628,6 +3641,75 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("MENU_ITEM-Speak").is_some());
         assert!(cx.debug_bounds("MENU_ITEM-Speak Selection").is_none());
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn stop_and_close_kill_the_speaker(cx: &mut TestAppContext) {
+        let (project, _, window) = markdown_workspace(cx, json!({"note.md":"# Note"}), false).await;
+        cx.executor().allow_parking();
+        let directory = TempTree::new(json!({}));
+        let pid_file = directory.path().join("pid");
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .markdown_preview
+                        .get_or_insert_default()
+                        .speak_command = Some(vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "echo $$ > \"$0\"; exec sleep 60".into(),
+                        pid_file.to_string_lossy().into_owned(),
+                    ]);
+                });
+            });
+        });
+        open_project_file(cx, &project, &window, "note.md", None, true).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        click_tab_menu_target(cx, "TAB-0", MouseButton::Right, 1);
+        click_tab_menu_target(cx, "MENU_ITEM-Open Markdown Preview", MouseButton::Left, 1);
+
+        #[allow(clippy::disallowed_methods)]
+        let is_running = |pid: &str| {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        for close_preview in [false, true] {
+            click_tab_menu_target(cx, "preview-markdown", MouseButton::Right, 1);
+            click_tab_menu_target(cx, "MENU_ITEM-Speak", MouseButton::Left, 1);
+            let started = std::time::Instant::now();
+            let pid = loop {
+                cx.run_until_parked();
+                let contents = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                if contents.ends_with('\n') {
+                    break contents.trim().to_owned();
+                }
+                assert!(started.elapsed() < Duration::from_secs(10), "never spoke");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(is_running(&pid));
+            std::fs::remove_file(&pid_file).expect("reset pid file");
+
+            if close_preview {
+                cx.dispatch_action(workspace::pane::CloseActiveItem::default());
+            } else {
+                click_tab_menu_target(cx, "preview-markdown", MouseButton::Right, 1);
+                click_tab_menu_target(cx, "MENU_ITEM-Stop Speaking", MouseButton::Left, 1);
+            }
+            let stopped = std::time::Instant::now();
+            while is_running(&pid) {
+                assert!(
+                    stopped.elapsed() < Duration::from_secs(10),
+                    "speaker survived, close_preview: {close_preview}"
+                );
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     #[gpui::test]
