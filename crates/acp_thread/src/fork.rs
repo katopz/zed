@@ -179,6 +179,21 @@ impl AcpThread {
         work
     }
 
+    /// Stop observing detached terminals for this turn only. They still count
+    /// as live work for retention, and a generating subagent still owns a spinner.
+    pub fn stop_terminal_wait(&mut self, cx: &mut gpui::Context<Self>) {
+        self.stopped_terminal_wait = Some(self.activity_generation());
+        cx.notify();
+    }
+
+    pub fn terminal_wait_stopped(&self, cx: &App) -> bool {
+        self.stopped_terminal_wait == Some(self.activity_generation())
+            && !self
+                .subagents
+                .values()
+                .any(|child| child.read(cx).status() == crate::ThreadStatus::Generating)
+    }
+
     /// One-line summary of [`Self::background_work`] for row details and
     /// tooltips, e.g. "subagent 'Plan 391' generating 19m (wedged?) ·
     /// background terminal 'terminal: cargo build' still running".

@@ -101,6 +101,7 @@ pub struct MailSessionSnapshot {
     pub waiting_for_mail: bool,
     /// [`acp_thread::AcpThread::background_work_count`] at publish time.
     pub background_work: usize,
+    pub terminal_wait_stopped: bool,
     /// i129: [`acp_thread::AcpThread::background_work_summary`] at publish
     /// time — the work named, so a view-less row can say what runs instead of
     /// a bare count. `None` when there is no background work.
@@ -1780,6 +1781,7 @@ impl NativeAgent {
                     turn_failed: acp_thread.turn_failed(),
                     waiting_for_mail: acp_thread.is_waiting_for_mail(),
                     background_work: acp_thread.background_work_count(cx),
+                    terminal_wait_stopped: acp_thread.terminal_wait_stopped(cx),
                     background_work_summary: acp_thread
                         .background_work_summary(cx)
                         .map(SharedString::from),

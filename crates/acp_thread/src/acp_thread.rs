@@ -3602,6 +3602,7 @@ pub struct AcpThread {
     /// state (never persisted); the sidebar shows a waiting indicator for such
     /// threads so a parked thread reads as "waiting", not finished.
     waiting_for_mail: bool,
+    stopped_terminal_wait: Option<u64>,
     /// Fork: the next submission is a mail delivery made only of fyi
     /// messages; taken by `register_submission` into the field below.
     next_submission_fyi_mail: bool,
@@ -3991,6 +3992,7 @@ impl AcpThread {
             had_error: false,
             turn_failed: false,
             waiting_for_mail: false,
+            stopped_terminal_wait: None,
             next_submission_fyi_mail: false,
             latest_submission_fyi_mail: false,
             next_submission_mail: false,

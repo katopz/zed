@@ -2102,6 +2102,7 @@ impl Sidebar {
                     });
 
                     if thread.status == AgentThreadStatus::Completed
+                        && thread.running_detail.is_none()
                         && !is_active_thread
                         && session_id
                             .as_ref()
@@ -2140,6 +2141,7 @@ impl Sidebar {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
                         if info.status == AgentThreadStatus::Completed
+                            && info.running_detail.is_none()
                             && old_status == Some(AgentThreadStatus::Running)
                         {
                             notified_threads.insert(thread_id);
@@ -9110,6 +9112,7 @@ fn live_thread_status(
             wake_armed,
             thread.turn_failed(),
             thread.is_waiting_for_mail(),
+            thread.terminal_wait_stopped(cx),
             thread.background_work_summary(cx).map(SharedString::from),
         ),
     }
@@ -9118,18 +9121,20 @@ fn live_thread_status(
 /// The row status for an idle thread. Compose, don't mask (issue 129): a
 /// wake-parked thread outranks background work — the row reads as parked
 /// (countdown icon + due time) with the work named beside it, never as a
-/// bare spinner on a dormant thread. All other rankings keep their issue-116
+/// bare spinner on a dormant thread. Detached terminals after Stop keep
+/// their detail without driving status. Other rankings keep their issue-116
 /// order: work still outranks a failed turn and an owed reply, but now names
 /// itself on whichever row wins.
 fn idle_thread_row_status(
     wake_armed: bool,
     turn_failed: bool,
     waiting_for_mail: bool,
+    terminal_wait_stopped: bool,
     running_detail: Option<SharedString>,
 ) -> ThreadRowStatus {
     let status = if wake_armed {
         AgentThreadStatus::Waiting
-    } else if running_detail.is_some() {
+    } else if running_detail.is_some() && !terminal_wait_stopped {
         AgentThreadStatus::Running
     } else if turn_failed {
         AgentThreadStatus::Error
@@ -9178,6 +9183,7 @@ fn snapshot_thread_status(
             wake_armed,
             snapshot.turn_failed,
             snapshot.waiting_for_mail,
+            snapshot.terminal_wait_stopped,
             running_detail,
         )
     }
@@ -9664,6 +9670,7 @@ mod row_status_tests {
             true,
             false,
             false,
+            false,
             Some("subagent 'Plan 391 T7 case re-run' generating 19m".into()),
         );
         assert_eq!(status.status, AgentThreadStatus::Waiting);
@@ -9680,6 +9687,7 @@ mod row_status_tests {
             false,
             false,
             false,
+            false,
             Some("background terminal 'terminal: cargo build' still running".into()),
         );
         assert_eq!(status.status, AgentThreadStatus::Running);
@@ -9688,7 +9696,7 @@ mod row_status_tests {
 
     #[test]
     fn test_parked_thread_without_work_keeps_plain_waiting() {
-        let status = idle_thread_row_status(true, false, false, None);
+        let status = idle_thread_row_status(true, false, false, false, None);
         assert_eq!(status.status, AgentThreadStatus::Waiting);
         assert_eq!(status.running_detail, None);
     }
@@ -9699,11 +9707,12 @@ mod row_status_tests {
             false,
             true,
             false,
+            false,
             Some("subagent 'x' generating 2m".into()),
         );
         assert_eq!(status.status, AgentThreadStatus::Running);
         assert_eq!(
-            idle_thread_row_status(false, true, false, None).status,
+            idle_thread_row_status(false, true, false, false, None).status,
             AgentThreadStatus::Error
         );
     }
@@ -9717,20 +9726,21 @@ mod row_status_tests {
             false,
             false,
             true,
+            false,
             Some("subagent 'x' generating 2m".into()),
         );
         assert_eq!(status.status, AgentThreadStatus::Running);
         assert!(status.running_detail.is_some());
         // Without work, an owed reply parks the row exactly as before.
         assert_eq!(
-            idle_thread_row_status(false, false, true, None).status,
+            idle_thread_row_status(false, false, true, false, None).status,
             AgentThreadStatus::Waiting
         );
     }
 
     #[test]
     fn test_plain_idle_thread_completes() {
-        let status = idle_thread_row_status(false, false, false, None);
+        let status = idle_thread_row_status(false, false, false, false, None);
         assert_eq!(status.status, AgentThreadStatus::Completed);
         assert_eq!(status.running_detail, None);
     }

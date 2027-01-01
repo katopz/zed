@@ -1991,7 +1991,7 @@ impl ThreadView {
         self.send_content(contents_task, false, window, cx);
     }
 
-    pub(super) fn handle_auto_prompt_toggle_click(
+    pub(in crate::conversation_view) fn handle_auto_prompt_toggle_click(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2022,6 +2022,15 @@ impl ThreadView {
 
         if is_processing {
             log::info!("[auto_prompt] Cancelling auto-prompt processing");
+            if self.fork.auto_prompt_state
+                == crate::auto_prompt::AutoPromptState::WaitingForBackground
+                && self.fork.awaited_jobs_detail.is_none()
+            {
+                let session_id = self.thread.read(cx).session_id().clone();
+                crate::auto_prompt::record_user_stop(&session_id, cx);
+                self.thread
+                    .update(cx, |thread, cx| thread.stop_terminal_wait(cx));
+            }
             self.fork._auto_prompt_task = None;
             self.fork.auto_prompt_state = crate::auto_prompt::AutoPromptState::Idle;
             let session_id = self.thread.read(cx).session_id().to_string();

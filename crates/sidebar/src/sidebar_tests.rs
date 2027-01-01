@@ -7049,7 +7049,46 @@ fn idle_snapshot() -> agent::MailSessionSnapshot {
         waiting_for_mail: false,
         background_work: 0,
         background_work_summary: None,
+        terminal_wait_stopped: false,
     }
+}
+
+#[test]
+fn stopped_terminal_wait_keeps_detail_without_spinning() {
+    let mut snapshot = agent::MailSessionSnapshot {
+        background_work: 1,
+        background_work_summary: Some("background terminal 'server' still running".into()),
+        terminal_wait_stopped: true,
+        ..idle_snapshot()
+    };
+    let live = idle_thread_row_status(
+        false,
+        false,
+        false,
+        true,
+        snapshot.background_work_summary.clone(),
+    );
+    let retained = snapshot_thread_status(&snapshot, false);
+    assert_eq!(live.status, AgentThreadStatus::Completed);
+    assert_eq!(retained.status, live.status);
+    assert_eq!(live.running_detail, snapshot.background_work_summary);
+    assert_eq!(retained.running_detail, live.running_detail);
+    assert_eq!(
+        snapshot_thread_status(&snapshot, true).status,
+        AgentThreadStatus::Waiting
+    );
+    snapshot.generating = true;
+    assert_eq!(
+        snapshot_thread_status(&snapshot, false).status,
+        AgentThreadStatus::Running
+    );
+    snapshot.generating = false;
+    snapshot.background_work = 0;
+    snapshot.background_work_summary = None;
+    assert_eq!(
+        snapshot_thread_status(&snapshot, false).running_detail,
+        None
+    );
 }
 
 /// Issue 129 supersedes issue 116's ranking: a parked thread reads as parked

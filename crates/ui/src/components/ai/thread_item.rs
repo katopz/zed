@@ -431,6 +431,12 @@ impl RenderOnce for ThreadItem {
                     .size(IconSize::Small)
                     .color(Color::Muted),
             )
+        } else if self.status == AgentThreadStatus::Completed && self.running_detail.is_some() {
+            Some(
+                Icon::new(IconName::Terminal)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
         } else if self.notified {
             Some(
                 Icon::new(IconName::Circle)
@@ -516,8 +522,7 @@ impl RenderOnce for ThreadItem {
             AgentThreadStatus::Error
                 | AgentThreadStatus::WaitingForConfirmation
                 | AgentThreadStatus::Waiting
-        ) || (self.status == AgentThreadStatus::Running
-            && self.running_detail.is_some());
+        ) || self.running_detail.is_some();
         let waiting_detail = self.waiting_detail;
         let has_waiting_detail = waiting_detail.is_some();
         let running_detail = self.running_detail;
@@ -892,15 +897,19 @@ impl RenderOnce for ThreadItem {
                             })
                             .into_any_element()
                     }
-                    AgentThreadStatus::Running => running_detail
+                    AgentThreadStatus::Running | AgentThreadStatus::Completed => running_detail
                         .clone()
                         .map(|detail| {
                             h_flex()
                                 .gap_1()
                                 .child(
-                                    Icon::new(IconName::LoadCircle)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
+                                    Icon::new(if status == AgentThreadStatus::Completed {
+                                        IconName::Terminal
+                                    } else {
+                                        IconName::LoadCircle
+                                    })
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
                                 )
                                 .child(Label::new(detail))
                                 .into_any_element()

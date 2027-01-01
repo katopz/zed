@@ -994,6 +994,15 @@ async fn test_stopped_turn_detects_agent_resume(cx: &mut TestAppContext) {
 /// command has ended and the agent has gone quiet.
 #[gpui::test]
 async fn test_auto_prompt_waits_for_background_terminal(cx: &mut TestAppContext) {
+    background_terminal_wait(cx, false).await;
+}
+
+#[gpui::test]
+async fn test_stop_background_terminal_wait(cx: &mut TestAppContext) {
+    background_terminal_wait(cx, true).await;
+}
+
+async fn background_terminal_wait(cx: &mut TestAppContext, stop: bool) {
     init_test(cx);
 
     let connection = StubAgentConnection::new();
@@ -1050,6 +1059,23 @@ async fn test_auto_prompt_waits_for_background_terminal(cx: &mut TestAppContext)
         "the chain must wait while the background command runs"
     );
 
+    if stop {
+        active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
+            view.handle_auto_prompt_toggle_click(window, cx);
+            assert!(view.fork._auto_prompt_task.is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            auto_prompt_state(cx),
+            crate::auto_prompt::AutoPromptState::Idle
+        );
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.terminal_wait_stopped(cx));
+            assert!(thread.has_running_background_terminals(cx));
+            assert_eq!(thread.background_work_count(cx), 1);
+        });
+    }
+
     thread
         .update(cx, |thread, cx| {
             thread.upsert_display_terminal(
@@ -1067,6 +1093,24 @@ async fn test_auto_prompt_waits_for_background_terminal(cx: &mut TestAppContext)
     for _ in 0..20 {
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
+    }
+    if stop {
+        assert_eq!(
+            auto_prompt_state(cx),
+            crate::auto_prompt::AutoPromptState::Idle
+        );
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.background_work_summary(cx), None);
+            assert_eq!(thread.status(), acp_thread::ThreadStatus::Idle);
+        });
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("next turn", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(!thread.read_with(cx, |thread, cx| thread.terminal_wait_stopped(cx)));
+        return;
     }
     assert_ne!(
         auto_prompt_state(cx),
