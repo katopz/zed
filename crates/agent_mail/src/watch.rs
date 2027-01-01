@@ -2223,7 +2223,15 @@ fn plan_status_note(paragraph: &str, roots: &[PathBuf]) -> Option<String> {
                 if !cleaned.to_lowercase().starts_with("status") {
                     return None;
                 }
-                cleaned.truncate(140);
+                // `String::truncate` panics on a non-char-boundary: floor the
+                // byte cap to the nearest boundary (Status lines carry CJK/emoji).
+                if cleaned.len() > 140 {
+                    let mut end = 140;
+                    while !cleaned.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    cleaned.truncate(end);
+                }
                 Some(cleaned.trim().to_string())
             })
         })
