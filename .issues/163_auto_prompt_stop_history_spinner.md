@@ -1,5 +1,6 @@
 # 163 — Thread history keeps spinning after stopping Auto Prompt during a background wait
 **Status:** OPEN — reported on macOS with Codex ACP, 2026-12-31. Source inspected at a99a0663f8. Manual reproduction pending.
+**Claimed:** codex-0207f50ce11f@m3, 1798796783, expires 2027-01-02T09:46:23Z
 
 ## Reproduction
 
