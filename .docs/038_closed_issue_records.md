@@ -300,3 +300,9 @@ Evidence window: amo `Zed.log` + `Zed.log.old`, 2026-12-12 17:07 → 2026-12-14 
 | issue | verdict | landed in | durable record |
 |---|---|---|---|
 | 163 | Stop cancelled the Auto Prompt poller while history still animated any live terminal. A stopped wait now records the activity generation. Live and retained rows keep a static terminal icon and command until exit. Generating subagents, new turns and scheduled wakes keep their own status. Terminal retention is unchanged. | `2311b3ea7b` | amo job `01a2d0a8-a95c-7bf2-87ad-06252a05a2c2` passed 2 agent_ui and 8 sidebar tests, including `test_stop_background_terminal_wait` and `stopped_terminal_wait_keeps_detail_without_spinning`. GPUI exercised the click handler with a stub server. Manual Codex UI verification remains unobserved. |
+
+## Removed 2027-01-02 (issue 158)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 158 | On macOS, launchd starts queued jobs independently of the SSH login. The driver starts the executor directly to avoid recursion. It uses the GUI domain when available and the user domain on headless rigs. Jobs without an explicit working directory start in the home folder. | `5ab95d33d0`, `3202f5e7d3`, `29e29cfda9` | Closure `028285d5c5`. After delayed admission on headless bmo, job `01a2c6c5-15a9-7cf1-add7-9d592d8c26d2` reached amo over the bridge with five of five pings and TCP port 22 open. The launch comparison is recorded in `ecc6ce4008`. |

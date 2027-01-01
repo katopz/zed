@@ -12,6 +12,14 @@ The fleet-cache ("Unclaimed actionable issues" in every worker's context) drove 
 | i136 | the status read window `take(4)` missed the fleet's plan header stack (title/blank/Date/Research/Source ⇒ Status on line 5–9); a file with `Status: BLOCKED` on line 7 read as status-less | both status reads scan `take(8)` | riir-train 113 → 101 |
 | i137 | `!lease_closed` voided the live-claim check for ANY file carrying a `**Lease closed:**` row — the one-claim-line law replaces the claim line at renewal while closures accumulate, so 13 live-leased files (i720 itself) counted as stealable | the claim check reads every `**Claimed:**` line; expired lines still count claimable-but-stopped via the expiry check (60-min grace) | fleet total 176 → 154 |
 
+## Status previews
+
+Before `0ddcdce86f`, a multibyte character spanning byte 140 of a cleaned
+status line could panic the scanner on every tick. If the watchdog goes
+stale after a status edit, check the running binary's revision. The fix
+shortens the preview to the last complete UTF-8 character within 140 bytes
+and leaves the source file intact.
+
 ## Deployment notes (the two traps)
 
 - The zed workspace `target/release/agent-mail` is NOT refreshed by `cargo run` — install is `cargo build --release -p agent_mail` (isolated `CARGO_TARGET_DIR`) + explicit `cp` to `~/.cargo/bin/agent-mail` AND `target/release/agent-mail`.
