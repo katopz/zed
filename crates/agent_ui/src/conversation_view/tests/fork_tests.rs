@@ -1059,6 +1059,10 @@ async fn background_terminal_wait(cx: &mut TestAppContext, stop: bool) {
         "the chain must wait while the background command runs"
     );
 
+    let waiting = active_thread(&conversation_view, cx);
+    cx.update(|_, cx| {
+        assert!(crate::auto_prompt::continuation_cap::arm_signals(&waiting, cx).chain_pending);
+    });
     if stop {
         active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
             view.handle_auto_prompt_toggle_click(window, cx);

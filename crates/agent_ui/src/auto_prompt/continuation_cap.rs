@@ -102,13 +102,18 @@ pub(crate) fn arm_signals(thread_view: &Entity<ThreadView>, cx: &App) -> ArmSign
     let now = chrono::Utc::now();
     ArmSignals {
         generating: matches!(thread.status(), acp_thread::ThreadStatus::Generating),
+        // A detached terminal owns a continuation task. A rig job parks
+        // until mail arrives, even before the next job census refresh.
         chain_pending: thread_view.fork.auto_prompt_enabled
-            && matches!(
-                state,
-                AutoPromptState::Processing
-                    | AutoPromptState::Scheduled
-                    | AutoPromptState::WaitingForBackground
-            ),
+            && match state {
+                AutoPromptState::Processing | AutoPromptState::Scheduled => true,
+                AutoPromptState::WaitingForBackground => {
+                    thread_view.fork.awaited_jobs_detail.is_none()
+                }
+                AutoPromptState::Idle
+                | AutoPromptState::Failed(_)
+                | AutoPromptState::ForkQueued { .. } => false,
+            },
         pending_wake: cx
             .try_global::<agent::MailInboxes>()
             .and_then(|inboxes| inboxes.scheduled_wake(session_id))
@@ -700,19 +705,38 @@ fn recovery_target(
 ) -> Option<(Entity<ThreadView>, Entity<AgentPanel>, AnyWindowHandle)> {
     all_thread_views(cx)
         .into_iter()
-        .find(|(_, thread_view, _, _)| {
-            let thread_view = thread_view.read(cx);
-            !thread_view.fork.auto_prompt_enabled
-                && thread_view.thread.read(cx).entries().is_empty()
-                && thread_view
-                    .message_editor
-                    .read(cx)
-                    .text(cx)
-                    .trim_start()
-                    .starts_with(BLOCKED_BANNER_PREFIX)
-                && !census.blocks_continuation(price_class(thread_view.thread.read(cx), cx))
-        })
+        .find(|(_, thread_view, _, _)| can_recover(thread_view.read(cx), census, cx))
         .map(|(_, thread_view, panel, window)| (thread_view, panel, window))
+}
+
+pub(crate) fn can_recover(thread_view: &ThreadView, census: &Census, cx: &App) -> bool {
+    !thread_view.fork.auto_prompt_enabled
+        && thread_view.thread.read(cx).entries().is_empty()
+        && thread_view
+            .message_editor
+            .read(cx)
+            .text(cx)
+            .trim_start()
+            .starts_with(BLOCKED_BANNER_PREFIX)
+        && !census.blocks_continuation(price_class(thread_view.thread.read(cx), cx))
+}
+
+pub(crate) fn send_handoff(
+    thread_view: &mut ThreadView,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<ThreadView>,
+) {
+    let text = thread_view.message_editor.read(cx).text(cx);
+    let handoff = strip_blocked_banner(&text).to_string();
+    thread_view.message_editor.update(cx, |editor, cx| {
+        editor.set_message(
+            vec![acp::ContentBlock::Text(acp::TextContent::new(handoff))],
+            window,
+            cx,
+        );
+    });
+    thread_view.fork.auto_prompt_enabled = true;
+    thread_view.send(window, cx);
 }
 
 /// The handoff with its blocked banner removed.
@@ -788,17 +812,7 @@ pub(crate) async fn census_tick(panel: WeakEntity<AgentPanel>, cx: &mut gpui::As
         let census_line = census.provenance_line();
         let resubmitted = cx.update_window(window, |_, window, cx| {
             let session_id = thread_view.update(cx, |thread_view, cx| {
-                let text = thread_view.message_editor.read(cx).text(cx);
-                let handoff = strip_blocked_banner(&text).to_string();
-                thread_view.message_editor.update(cx, |editor, cx| {
-                    editor.set_message(
-                        vec![acp::ContentBlock::Text(acp::TextContent::new(handoff))],
-                        window,
-                        cx,
-                    );
-                });
-                thread_view.fork.auto_prompt_enabled = true;
-                thread_view.send(window, cx);
+                send_handoff(thread_view, window, cx);
                 thread_view.thread.read(cx).session_id().clone()
             });
             panel.update(cx, |panel, _| {

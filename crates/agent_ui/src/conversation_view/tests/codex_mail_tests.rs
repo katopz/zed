@@ -2,7 +2,11 @@
 //! mailroom (the live-session reproduction is these fixtures).
 
 use super::*;
+use crate::auto_prompt::continuation_cap::{
+    AwaitedJobSessions, arm_signals, can_recover, send_handoff,
+};
 use crate::codex_mail::MailroomOverride;
+use agent_mail::census::{ArmSignals, ArmedThread, Census, PriceClass};
 use agent_mail::{Address, Mailroom, awaited_jobs, session_record};
 
 fn fixture_mailroom(cx: &mut TestAppContext) -> (tempfile::TempDir, Arc<Mailroom>) {
@@ -152,6 +156,14 @@ async fn test_codex_end_turn_with_pending_jobs_waits_then_one_end_mail_resumes_o
         "the sidebar row reads as waiting"
     );
     assert_eq!(user_messages(&thread, cx).len(), 1, "no idle continuation");
+
+    let waiter = active_thread(&conversation_view, cx);
+    cx.update(|_, cx| {
+        cx.set_global(AwaitedJobSessions([session_id.to_string()].into()));
+        let signals = arm_signals(&waiter, cx);
+        assert!(signals.is_dormant(), "{signals:?}");
+        assert!(!signals.is_active());
+    });
 
     // A progress notice is fyi: it neither resumes the thread nor ends the wait.
     let progress = mailroom
@@ -323,4 +335,61 @@ async fn test_codex_mail_waits_after_a_user_stop(cx: &mut TestAppContext) {
         "a user stop is respected"
     );
     assert_eq!(mailroom.peek(std::slice::from_ref(&inbox)).len(), 1);
+}
+
+#[gpui::test]
+async fn continuation_cap_recovers_one_handoff_after_job_parks(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_home, _mailroom) = fixture_mailroom(cx);
+    let (conversation, thread, cx) = setup_codex_thread(codex_connection(), cx).await;
+    let view = active_thread(&conversation, cx);
+    let handoff = "## Thread Summary\n\nResume the build.";
+    view.update_in(cx, |view, window, cx| {
+        view.fork.auto_prompt_enabled = false;
+        view.message_editor.update(cx, |editor, cx| {
+            let text =
+                format!("> **continuation blocked: 2 active ≥ cap 2 — queued.**\n\n{handoff}");
+            editor.set_message(
+                vec![agent_client_protocol::schema::v2::ContentBlock::Text(
+                    agent_client_protocol::schema::v2::TextContent::new(text),
+                )],
+                window,
+                cx,
+            );
+        });
+    });
+    let generator = ArmSignals {
+        generating: true,
+        ..Default::default()
+    };
+    let parked = ArmSignals {
+        awaited_job: true,
+        ..Default::default()
+    };
+    for (second, expected) in [(generator, false), (parked, true), (parked, false)] {
+        let census = Census::new(
+            [generator, second]
+                .into_iter()
+                .enumerate()
+                .map(|(i, signals)| ArmedThread {
+                    session: i.to_string(),
+                    title: String::new(),
+                    signals,
+                    class: PriceClass::Codex,
+                    window: 0,
+                })
+                .collect(),
+            2,
+            0,
+        );
+        view.update_in(cx, |view, window, cx| {
+            let eligible = can_recover(view, &census, cx);
+            assert_eq!(eligible, expected);
+            if eligible {
+                send_handoff(view, window, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(user_messages(&thread, cx), [handoff]);
 }
