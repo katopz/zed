@@ -1,5 +1,6 @@
 # 164 — A parked job consumes a continuation slot and stalls an overflow successor
-**Status:** OPEN — reproduced on amo, 2027-01-02. High priority for Auto Prompt.
+**Status:** IN PROGRESS — reproduced on amo, 2027-01-02. High priority for Auto Prompt.
+**Claimed:** codex-amo, 1798872154, expires 2027-01-04T05:42:34Z
 
 ## Evidence
 
