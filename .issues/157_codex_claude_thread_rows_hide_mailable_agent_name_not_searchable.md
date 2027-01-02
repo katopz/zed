@@ -1,7 +1,7 @@
 # Issue 157 — codex and claude thread rows show only a bare thread-id hash: the mailable agent name is never displayed nor searchable for non-native lanes
 
-**Status:** FIXED in source `e1814326eb` 2026-12-28; not in an installed Zed yet, so open for one look at real rows after the next bundle
-**Claimed:** zed-b2@amo, 1798396108, expires 2026-12-28T18:28:28Z
+**Status:** FIXED `e1814326eb` and running on amo since 2027-01-02 04:48 +07 (bundle `3f1727e9de`). Open for one look at the sidebar by a person: agents on amo have no Screen Recording permission.
+**Lease closed:** zed-b2@amo, 1798396108, was expires 2026-12-28T18:28:28Z
 Scope: all of this issue (crates/sidebar, crates/agent_ui).
 
 ## Symptom
@@ -36,7 +36,7 @@ The data to fix this already exists per lane:
 - [x] Search — same resolver; the shared parts (`codex-`, `katgpt-rs-`, `@rig`) alone match nothing. Original: (`sidebar.rs:2166-2191`): widen the address-match arm to the same three-lane resolver. Keep the documented substring-not-fuzzy rule (the comment at `sidebar.rs:2163-2165` — every address shares a prefix, fuzzy would match everything); matching on the bare inbox name (no `@rig`) should also hit, so `codex-15e7e4157b80` finds the thread.
 - [x] Claude registration half — **NOT NEEDED:** Zed-hosted claude threads already record themselves through their hooks (95 of the 97 claude rows since 2026-12-14 have a record; the other two have no session id). Original: bind Zed-hosted claude threads into the shared session records (a `bind_hosted_session` twin beside `codex_mail.rs:157`, wired from the claude ACP thread view the same way), so store lookups actually find them.
 - [x] Tests — sidebar 195 passed, agent_mail 426 passed. Original: (a) codex — badge/search resolve `codex_thread_inbox(session_id)` from metadata alone, no live connection needed (the pure-function contract); (b) claude — a recorded session surfaces its `names[0]`, an unregistered one renders no badge and matches nothing (no guessed name); (c) native behavior unchanged (existing tests keep passing); (d) search matches the bare inbox name substring and does not fuzzy-collide across the shared prefix.
-- [ ] After the next Zed bundle: read one codex row and one claude row on screen, then remove this file. Threads silent for 14 days have no record, so no badge.
+- [ ] On amo's screen: read one codex row and one claude row on screen, then remove this file. Threads silent for 14 days have no record, so no badge.
 
 ## Evidence
 

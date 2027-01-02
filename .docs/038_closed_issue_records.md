@@ -306,3 +306,9 @@ Evidence window: amo `Zed.log` + `Zed.log.old`, 2026-12-12 17:07 → 2026-12-14 
 | issue | verdict | landed in | durable record |
 |---|---|---|---|
 | 158 | On macOS, launchd starts queued jobs independently of the SSH login. The driver starts the executor directly to avoid recursion. It uses the GUI domain when available and the user domain on headless rigs. Jobs without an explicit working directory start in the home folder. | `5ab95d33d0`, `3202f5e7d3`, `29e29cfda9` | Closure `028285d5c5`. After delayed admission on headless bmo, job `01a2c6c5-15a9-7cf1-add7-9d592d8c26d2` reached amo over the bridge with five of five pings and TCP port 22 open. The launch comparison is recorded in `ecc6ce4008`. |
+
+## Removed 2027-01-02 (issue 152)
+
+| issue | verdict | landed in | durable record |
+|---|---|---|---|
+| 152 | A delivered self-wake kept its `deliver_at`, so the mailroom re-queued it every 24 h or dead-lettered it. Every path that shows a wake now acks it: the Zed bridge (live, resume and spawn), the Claude hooks and `agent-mail recv`. An unshown wake stays unacked and is still re-queued. | `582dd2fbd2` (recv), resume and spawn ack in the same bundle | Live check on amo, bundle `3f1727e9de`: wake `01a2d2b4-4bf8` was delivered by `[resume]` at 08:27:57 +07 on 2027-01-02; its row lost `deliver_at` in the same second and records 316 s late. No row claimed since the 04:48 restart still carries `deliver_at`. Not checked on m3, where the fix starts when Zed restarts. |
