@@ -312,3 +312,9 @@ Evidence window: amo `Zed.log` + `Zed.log.old`, 2026-12-12 17:07 → 2026-12-14 
 | issue | verdict | landed in | durable record |
 |---|---|---|---|
 | 152 | A delivered self-wake kept its `deliver_at`, so the mailroom re-queued it every 24 h or dead-lettered it. Every path that shows a wake now acks it: the Zed bridge (live, resume and spawn), the Claude hooks and `agent-mail recv`. An unshown wake stays unacked and is still re-queued. | `582dd2fbd2` (recv), resume and spawn ack in the same bundle | Live check on amo, bundle `3f1727e9de`: wake `01a2d2b4-4bf8` was delivered by `[resume]` at 08:27:57 +07 on 2027-01-02; its row lost `deliver_at` in the same second and records 316 s late. No row claimed since the 04:48 restart still carries `deliver_at`. Not checked on m3, whose Zed last restarted 2026-12-27 20:57 +07, after the `582dd2fbd2` install. |
+
+## Removed 2027-01-02 (issue 164)
+
+A thread waiting only for rig mail now releases its continuation slot. A detached terminal still owns a continuation task. Fix `495cfe37ce` passed 42 focused agent_ui tests and `./script/clippy -p agent_ui`. The GPUI fixtures cover dormant job accounting, terminal waits, one intact handoff after capacity opens, and one resume on completion mail.
+
+On the previous build, amo blocked the overflow from `31a5fb41` at 13:24:33 +07 with one generator and one parked job priced as GLM 2/2. At 13:43:59 +07 the journal recorded GLM 1/2 and resubmission. Zed logged inbox forwarding to `3c8379e4` and receipt of its prompt in that second. This confirms eventual recovery before the fix. The new accounting was checked in tests.
